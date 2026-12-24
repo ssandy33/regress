@@ -1,5 +1,6 @@
 """Prod routing and env wiring for the MCP server (issue #480)."""
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -32,3 +33,47 @@ def test_prod_compose_passes_mcp_settings_to_backend_only():
     for name in ("MCP_PUBLIC_URL", "MCP_GITHUB_CLIENT_ID", "MCP_GITHUB_CLIENT_SECRET"):
         assert f"{name}=" in backend
     assert "MCP_GITHUB" not in "\n".join(services["frontend"]["environment"])
+
+
+def _save_env(tmp_path, before: str | None, **values) -> str:
+    env_file = tmp_path / ".env"
+    if before is not None:
+        env_file.write_text(before)
+    result = subprocess.run(
+        ["bash", str(ROOT / "deploy" / "save-mcp-env.sh")],
+        cwd=tmp_path, env={"PATH": "/usr/bin:/bin", **values},
+        capture_output=True, text=True, check=True,
+    )
+    assert "s3cret" not in result.stdout + result.stderr
+    return env_file.read_text() if env_file.exists() else ""
+
+
+@pytest.mark.unit
+def test_save_mcp_env_keeps_other_settings_and_replaces_old_values(tmp_path):
+    new = {"MCP_GITHUB_CLIENT_ID": "new-id", "MCP_GITHUB_CLIENT_SECRET": "s3cret"}
+    before = "DOMAIN=x.test\nMCP_GITHUB_CLIENT_ID=old\n# note\nA='b $c'"  # no final newline
+    after = _save_env(tmp_path, before, **new)
+    lines = after.splitlines()
+    assert [line for line in lines if not line.startswith("MCP_") and line] == [
+        "DOMAIN=x.test", "# note", "A='b $c'",
+    ]
+    assert lines[-2:] == ["MCP_GITHUB_CLIENT_ID=new-id", "MCP_GITHUB_CLIENT_SECRET=s3cret"]
+    assert _save_env(tmp_path, None, **new) == after  # running again changes nothing
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("values", [{}, {"MCP_GITHUB_CLIENT_ID": "only-id"}])
+def test_save_mcp_env_without_both_values_changes_nothing(tmp_path, values):
+    before = "MCP_GITHUB_CLIENT_ID=by-hand\nMCP_GITHUB_CLIENT_SECRET=by-hand\n"
+    assert _save_env(tmp_path, before, **values) == before
+
+
+@pytest.mark.unit
+def test_only_the_prod_deploy_gets_the_mcp_secrets():
+    workflows = ROOT / ".github" / "workflows"
+    jobs = yaml.safe_load((workflows / "deploy.yml").read_text())["jobs"]
+    names = {"MCP_GITHUB_CLIENT_ID", "MCP_GITHUB_CLIENT_SECRET"}
+    assert names <= set(jobs["deploy-prod"]["secrets"])
+    assert not names & set(jobs["deploy-qa"]["secrets"])
+    script = (workflows / "_deploy-ssh.yml").read_text()
+    assert script.index("bash deploy/save-mcp-env.sh </dev/null") < script.index("up -d --force")
