@@ -456,8 +456,10 @@ saves is a refreshed Schwab token, the same way the app does.
 
 1. Create a [GitHub OAuth App](https://github.com/settings/developers) just for
    this, with the callback URL `https://<your-domain>/oauth/github/callback`.
-2. In the server's `.env`, set `MCP_GITHUB_CLIENT_ID` and
-   `MCP_GITHUB_CLIENT_SECRET`. Make sure `ALLOWED_USERS` holds only your GitHub
+2. Save its client ID and secret as the GitHub Actions secrets
+   `MCP_GITHUB_CLIENT_ID` and `MCP_GITHUB_CLIENT_SECRET`. The production deploy
+   copies them into the server's `.env`. If you don't deploy with GitHub Actions, set
+   them in `.env` yourself. Make sure `ALLOWED_USERS` holds only your GitHub
    username: everyone listed there can connect, and if it is empty nobody can.
 3. Deploy, then restart Caddy so it picks up the new routes:
    `docker compose -f docker-compose.prod.yml restart caddy`
@@ -480,7 +482,8 @@ reconnect Schwab in Regress settings.
   `docker compose -f docker-compose.prod.yml exec backend python -m app.cli mcp-revoke`
 - One person: remove them from `ALLOWED_USERS` and redeploy. Their tokens stop
   working right away.
-- Turn the connector off: clear `MCP_GITHUB_CLIENT_ID` and redeploy.
+- Turn the connector off: delete both GitHub Actions secrets, clear
+  `MCP_GITHUB_CLIENT_ID` in the server's `.env`, and redeploy.
 - Removing the connector in Claude, or the OAuth App's access in GitHub, does not
   by itself cancel tokens already issued. Run the command above as well.
 
