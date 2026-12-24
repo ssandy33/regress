@@ -470,12 +470,9 @@ saves is a refreshed Schwab token, the same way the app does.
 
 **When a value is null**
 
-Claude gets a reason with every missing or stale value. The usual ones:
-
-- **Prices:** the Schwab sign-in lasts 7 days. After that, reconnect it in Regress
-  settings.
-- **Cash:** balances come from the app's 15-minute cache. Open the Regress dashboard
-  to update them, then ask again.
+Claude gets a reason with every missing or stale value. The usual one is the Schwab
+sign-in, which lasts 7 days. After that, prices and cash balances stay null until you
+reconnect Schwab in Regress settings.
 
 **Revoke access**
 

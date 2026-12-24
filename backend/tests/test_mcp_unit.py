@@ -71,10 +71,10 @@ async def test_all_tools_have_readonly_annotation():
 
 
 @pytest.mark.unit
-def test_market_client_offers_only_quotes_and_chains():
-    client = readonly.ReadOnlyMarketClient()
+def test_schwab_client_offers_only_reads_the_tools_need():
+    client = readonly.ReadOnlySchwabClient()
     public = {name for name in dir(client) if not name.startswith("_")}
-    assert public == {"get_quote", "get_option_chain"}
+    assert public == {"get_quote", "get_option_chain", "get_cash_balances"}
 
 
 @pytest.mark.unit

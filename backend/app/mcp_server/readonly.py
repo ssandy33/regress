@@ -2,13 +2,16 @@
 
 * Database: a separate engine whose connections run with SQLite's
   ``query_only`` pragma, so a write fails inside SQLite whatever the code does.
-* Schwab: a client that offers only quotes and option chains. It has no account,
-  order or transaction methods.
+* Schwab: a client that offers only quotes, option chains and cash balances. It
+  has no order or transaction methods, and balances come back without account
+  numbers. Nothing it reads is saved.
 
 There is one deliberate exception. When the saved Schwab access token has expired,
 ``SchwabTokenManager`` refreshes it and saves the new tokens through its own
 connection, exactly as it does for the web app.
 """
+
+from dataclasses import dataclass
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
@@ -16,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
 from app.services.market_client import StubSchwabClient
+from app.services.schwab_account_value import _extract_cash
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError, SchwabTokenManager
 from app.services.schwab_client import SchwabClient
 
@@ -49,8 +53,14 @@ _AUTH_REASONS = {
 }
 
 
-class ReadOnlyMarketClient:
-    """Quotes and option chains, and nothing else."""
+@dataclass(frozen=True)
+class CashBalance:
+    account_type: str | None
+    cash: float | None
+
+
+class ReadOnlySchwabClient:
+    """Quotes, option chains and cash balances, and nothing else."""
 
     def __init__(self) -> None:
         self._client = SchwabClient()
@@ -61,11 +71,19 @@ class ReadOnlyMarketClient:
     def get_option_chain(self, ticker: str, **kwargs) -> dict:
         return self._client.get_option_chain(ticker, **kwargs)
 
+    def get_cash_balances(self) -> list[CashBalance]:
+        """Read each account's type and cash live. Everything else is dropped here."""
+        accounts = [raw["securitiesAccount"] for raw in self._client.get_accounts()]
+        return [
+            CashBalance(account_type=account.get("type"), cash=_extract_cash(account))
+            for account in accounts
+        ]
 
-def get_readonly_market_client(
+
+def get_readonly_client(
     db: Session,
-) -> tuple[ReadOnlyMarketClient | StubSchwabClient | None, str | None]:
-    """Return ``(client, None)``, or ``(None, reason)`` when prices are unavailable.
+) -> tuple[ReadOnlySchwabClient | StubSchwabClient | None, str | None]:
+    """Return ``(client, None)``, or ``(None, reason)`` when Schwab is unavailable.
 
     Refreshes the Schwab token first if it has expired.
     """
@@ -75,7 +93,7 @@ def get_readonly_market_client(
         SchwabTokenManager().get_access_token()
     except SchwabAuthError as exc:
         return None, _AUTH_REASONS.get(exc.code, _REFRESH_FAILED)
-    return ReadOnlyMarketClient(), None
+    return ReadOnlySchwabClient(), None
 
 
 def market_source() -> str:

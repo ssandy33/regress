@@ -133,7 +133,7 @@ def build_server() -> FastMCP:
         """List open short puts and calls: premium received, price now, percent of max profit."""
         return await _run("get_open_options", data.get_open_options)
 
-    @read_only("Get cash")
+    @read_only("Get cash", live=True)
     async def get_cash() -> CashResponse:
         """Get cash by account, plus the total cash securing puts and the total free cash."""
         return await _run("get_cash", data.get_cash)

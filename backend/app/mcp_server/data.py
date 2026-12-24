@@ -14,7 +14,12 @@ from typing import Literal, Optional
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
-from app.mcp_server.readonly import get_readonly_market_client, market_source
+from app.mcp_server.readonly import (
+    CashBalance,
+    ReadOnlySchwabClient,
+    get_readonly_client,
+    market_source,
+)
 from app.mcp_server.schemas import (
     CashAccountItem,
     CashResponse,
@@ -50,7 +55,6 @@ from app.services.dashboard_legs import (
 )
 from app.services.options_scanner import OptionScanner, evaluate_watchlist_gate
 from app.services.rules_config import load_rules_config
-from app.services.schwab_account_value import get_cached_account_value
 from app.services.watchlist import list_watchlist
 
 logger = logging.getLogger(__name__)
@@ -94,7 +98,7 @@ def _price_fields(view: QuoteView, reference: datetime) -> dict:
 
 def get_positions(db: Session) -> PositionsResponse:
     positions = journal.get_positions(db, status="open")
-    client, feed_reason = get_readonly_market_client(db)
+    client, feed_reason = get_readonly_client(db)
     views: dict[str, QuoteView] = {}
     if client is not None:
         _prices, views, _failed = _fetch_quotes_parallel(
@@ -172,7 +176,7 @@ def get_open_options(db: Session) -> OpenOptionsResponse:
         for trade in position["trades"]
         if trade["trade_type"] in ("sell_put", "sell_call") and not trade["closed_at"]
     }
-    client, feed_reason = get_readonly_market_client(db)
+    client, feed_reason = get_readonly_client(db)
     chains: dict[str, dict] = {}
     if client is not None:
         chains, _failed = _fetch_option_chains_parallel(
@@ -193,6 +197,30 @@ def get_open_options(db: Session) -> OpenOptionsResponse:
 # --- get_cash ---
 
 
+def _live_balances(db: Session) -> tuple[list[CashBalance], str | None]:
+    """Read balances from Schwab now. Returns ``([], reason)`` when that fails."""
+    client, reason = get_readonly_client(db)
+    if reason:
+        return [], reason
+    if not isinstance(client, ReadOnlySchwabClient):
+        return [], "not_available: the synthetic QA feed has no account balances."
+    try:
+        balances = client.get_cash_balances()
+    except Exception as exc:  # noqa: BLE001 — the secured total is still worth returning.
+        logger.warning(
+            "mcp.balances",
+            extra={
+                "event": "mcp.balances",
+                "outcome": "failed",
+                "error_class": type(exc).__name__,
+            },
+        )
+        return [], "balances_unavailable: Schwab did not return balances. Try again later."
+    if not balances:
+        return [], "no_accounts: Schwab returned no accounts."
+    return balances, None
+
+
 def get_cash(db: Session) -> CashResponse:
     notes = [
         "Cash balances include the cash securing puts. Free cash is the balance less that cash.",
@@ -211,17 +239,10 @@ def get_cash(db: Session) -> CashResponse:
         notes.append(f"Left out {expired} expired put(s) still open in the journal.")
     secured = round(secured, 2)
 
-    # The app caches balances under whichever account selection it last used.
-    # Each entry carries the full account list.
-    cached = get_cached_account_value(db) or get_cached_account_value(
-        db, sizing_cap_account="sum"
-    )
-    source = f"{JOURNAL}; balances: Schwab, cached by Regress"
-    if cached is None or not cached.accounts or cached.cached_at is None:
-        reason = (
-            "balances_stale: no Schwab balance from the last 15 minutes. "
-            "Open the Regress dashboard to refresh it, then try again."
-        )
+    balances, unavailable = _live_balances(db)
+    balances_as_of = _now()
+    source = f"{JOURNAL}; balances: Schwab, read live"
+    if unavailable:
         return CashResponse(
             as_of=_now(),
             source=source,
@@ -229,41 +250,40 @@ def get_cash(db: Session) -> CashResponse:
             accounts=[],
             total_cash_securing_puts=secured,
             null_reasons=dict.fromkeys(
-                ("balances_as_of", "total_cash_balance", "total_free_cash"), reason
+                ("balances_as_of", "total_cash_balance", "total_free_cash"), unavailable
             ),
         )
 
     not_tracked = "not_tracked: the journal does not record which account a put is in."
     accounts = []
-    for number, account in enumerate(cached.accounts, start=1):
+    for number, account in enumerate(balances, start=1):
         reasons = {"cash_securing_puts": not_tracked, "free_cash": not_tracked}
-        if account.get("cash") is None:
+        if account.cash is None:
             reasons["cash_balance"] = "missing: Schwab did not report cash for this account."
-        if account.get("account_type") is None:
+        if account.account_type is None:
             reasons["account_type"] = "missing: Schwab did not report an account type."
         accounts.append(
             CashAccountItem(
                 account=f"Account {number}",
-                account_type=account.get("account_type"),
-                cash_balance=account.get("cash"),
+                account_type=account.account_type,
+                cash_balance=account.cash,
                 null_reasons=reasons,
             )
         )
 
-    balances = [account.cash_balance for account in accounts]
-    if any(balance is None for balance in balances):
+    if any(account.cash is None for account in balances):
         reason = "missing: at least one account has no cash balance."
         totals: dict = {
             "null_reasons": {"total_cash_balance": reason, "total_free_cash": reason}
         }
     else:
-        total = round(sum(balances), 2)
+        total = round(sum(account.cash for account in balances), 2)
         totals = {"total_cash_balance": total, "total_free_cash": round(total - secured, 2)}
     return CashResponse(
         as_of=_now(),
         source=source,
         notes=notes,
-        balances_as_of=cached.cached_at.isoformat(),
+        balances_as_of=balances_as_of,
         accounts=accounts,
         total_cash_securing_puts=secured,
         **totals,
@@ -492,7 +512,7 @@ def scan_option_chain(
     symbols = _clean_tickers(tickers)
     rules = load_rules_config(db)
     watchlist = list_watchlist(db)
-    client, feed_reason = get_readonly_market_client(db)
+    client, feed_reason = get_readonly_client(db)
     positions = journal.get_positions(db, status="open") if strategy == "covered_call" else []
 
     def build_request(ticker: str, cost_basis: float | None) -> OptionScanRequest:

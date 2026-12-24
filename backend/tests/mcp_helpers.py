@@ -2,7 +2,6 @@
 
 import base64
 import hashlib
-import json
 import re
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -179,7 +178,7 @@ def get_code(client) -> tuple[str, str]:
 # --- Seed data ---
 
 
-def seed(session_factory, *, token_minutes=20, balances=True) -> None:
+def seed(session_factory, *, token_minutes=20) -> None:
     """One wheel position with an open call, one open put, and a mix of trades."""
     with session_factory() as db:
         db.add_all(
@@ -218,21 +217,6 @@ def seed(session_factory, *, token_minutes=20, balances=True) -> None:
                 ),
             ]
         )
-        if balances:
-            account = {
-                "account_id_masked": f"****{ACCOUNT_NUMBER[-4:]}",
-                "account_type": "MARGIN",
-                "net_liquidation": 30000.0,
-                "cash": 10000.0,
-            }
-            db.add(
-                AppSetting(
-                    key="schwab_account_value:__default__",
-                    value=json.dumps(
-                        {"status": "ok", "accounts": [account], "cached_at": iso(minutes=-1)}
-                    ),
-                )
-            )
         db.commit()
 
 
@@ -264,3 +248,16 @@ def fake_chain(_self, ticker, contract_type="ALL", from_date=None, to_date=None,
         "callExpDateMap": {},
         "putExpDateMap": {expiration: contract(12.0, 0.25, -0.25)},
     }
+
+
+def fake_accounts(_self):
+    """Schwab's raw shape, real account number included."""
+    return [
+        {
+            "securitiesAccount": {
+                "accountNumber": ACCOUNT_NUMBER,
+                "type": "MARGIN",
+                "currentBalances": {"liquidationValue": 30000.0, "cashBalance": 10000.0},
+            }
+        }
+    ]

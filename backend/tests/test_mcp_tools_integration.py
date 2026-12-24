@@ -9,11 +9,13 @@ import pytest
 from app.config import settings
 from app.mcp_server import data
 from app.models.database import AppSetting, Trade
-from app.services import schwab_auth
+from app.services import schwab_account_value, schwab_auth, schwab_client
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
 from app.services.schwab_client import SchwabClient, SchwabClientError
 
 from . import mcp_helpers as h
+
+REAL_GET_ACCOUNTS = SchwabClient.get_accounts
 
 TOOLS = {
     "get_positions": {},
@@ -29,6 +31,7 @@ TOOLS = {
 def mcp(tmp_path, monkeypatch):
     monkeypatch.setattr(SchwabClient, "get_quote", h.fake_quote)
     monkeypatch.setattr(SchwabClient, "get_option_chain", h.fake_chain)
+    monkeypatch.setattr(SchwabClient, "get_accounts", h.fake_accounts)
     with h.mcp_app(tmp_path, monkeypatch) as (client, sessions):
         token = h.issue(sessions).access_token
 
@@ -130,12 +133,50 @@ def test_cash_values(mcp):
 
 
 @pytest.mark.integration
-def test_cash_stale_balance_is_null(mcp):
-    h.seed(mcp.sessions, balances=False)
+def test_cash_is_read_live_and_not_saved(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    calls = []
+
+    def accounts(client):
+        calls.append(1)
+        return h.fake_accounts(client)
+
+    monkeypatch.setattr(SchwabClient, "get_accounts", accounts)
+    mcp("get_cash")
+    mcp("get_cash")
+    assert len(calls) == 2
+    assert schwab_account_value._cache == {}
+    with mcp.sessions() as db:
+        rows = db.query(AppSetting).filter(AppSetting.key.like("schwab_account_value%"))
+        assert rows.count() == 0
+
+
+@pytest.mark.integration
+def test_cash_missing_for_one_account_makes_totals_null(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    extra = {"securitiesAccount": {"accountNumber": "1", "type": "CASH"}}
+    monkeypatch.setattr(SchwabClient, "get_accounts", lambda c: [*h.fake_accounts(c), extra])
+    cash = mcp("get_cash")["structuredContent"]
+    assert [a["cash_balance"] for a in cash["accounts"]] == [10000.0, None]
+    assert cash["total_cash_balance"] is None
+    assert cash["total_free_cash"] is None
+
+
+@pytest.mark.integration
+def test_cash_failure_is_null_and_logs_no_response_body(mcp, monkeypatch, caplog):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(SchwabClient, "get_accounts", REAL_GET_ACCOUNTS)
+
+    def bad_request(url, **_kwargs):
+        body = {"accountNumber": h.ACCOUNT_NUMBER}
+        return httpx.Response(400, json=body, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(schwab_client.httpx, "get", bad_request)
     cash = mcp("get_cash")["structuredContent"]
     assert cash["total_free_cash"] is None
-    assert cash["null_reasons"]["total_free_cash"].startswith("balances_stale")
+    assert cash["null_reasons"]["total_free_cash"].startswith("balances_unavailable")
     assert cash["total_cash_securing_puts"] == 2400.0
+    assert h.ACCOUNT_NUMBER not in caplog.text
 
 
 @pytest.mark.integration
@@ -250,7 +291,9 @@ def test_tools_make_no_db_writes(mcp):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", ["get_positions", "get_open_options", "scan_option_chain"])
+@pytest.mark.parametrize(
+    "name", ["get_positions", "get_open_options", "get_cash", "scan_option_chain"]
+)
 def test_expired_schwab_token_is_refreshed_and_nothing_else_changes(mcp, monkeypatch, name):
     h.seed(mcp.sessions, token_minutes=-1)
     monkeypatch.setattr(settings, "schwab_app_key", "key")
