@@ -443,6 +443,46 @@ docker compose -f docker-compose.prod.yml restart caddy
 
 To remove basic auth, delete those lines from `.env` and restart Caddy.
 
+Basic auth covers the whole site, so it also blocks the Claude connector below.
+
+### Connect Claude
+
+Regress can act as a read-only custom connector, so you can ask Claude about your
+positions, open options, cash, trade history, option scans and trading rules. It
+cannot place, change or cancel an order, or change saved data.
+
+**Set it up once**
+
+1. Create a [GitHub OAuth App](https://github.com/settings/developers) just for
+   this, with the callback URL `https://<your-domain>/oauth/github/callback`.
+2. In the server's `.env`, set `MCP_GITHUB_CLIENT_ID` and
+   `MCP_GITHUB_CLIENT_SECRET`. Make sure `ALLOWED_USERS` holds only your GitHub
+   username: everyone listed there can connect, and if it is empty nobody can.
+3. Deploy, then restart Caddy so it picks up the new routes:
+   `docker compose -f docker-compose.prod.yml restart caddy`
+
+**Add it to Claude**
+
+1. In Claude, open **Settings → Connectors** and add a custom connector.
+2. Enter `https://<your-domain>/mcp`. Leave the client ID and secret empty.
+3. Select **Connect**, sign in to GitHub, and approve the request.
+
+**When a value is null**
+
+Claude gets a reason with every missing or stale value. The usual one is an expired
+Schwab token: it lasts 30 minutes, and the connector never refreshes it, because
+that would write to the database. Open the Regress dashboard, then ask again.
+
+**Revoke access**
+
+- Everything at once, on the server:
+  `docker compose -f docker-compose.prod.yml exec backend python -m app.cli mcp-revoke`
+- One person: remove them from `ALLOWED_USERS` and redeploy. Their tokens stop
+  working right away.
+- Turn the connector off: clear `MCP_GITHUB_CLIENT_ID` and redeploy.
+- Removing the connector in Claude, or the OAuth App's access in GitHub, does not
+  by itself cancel tokens already issued. Run the command above as well.
+
 ### DNS setup
 
 Create an **A record** in your DNS provider:
@@ -458,6 +498,7 @@ Caddy will automatically obtain and renew HTTPS certificates from Let's Encrypt 
 ```
 Internet → Caddy (HTTPS, :80/:443)
               ├── /api/*  → Backend (FastAPI, internal only)
+              ├── /mcp, /oauth/*, /.well-known/oauth-* → Backend (Claude connector)
               └── /*      → Frontend (nginx, internal only)
 ```
 

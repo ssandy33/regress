@@ -11,10 +11,13 @@ os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.routing import Route
 
 from app.auth import get_current_user
 from app.config import settings as app_settings
 from app.logging_config import setup_logging
+from app.mcp_auth.router import router as mcp_auth_router
+from app.mcp_server.server import mcp_endpoint
 from app.middleware import RequestLoggingMiddleware
 from app.models.database import init_db, SessionLocal
 from app.routers import assets, covered_call, dashboard, data, health, journal, legs, okrs, options, positions, regression, research, sessions, settings, watchlist
@@ -75,7 +78,8 @@ async def lifespan(app: FastAPI):
     if notifier.is_configured:
         notifier.notify_startup()
 
-    yield
+    async with mcp_endpoint.run():
+        yield
 
 
 def _run_security_checks():
@@ -170,6 +174,14 @@ app.include_router(legs.router, dependencies=[Depends(get_current_user)])
 app.include_router(covered_call.router, dependencies=[Depends(get_current_user)])
 app.include_router(okrs.router, dependencies=[Depends(get_current_user)])
 app.include_router(watchlist.router, dependencies=[Depends(get_current_user)])
+
+
+# Remote MCP server (issue #480). These do not use ``get_current_user``: /mcp
+# checks its own OAuth access tokens, and the OAuth routes are how a client gets
+# one. They are protocol endpoints defined by RFCs, so they stay out of the
+# OpenAPI snapshot. All of them answer 404 until MCP is configured.
+app.include_router(mcp_auth_router)
+app.router.routes.append(Route("/mcp", endpoint=mcp_endpoint))
 
 
 # --- Exception handlers ---

@@ -104,6 +104,10 @@ services:
       - DATABASE_URL=sqlite:///./data/regression_tool.db
       - NEXTAUTH_SECRET=${NEXTAUTH_SECRET:-}
       - ALLOWED_USERS=${ALLOWED_USERS:-}
+      # Remote MCP server (issue #480). Off until the OAuth App values are set.
+      - MCP_PUBLIC_URL=${MCP_PUBLIC_URL:-https://${DOMAIN}}
+      - MCP_GITHUB_CLIENT_ID=${MCP_GITHUB_CLIENT_ID:-}
+      - MCP_GITHUB_CLIENT_SECRET=${MCP_GITHUB_CLIENT_SECRET:-}
       - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
       - SCHWAB_ENCRYPTION_KEY=${SCHWAB_ENCRYPTION_KEY:-}
       - AXIOM_API_TOKEN=${AXIOM_API_TOKEN:-}

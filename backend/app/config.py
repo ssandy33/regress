@@ -1,5 +1,6 @@
 from typing import Literal, Optional
 
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
@@ -44,6 +45,17 @@ class Settings(BaseSettings):
     # See ``backend/app/logging_axiom.py`` and ``deploy/LOGGING.md``.
     axiom_api_token: Optional[str] = None
     axiom_dataset: str = "regression-tool"
+
+    # Remote MCP server (issue #480). Off unless the public URL, the GitHub
+    # OAuth App credentials and ``allowed_users`` are all set. The OAuth App is
+    # separate from the NextAuth one; its callback is
+    # ``<mcp_public_url>/oauth/github/callback``.
+    mcp_public_url: str = ""
+    mcp_github_client_id: str = ""
+    mcp_github_client_secret: str = ""
+    # Comma-separated, matched exactly.
+    mcp_allowed_redirect_uris: str = "https://claude.ai/api/mcp/auth_callback"
+    mcp_scan_calls_per_minute: int = Field(default=10, ge=1)
 
     # ``extra="ignore"`` so undeclared keys in ``.env`` (e.g. the
     # frontend-only NextAuth ``GITHUB_ID`` / ``GITHUB_SECRET``) do not trip

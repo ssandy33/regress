@@ -1,0 +1,578 @@
+"""Builds each MCP tool's response from the app's existing services (#480).
+
+Every function takes a read-only session and only reads.
+"""
+
+import logging
+import re
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from typing import Literal, Optional
+
+from sqlalchemy import and_, func, or_
+from sqlalchemy.orm import Session
+
+from app.mcp_server.readonly import get_readonly_market_client, market_source
+from app.mcp_server.schemas import (
+    CashAccountItem,
+    CashResponse,
+    OpenOptionItem,
+    OpenOptionsResponse,
+    PositionItem,
+    PositionsResponse,
+    RulesResponse,
+    ScanCandidate,
+    ScanResponse,
+    ScanTickerResult,
+    TradeHistoryResponse,
+    TradeItem,
+    TradeStatus,
+)
+from app.models.database import Position, Trade
+from app.models.schemas import OptionScanRequest
+from app.routers.options import _resolve_scan_rules
+from app.services import journal
+from app.services.alpha_vantage_client import get_cached_next_earnings_date
+from app.services.dashboard import (
+    QuoteView,
+    _compute_quote_freshness,
+    _fetch_option_chains_parallel,
+    _fetch_quotes_parallel,
+    _market_reference_now,
+)
+from app.services.dashboard_legs import (
+    OPTION_MULTIPLIER,
+    build_option_leg_index,
+    compute_dte,
+    derive_open_legs,
+)
+from app.services.options_scanner import OptionScanner, evaluate_watchlist_gate
+from app.services.rules_config import load_rules_config
+from app.services.schwab_account_value import get_cached_account_value
+from app.services.watchlist import list_watchlist
+
+logger = logging.getLogger(__name__)
+
+JOURNAL = "Regress journal"
+MAX_TRADES = 500
+MAX_SCAN_TICKERS = 20
+SCAN_WORKERS = 4
+_TICKER_RE = re.compile(r"[A-Z][A-Z0-9./-]{0,9}")
+
+Strategy = Literal["cash_secured_put", "covered_call"]
+
+
+class InvalidInputError(ValueError):
+    """Bad tool input. The message is safe to show to the caller."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# --- get_positions ---
+
+
+def _price_fields(view: QuoteView, reference: datetime) -> dict:
+    """Return the price fields, dropping any price not known to be fresh."""
+    age, stale, quoted_at = _compute_quote_freshness(view, reference)
+    if view.last is None:
+        reason = "quote_unavailable: Schwab returned no price."
+    elif quoted_at is None:
+        reason = "quote_time_missing: the price has no timestamp, so its age is unknown."
+    elif stale:
+        reason = f"quote_stale: the last quote is {age // 60} minutes old."
+    else:
+        return {"last_price": view.last, "last_price_as_of": quoted_at}
+    fields: dict = {"last_price_as_of": quoted_at, "null_reasons": {"last_price": reason}}
+    if quoted_at is None:
+        fields["null_reasons"]["last_price_as_of"] = reason
+    return fields
+
+
+def get_positions(db: Session) -> PositionsResponse:
+    positions = journal.get_positions(db, status="open")
+    client, feed_reason = get_readonly_market_client(db)
+    views: dict[str, QuoteView] = {}
+    if client is not None:
+        _prices, views, _failed = _fetch_quotes_parallel(
+            [p["ticker"] for p in positions], schwab_configured=True, db=db, client=client
+        )
+    reference = _market_reference_now(datetime.now(timezone.utc))
+
+    items = []
+    for position in positions:
+        if feed_reason:
+            price = {
+                "null_reasons": {"last_price": feed_reason, "last_price_as_of": feed_reason}
+            }
+        else:
+            price = _price_fields(views[position["ticker"]], reference)
+        items.append(
+            PositionItem(
+                ticker=position["ticker"],
+                shares=position["shares"],
+                broker_cost_basis=round(position["broker_cost_basis"], 2),
+                premiums_collected=round(position["total_premiums"], 2),
+                adjusted_cost_basis=round(position["adjusted_cost_basis"], 2),
+                **price,
+            )
+        )
+    items.sort(key=lambda item: item.ticker)
+    return PositionsResponse(
+        as_of=_now(), source=f"{JOURNAL}; prices: {market_source()}", positions=items
+    )
+
+
+# --- get_open_options ---
+
+
+def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptionItem:
+    premium, mark = leg["premium"], leg["current_mid"]
+    reasons: dict[str, str] = {}
+    if leg["dte"] < 0:
+        # An expired contract has no price, whatever a chain might still show.
+        mark = None
+        reasons["current_price"] = (
+            "expired: this contract is past expiration but still open in the journal."
+        )
+    elif mark is None:
+        reasons["current_price"] = feed_reason or (
+            "no_mark: Schwab has no current price for this contract."
+            if fetched
+            else "chain_unavailable: the option chain could not be loaded."
+        )
+
+    captured = leg["profit_target_status"]["captured_pct"] if mark is not None else None
+    if captured is None:
+        reasons["percent_of_max_profit_captured"] = reasons.get(
+            "current_price", "no_credit: no premium was received to measure against."
+        )
+    return OpenOptionItem(
+        ticker=leg["ticker"],
+        put_or_call=leg["type"],
+        strike=leg["strike"],
+        expiration=str(leg["expiration"])[:10],
+        contracts=leg["quantity"],
+        premium_received_per_share=premium,
+        premium_received_total=round(premium * OPTION_MULTIPLIER * leg["quantity"], 2),
+        current_price=mark,
+        percent_of_max_profit_captured=None if captured is None else round(captured * 100, 2),
+        null_reasons=reasons,
+    )
+
+
+def get_open_options(db: Session) -> OpenOptionsResponse:
+    positions = journal.get_positions(db, status="open")
+    tickers = {
+        position["ticker"]
+        for position in positions
+        for trade in position["trades"]
+        if trade["trade_type"] in ("sell_put", "sell_call") and not trade["closed_at"]
+    }
+    client, feed_reason = get_readonly_market_client(db)
+    chains: dict[str, dict] = {}
+    if client is not None:
+        chains, _failed = _fetch_option_chains_parallel(
+            tickers, schwab_configured=True, db=db, client=client
+        )
+    legs = derive_open_legs(positions, {}, option_marks=build_option_leg_index(chains))
+    return OpenOptionsResponse(
+        as_of=_now(),
+        source=f"{JOURNAL}; prices: {market_source()}",
+        notes=[
+            "Option prices are read from Schwab as this response is built. The time of each "
+            "contract's own last quote is not available, so thinly traded prices may lag."
+        ],
+        options=[_open_option(leg, feed_reason, leg["ticker"] in chains) for leg in legs],
+    )
+
+
+# --- get_cash ---
+
+
+def get_cash(db: Session) -> CashResponse:
+    notes = [
+        "Cash balances include the cash securing puts. Free cash is the balance less that cash.",
+        "Every short put is treated as fully cash-secured, even in a margin account.",
+    ]
+    secured, expired = 0.0, 0
+    for position in journal.get_positions(db, status="open"):
+        for trade in position["trades"]:
+            if trade["trade_type"] != "sell_put" or trade["closed_at"]:
+                continue
+            if compute_dte(trade["expiration"]) < 0:
+                expired += 1
+            else:
+                secured += trade["strike"] * OPTION_MULTIPLIER * trade["quantity"]
+    if expired:
+        notes.append(f"Left out {expired} expired put(s) still open in the journal.")
+    secured = round(secured, 2)
+
+    # The app caches balances under whichever account selection it last used.
+    # Each entry carries the full account list.
+    cached = get_cached_account_value(db) or get_cached_account_value(
+        db, sizing_cap_account="sum"
+    )
+    source = f"{JOURNAL}; balances: Schwab, cached by Regress"
+    if cached is None or not cached.accounts or cached.cached_at is None:
+        reason = (
+            "balances_stale: no Schwab balance from the last 15 minutes. "
+            "Open the Regress dashboard to refresh it, then try again."
+        )
+        return CashResponse(
+            as_of=_now(),
+            source=source,
+            notes=notes,
+            accounts=[],
+            total_cash_securing_puts=secured,
+            null_reasons=dict.fromkeys(
+                ("balances_as_of", "total_cash_balance", "total_free_cash"), reason
+            ),
+        )
+
+    not_tracked = "not_tracked: the journal does not record which account a put is in."
+    accounts = []
+    for number, account in enumerate(cached.accounts, start=1):
+        reasons = {"cash_securing_puts": not_tracked, "free_cash": not_tracked}
+        if account.get("cash") is None:
+            reasons["cash_balance"] = "missing: Schwab did not report cash for this account."
+        if account.get("account_type") is None:
+            reasons["account_type"] = "missing: Schwab did not report an account type."
+        accounts.append(
+            CashAccountItem(
+                account=f"Account {number}",
+                account_type=account.get("account_type"),
+                cash_balance=account.get("cash"),
+                null_reasons=reasons,
+            )
+        )
+
+    balances = [account.cash_balance for account in accounts]
+    if any(balance is None for balance in balances):
+        reason = "missing: at least one account has no cash balance."
+        totals: dict = {
+            "null_reasons": {"total_cash_balance": reason, "total_free_cash": reason}
+        }
+    else:
+        total = round(sum(balances), 2)
+        totals = {"total_cash_balance": total, "total_free_cash": round(total - secured, 2)}
+    return CashResponse(
+        as_of=_now(),
+        source=source,
+        notes=notes,
+        balances_as_of=cached.cached_at.isoformat(),
+        accounts=accounts,
+        total_cash_securing_puts=secured,
+        **totals,
+    )
+
+
+# --- get_trade_history ---
+
+
+_STOCK_TYPES = ("buy_stock", "sell_stock")
+_ASSIGNED = ("assignment", "called_away")
+_CLOSING_TYPES = ("buy_put_close", "buy_call_close", "expired", "sell_stock")
+
+
+def _trade_status(trade: Trade) -> TradeStatus:
+    if trade.trade_type in _ASSIGNED or trade.close_reason in ("assigned", "called_away"):
+        return "assigned"
+    if trade.close_reason == "rolled":
+        return "rolled"
+    if trade.closed_at or trade.trade_type in _CLOSING_TYPES:
+        return "closed"
+    return "opened"
+
+
+def _trade_item(trade: Trade, ticker: str) -> TradeItem:
+    reasons: dict[str, str] = {}
+    is_stock = trade.trade_type in _STOCK_TYPES
+    if is_stock:
+        for name in ("strike", "expiration", "premium_per_share"):
+            reasons[name] = "not_applicable: this is a stock trade."
+        if trade.unit_amount is None:
+            reasons["share_price"] = "missing: the journal has no price for this trade."
+    else:
+        reasons["share_price"] = "not_applicable: this is an option trade."
+    if not trade.closed_at:
+        reasons["closed_at"] = "not_recorded: the journal has no close date for this row."
+    if not trade.close_reason:
+        reasons["close_reason"] = "not_recorded: the journal has no close reason for this row."
+    return TradeItem(
+        ticker=ticker,
+        trade_type=trade.trade_type,
+        status=_trade_status(trade),
+        strike=None if is_stock else trade.strike,
+        expiration=None if is_stock else trade.expiration,
+        quantity=trade.quantity,
+        premium_per_share=None if is_stock else trade.premium,
+        share_price=trade.unit_amount if is_stock else None,
+        fees=trade.fees,
+        opened_at=trade.opened_at,
+        closed_at=trade.closed_at or None,
+        close_reason=trade.close_reason or None,
+        null_reasons=reasons,
+    )
+
+
+def get_trade_history(
+    db: Session,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    status: Optional[TradeStatus] = None,
+) -> TradeHistoryResponse:
+    if start_date and end_date and start_date > end_date:
+        raise InvalidInputError("start_date must not be after end_date.")
+
+    def in_range(column):
+        day = func.substr(column, 1, 10)
+        bounds = [column.is_not(None)]
+        if start_date:
+            bounds.append(day >= start_date.isoformat())
+        if end_date:
+            bounds.append(day <= end_date.isoformat())
+        return and_(*bounds)
+
+    rows = (
+        db.query(Trade, Position.ticker)
+        .join(Position, Trade.position_id == Position.id)
+        .filter(
+            Trade.trade_type != "dividend",
+            or_(in_range(Trade.opened_at), in_range(Trade.closed_at)),
+        )
+        .order_by(Trade.opened_at.desc(), Trade.id)
+        .all()
+    )
+    matching = [
+        (trade, ticker) for trade, ticker in rows if status in (None, _trade_status(trade))
+    ]
+    reasons = {}
+    if start_date is None:
+        reasons["start_date"] = "not_requested: no start date was given."
+    if end_date is None:
+        reasons["end_date"] = "not_requested: no end date was given."
+    return TradeHistoryResponse(
+        as_of=_now(),
+        source=JOURNAL,
+        notes=[
+            "A trade is included when it was opened or closed inside the date range. "
+            "Dividends are left out.",
+            "A roll shows as rolled only when the journal records it that way. Otherwise it "
+            "appears as a close and a new open.",
+        ],
+        start_date=start_date.isoformat() if start_date else None,
+        end_date=end_date.isoformat() if end_date else None,
+        total_matching=len(matching),
+        truncated=len(matching) > MAX_TRADES,
+        trades=[_trade_item(trade, ticker) for trade, ticker in matching[:MAX_TRADES]],
+        null_reasons=reasons,
+    )
+
+
+# --- scan_option_chain ---
+
+
+@dataclass(frozen=True)
+class ScanFilters:
+    """Caller overrides. ``None`` means use the saved rule."""
+
+    min_dte: Optional[int] = None
+    max_dte: Optional[int] = None
+    min_delta: Optional[float] = None
+    max_delta: Optional[float] = None
+    min_return_pct: Optional[float] = None
+    min_open_interest: Optional[int] = None
+    max_bid_ask_spread_pct: Optional[float] = None
+
+
+def _clean_tickers(tickers: list[str]) -> list[str]:
+    cleaned = list(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
+    if not cleaned:
+        raise InvalidInputError("Give at least one ticker.")
+    if len(cleaned) > MAX_SCAN_TICKERS:
+        raise InvalidInputError(f"Scan at most {MAX_SCAN_TICKERS} tickers at a time.")
+    if not all(_TICKER_RE.fullmatch(ticker) for ticker in cleaned):
+        raise InvalidInputError("One of the tickers is not valid.")
+    return cleaned
+
+
+def _not_scanned(ticker: str, reason: str) -> ScanTickerResult:
+    return ScanTickerResult(
+        ticker=ticker,
+        status="not_scanned",
+        null_reasons=dict.fromkeys(("current_price", "scanned_at", "next_earnings_date"), reason),
+    )
+
+
+def _basis_per_share(positions: list[dict], ticker: str) -> float | None:
+    """Broker basis per share, the same figure the app's own covered-call links use."""
+    held = [p for p in positions if p["ticker"] == ticker and p["shares"] > 0]
+    shares = sum(p["shares"] for p in held)
+    return round(sum(p["broker_cost_basis"] for p in held) / shares, 4) if shares else None
+
+
+def _candidate(strike) -> ScanCandidate:
+    reasons: dict[str, str] = {}
+    if strike.delta is None:
+        reasons["delta"] = "missing: no delta is available, so the delta filter was not applied."
+        reasons["delta_source"] = reasons["delta"]
+    if strike.breakeven is None:
+        reasons["breakeven"] = "not_applicable: only reported for cash-secured puts."
+    if strike.mid <= 0:
+        reasons["spread_percent"] = "missing: there is no mid price to measure against."
+    return ScanCandidate(
+        rank=strike.rank,
+        strike=strike.strike,
+        expiration=strike.expiration,
+        days_to_expiration=strike.dte,
+        bid=strike.bid,
+        ask=strike.ask,
+        mid=strike.mid,
+        spread_percent=(
+            round((strike.ask - strike.bid) / strike.mid * 100, 2) if strike.mid > 0 else None
+        ),
+        delta=strike.delta,
+        delta_source=None if strike.delta is None else strike.greeks_source,
+        open_interest=strike.open_interest,
+        volume=strike.volume,
+        premium_per_contract=strike.premium_per_contract,
+        return_percent=strike.return_on_capital_pct,
+        annualized_return_percent=strike.annualized_return_pct,
+        distance_from_price_percent=strike.distance_from_price_pct,
+        breakeven=strike.breakeven,
+        null_reasons=reasons,
+    )
+
+
+def _scan_one(scanner: OptionScanner, request: OptionScanRequest) -> ScanTickerResult:
+    try:
+        result = scanner.scan(request)
+    except Exception as exc:  # noqa: BLE001 — one bad ticker must not fail the rest.
+        logger.warning(
+            "mcp.scan_ticker",
+            extra={
+                "event": "mcp.scan_ticker",
+                "outcome": "failed",
+                "error_class": type(exc).__name__,
+            },
+        )
+        return _not_scanned(
+            request.ticker, "scan_failed: no option chain could be loaded for these dates."
+        )
+    earnings = result["earnings_date"]
+    reasons = {}
+    if earnings is None:
+        reasons["next_earnings_date"] = (
+            "not_cached: no recent earnings date is saved, so strikes near earnings were "
+            "not filtered out."
+        )
+    return ScanTickerResult(
+        ticker=request.ticker,
+        status="scanned",
+        current_price=result["current_price"],
+        scanned_at=result["scan_time"],
+        next_earnings_date=earnings,
+        candidates=[_candidate(strike) for strike in result["recommendations"]],
+        rejection_counts=Counter(
+            reason.split(":")[0]
+            for rejected in result["rejected"]
+            for reason in rejected.rejection_reasons
+        ),
+        null_reasons=reasons,
+    )
+
+
+def scan_option_chain(
+    db: Session, tickers: list[str], strategy: Strategy, filters: ScanFilters
+) -> ScanResponse:
+    symbols = _clean_tickers(tickers)
+    rules = load_rules_config(db)
+    watchlist = list_watchlist(db)
+    client, feed_reason = get_readonly_market_client(db)
+    positions = journal.get_positions(db, status="open") if strategy == "covered_call" else []
+
+    def build_request(ticker: str, cost_basis: float | None) -> OptionScanRequest:
+        request = OptionScanRequest(
+            ticker=ticker,
+            strategy=strategy,
+            cost_basis=cost_basis,
+            # The scanner insists on a figure but only uses it to size a trade,
+            # and sizes are not part of this response.
+            capital_available=1.0,
+            **vars(filters),
+        )
+        _resolve_scan_rules(request, rules)
+        return request
+
+    template = build_request(symbols[0], None)
+    if template.min_dte > template.max_dte or template.min_delta > template.max_delta:
+        raise InvalidInputError(
+            "A minimum is above its maximum. Any limit you leave out comes from your saved rules."
+        )
+
+    results: dict[str, ScanTickerResult] = {}
+    requests: list[OptionScanRequest] = []
+    for ticker in symbols:
+        gate = evaluate_watchlist_gate(ticker, watchlist)
+        basis = _basis_per_share(positions, ticker)
+        if not gate.allowed:
+            results[ticker] = _not_scanned(ticker, f"not_on_watchlist: {gate.reason}")
+        elif feed_reason:
+            results[ticker] = _not_scanned(ticker, feed_reason)
+        elif strategy == "covered_call" and not basis:
+            results[ticker] = _not_scanned(
+                ticker, "no_cost_basis: the journal shows no shares with a cost basis."
+            )
+        else:
+            requests.append(build_request(ticker, basis))
+
+    if requests:
+        scanner = OptionScanner(client=client, earnings_lookup=get_cached_next_earnings_date)
+        with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
+            for result in pool.map(lambda request: _scan_one(scanner, request), requests):
+                results[result.ticker] = result
+
+    applied = {name: getattr(template, name) for name in vars(filters)}
+    return ScanResponse(
+        as_of=_now(),
+        source=f"{market_source()}; rules, watchlist and cost basis: Regress",
+        notes=["Only tickers on your Regress watchlist are scanned."],
+        strategy=strategy,
+        filters={name: value for name, value in applied.items() if value is not None},
+        results=[results[ticker] for ticker in symbols],
+    )
+
+
+# --- get_rules ---
+
+
+def get_rules(db: Session) -> RulesResponse:
+    rules = load_rules_config(db)
+    # This rule can hold a masked account number, which never leaves the app.
+    account_hidden = rules.position.sizing_cap_account not in (None, "", "sum")
+    if account_hidden:
+        position = rules.position.model_copy(update={"sizing_cap_account": None})
+        rules = rules.model_copy(update={"position": position})
+    reasons = {
+        f"rules.{group}.{name}": "not_set: this limit is turned off."
+        for group, fields in rules.model_dump().items()
+        if isinstance(fields, dict)
+        for name, value in fields.items()
+        if value is None
+    }
+    if "rules.position.sizing_cap_account" in reasons:
+        reasons["rules.position.sizing_cap_account"] = (
+            "hidden: one specific account is selected, and account numbers are never returned."
+            if account_hidden
+            else "not_set: the first Schwab account is used."
+        )
+    return RulesResponse(
+        as_of=_now(),
+        source="Regress trading rules (saved settings, with defaults for anything unset)",
+        rules=rules,
+        null_reasons=reasons,
+    )

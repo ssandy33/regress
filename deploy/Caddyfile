@@ -45,6 +45,17 @@
 		}
 	}
 
+	# Remote MCP server and its OAuth endpoints (issue #480). The backend answers
+	# 404 on all of these until MCP is configured. Prod only: QA has no OAuth App.
+	@mcp path /mcp /oauth/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/* /.well-known/oauth-authorization-server
+	handle @mcp {
+		reverse_proxy backend:8000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
 	# API reverse proxy
 	handle /api/* {
 		reverse_proxy backend:8000 {

@@ -1,0 +1,371 @@
+"""OAuth and access control for the MCP endpoint (issue #480).
+
+Manual steps that are not automatable: creating the GitHub OAuth App, and adding
+the connector in Claude. See "Connect Claude" in the README.
+"""
+
+import time
+
+import pytest
+
+from app.config import settings
+from app.mcp_auth import store
+from app.models.database import McpOAuthClient, McpOAuthToken
+
+from . import mcp_helpers as h
+
+
+@pytest.fixture()
+def mcp(tmp_path, monkeypatch):
+    with h.mcp_app(tmp_path, monkeypatch) as pair:
+        yield pair
+
+
+def _assert_challenge(response):
+    assert response.status_code == 401
+    challenge = response.headers["WWW-Authenticate"]
+    assert challenge.startswith("Bearer ")
+    expected = f'{h.BASE_URL}/.well-known/oauth-protected-resource/mcp'
+    assert f'resource_metadata="{expected}"' in challenge
+
+
+# --- /mcp access ---
+
+
+@pytest.mark.integration
+def test_mcp_no_token_401_www_authenticate(mcp):
+    client, _ = mcp
+    _assert_challenge(h.rpc(client, "tools/list"))
+    _assert_challenge(client.get("/mcp"))
+
+
+@pytest.mark.integration
+def test_mcp_expired_token_401(mcp):
+    client, sessions = mcp
+    token = h.issue(sessions).access_token
+    assert h.rpc(client, "tools/list", token=token).status_code == 200
+    with sessions() as db:
+        db.query(McpOAuthToken).update({"expires_at": int(time.time()) - 1})
+        db.commit()
+    _assert_challenge(h.rpc(client, "tools/list", token=token))
+
+
+@pytest.mark.integration
+def test_mcp_rejects_unknown_and_refresh_tokens(mcp):
+    client, sessions = mcp
+    pair = h.issue(sessions)
+    _assert_challenge(h.rpc(client, "tools/list", token="nope"))
+    _assert_challenge(h.rpc(client, "tools/list", token=pair.refresh_token))
+
+
+@pytest.mark.integration
+def test_mcp_query_token_rejected(mcp):
+    client, sessions = mcp
+    token = h.issue(sessions).access_token
+    url = f"/mcp?access_token={token}"
+    _assert_challenge(h.rpc(client, "tools/list", url=url))
+    # Still refused when a valid header is sent as well.
+    _assert_challenge(h.rpc(client, "tools/list", token=token, url=url))
+
+
+@pytest.mark.integration
+def test_mcp_token_of_other_github_user_rejected(mcp):
+    client, sessions = mcp
+    token = h.issue(sessions, username="someone-else").access_token
+    _assert_challenge(h.rpc(client, "tools/list", token=token))
+
+
+@pytest.mark.integration
+def test_mcp_removing_user_cuts_off_issued_tokens(mcp, monkeypatch):
+    client, sessions = mcp
+    token = h.issue(sessions).access_token
+    monkeypatch.setattr(settings, "allowed_users", "another")
+    _assert_challenge(h.rpc(client, "tools/list", token=token))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "name", ["allowed_users", "mcp_public_url", "mcp_github_client_id", "mcp_github_client_secret"]
+)
+def test_mcp_is_off_unless_fully_configured(mcp, monkeypatch, name):
+    client, sessions = mcp
+    token = h.issue(sessions).access_token
+    monkeypatch.setattr(settings, name, "")
+    assert h.rpc(client, "tools/list", token=token).status_code == 404
+    assert client.get("/.well-known/oauth-authorization-server").status_code == 404
+    assert h.register(client).status_code == 404
+
+
+@pytest.mark.integration
+def test_mcp_foreign_origin_rejected(mcp):
+    client, sessions = mcp
+    token = h.issue(sessions).access_token
+    response = h.rpc(
+        client, "tools/list", token=token, headers={"Origin": "https://evil.example"}
+    )
+    assert response.status_code == 403
+
+
+# --- Metadata and registration ---
+
+
+@pytest.mark.integration
+def test_metadata_documents(mcp):
+    client, _ = mcp
+    for path in ("", "/mcp"):
+        resource = client.get(f"/.well-known/oauth-protected-resource{path}").json()
+        assert resource["resource"] == f"{h.BASE_URL}/mcp"
+        assert resource["authorization_servers"] == [h.BASE_URL]
+    server = client.get("/.well-known/oauth-authorization-server").json()
+    assert server["issuer"] == h.BASE_URL
+    assert server["code_challenge_methods_supported"] == ["S256"]
+    assert server["token_endpoint_auth_methods_supported"] == ["none"]
+    assert server["registration_endpoint"] == f"{h.BASE_URL}/oauth/register"
+
+
+@pytest.mark.integration
+def test_dcr_registers_claude_redirect(mcp):
+    client, _ = mcp
+    response = h.register(client, token_endpoint_auth_method="client_secret_post")
+    assert response.status_code == 201
+    body = response.json()
+    assert body["redirect_uris"] == [h.CLAUDE_CALLBACK]
+    assert body["token_endpoint_auth_method"] == "none"
+    assert "client_secret" not in body
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://evil.example/cb",
+        h.CLAUDE_CALLBACK + "/",
+        h.CLAUDE_CALLBACK + "?next=https://evil.example",
+        "http://claude.ai/api/mcp/auth_callback",
+    ],
+)
+def test_dcr_rejects_other_redirects(mcp, uri):
+    client, _ = mcp
+    response = h.register(client, redirect_uris=[h.CLAUDE_CALLBACK, uri])
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_redirect_uri"
+
+
+@pytest.mark.integration
+def test_abandoned_registrations_are_bounded(mcp, monkeypatch):
+    client, sessions = mcp
+    monkeypatch.setattr(store, "MAX_UNUSED_CLIENTS", 3)
+    with sessions() as db:
+        db.add(McpOAuthClient(client_id="c1", client_name="x", redirect_uris="[]", created_at=1))
+        db.commit()
+    h.issue(sessions)  # c1 holds tokens, so it must survive despite its age
+    for _ in range(6):
+        h.register(client)
+    with sessions() as db:
+        ids = {row.client_id for row in db.query(McpOAuthClient)}
+    assert "c1" in ids
+    assert len(ids) == 4
+
+
+# --- Authorize ---
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"code_challenge_method": "plain"},
+        {"code_challenge_method": None},
+        {"code_challenge": None},
+        {"code_challenge": "short"},
+    ],
+)
+def test_pkce_s256_required(mcp, overrides):
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    response = h.authorize(client, client_id, **overrides)
+    assert response.headers["location"].startswith(h.CLAUDE_CALLBACK)
+    assert h.query_of(response)["error"] == "invalid_request"
+
+
+@pytest.mark.integration
+def test_authorize_never_redirects_to_an_untrusted_address(mcp):
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    for response in (
+        h.authorize(client, client_id, redirect_uri="https://evil.example"),
+        h.authorize(client, "unknown"),
+    ):
+        assert response.status_code == 400
+        assert "location" not in response.headers
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "overrides, error",
+    [
+        ({"response_type": "token"}, "unsupported_response_type"),
+        ({"resource": "https://other.example/mcp"}, "invalid_target"),
+        ({"scope": "admin"}, "invalid_scope"),
+    ],
+)
+def test_authorize_errors_go_back_to_the_client(mcp, overrides, error):
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    query = h.query_of(h.authorize(client, client_id, **overrides))
+    assert query["error"] == error
+    assert query["state"] == "claude-state"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("login, status", [("intruder", 403), (None, 502)])
+def test_github_callback_other_user_denied(mcp, login, status):
+    client, sessions = mcp
+    client_id = h.register(client).json()["client_id"]
+    response = h.github_callback(client, h.authorize(client, client_id), login=login)
+    assert response.status_code == status
+    assert "<form" not in response.text
+    with sessions() as db:
+        assert db.query(McpOAuthToken).count() == 0
+
+
+@pytest.mark.integration
+def test_callback_is_bound_to_the_browser_and_single_use(mcp):
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    started = h.authorize(client, client_id)
+    client.cookies.clear()
+    assert h.github_callback(client, started).status_code == 400
+
+    started = h.authorize(client, client_id)
+    assert h.github_callback(client, started).status_code == 200
+    assert h.github_callback(client, started).status_code == 400
+
+
+@pytest.mark.integration
+def test_approval_page_and_cancel(mcp):
+    client, _ = mcp
+    client_id = h.register(client, client_name="<b>Claude</b>").json()["client_id"]
+    page = h.github_callback(client, h.authorize(client, client_id))
+    assert "claude.ai" in page.text
+    assert "<b>Claude</b>" not in page.text
+    assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
+    query = h.query_of(h.approve(client, page, decision="deny"))
+    assert query == {"error": "access_denied", "state": "claude-state"}
+
+
+# --- Tokens ---
+
+
+@pytest.mark.integration
+def test_full_sign_in_gives_a_working_token(mcp):
+    client, sessions = mcp
+    client_id, code = h.get_code(client)
+    response = h.exchange(client, client_id, code)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    body = response.json()
+    assert body["token_type"] == "Bearer"
+    assert body["expires_in"] == 3600
+    assert h.rpc(client, "tools/list", token=body["access_token"]).status_code == 200
+    with sessions() as db:
+        hashes = {row.token_hash for row in db.query(McpOAuthToken)}
+    assert not hashes & {body["access_token"], body["refresh_token"]}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"code_verifier": "w" * 64},
+        {"code_verifier": ""},
+        {"redirect_uri": "https://claude.ai/other"},
+        {"code": "wrong"},
+    ],
+)
+def test_code_exchange_rejects_mismatches(mcp, overrides):
+    client, _ = mcp
+    client_id, code = h.get_code(client)
+    response = h.exchange(client, client_id, **{"code": code, **overrides})
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.integration
+def test_code_cannot_be_used_by_another_client(mcp):
+    client, _ = mcp
+    _, code = h.get_code(client)
+    other = h.register(client).json()["client_id"]
+    assert h.exchange(client, other, code).json()["error"] == "invalid_grant"
+
+
+@pytest.mark.integration
+def test_code_replay_revokes_its_tokens(mcp):
+    client, _ = mcp
+    client_id, code = h.get_code(client)
+    token = h.exchange(client, client_id, code).json()["access_token"]
+    assert h.exchange(client, client_id, code).json()["error"] == "invalid_grant"
+    _assert_challenge(h.rpc(client, "tools/list", token=token))
+
+
+@pytest.mark.integration
+def test_refresh_rotation_and_reuse_revokes(mcp):
+    client, _ = mcp
+    client_id, code = h.get_code(client)
+    first = h.exchange(client, client_id, code).json()
+    second = h.refresh(client, client_id, first["refresh_token"]).json()
+    assert second["refresh_token"] != first["refresh_token"]
+    assert h.rpc(client, "tools/list", token=second["access_token"]).status_code == 200
+
+    replay = h.refresh(client, client_id, first["refresh_token"])
+    assert replay.status_code == 400
+    assert replay.json()["error"] == "invalid_grant"
+    assert h.refresh(client, client_id, second["refresh_token"]).status_code == 400
+    _assert_challenge(h.rpc(client, "tools/list", token=second["access_token"]))
+
+
+@pytest.mark.integration
+def test_refresh_refused_for_removed_user(mcp, monkeypatch):
+    client, _ = mcp
+    client_id, code = h.get_code(client)
+    tokens = h.exchange(client, client_id, code).json()
+    monkeypatch.setattr(settings, "allowed_users", "another")
+    response = h.refresh(client, client_id, tokens["refresh_token"])
+    assert response.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.integration
+def test_revoke_endpoint_ends_the_grant(mcp):
+    client, _ = mcp
+    client_id, code = h.get_code(client)
+    tokens = h.exchange(client, client_id, code).json()
+    form = {"token": tokens["refresh_token"], "client_id": client_id}
+    assert client.post("/oauth/revoke", data=form).status_code == 200
+    _assert_challenge(h.rpc(client, "tools/list", token=tokens["access_token"]))
+    assert client.post("/oauth/revoke", data={"token": "unknown"}).status_code == 200
+
+
+@pytest.mark.integration
+def test_cli_revoke_all(mcp, monkeypatch, capsys):
+    client, sessions = mcp
+    token = h.issue(sessions).access_token
+    from app import cli
+    from app.models import database
+
+    monkeypatch.setattr(database, "init_db", lambda: None)
+    monkeypatch.setattr("sys.argv", ["app.cli", "mcp-revoke"])
+    cli.main()
+    assert "Revoked 2 MCP token(s)" in capsys.readouterr().out
+    _assert_challenge(h.rpc(client, "tools/list", token=token))
+
+
+@pytest.mark.skip(reason="Manual: create the GitHub OAuth App (see README, Connect Claude).")
+@pytest.mark.integration
+def test_github_oauth_app_exists():
+    """Not automatable."""
+
+
+@pytest.mark.skip(reason="Manual: add the connector in Claude (see README, Connect Claude).")
+@pytest.mark.integration
+def test_connector_works_in_claude():
+    """Not automatable."""
