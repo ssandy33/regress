@@ -28,7 +28,8 @@ VERIFIER = "v" * 64
 CHALLENGE = (
     base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b"=").decode()
 )
-ACCOUNT_NUMBER = "98765432"
+# Letters, so that no timestamp or duration can contain its last four by chance.
+ACCOUNT_NUMBER = "9876WXYZ"
 SCHWAB_TOKEN = "schwab-secret-access-token"
 
 
