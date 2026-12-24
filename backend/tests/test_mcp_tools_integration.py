@@ -3,11 +3,14 @@
 import hashlib
 import logging
 
+import httpx
 import pytest
 
 from app.config import settings
 from app.mcp_server import data
 from app.models.database import AppSetting, Trade
+from app.services import schwab_auth
+from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
 from app.services.schwab_client import SchwabClient, SchwabClientError
 
 from . import mcp_helpers as h
@@ -247,25 +250,61 @@ def test_tools_make_no_db_writes(mcp):
 
 
 @pytest.mark.integration
-def test_expired_schwab_token_is_never_refreshed(mcp, monkeypatch):
+@pytest.mark.parametrize("name", ["get_positions", "get_open_options", "scan_option_chain"])
+def test_expired_schwab_token_is_refreshed_and_nothing_else_changes(mcp, monkeypatch, name):
     h.seed(mcp.sessions, token_minutes=-1)
-    from app.services import schwab_auth
+    monkeypatch.setattr(settings, "schwab_app_key", "key")
+    monkeypatch.setattr(settings, "schwab_app_secret", "secret")
+    posts = []
 
-    def fail(*_args, **_kwargs):
-        raise AssertionError("a read-only tool contacted Schwab's token endpoint")
+    def refresh(url, **kwargs):
+        posts.append(url)
+        body = {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 1800}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(schwab_auth.httpx, "post", refresh)
+
+    def snapshot():
+        with mcp.sessions() as db:
+            dump = list(db.connection().connection.driver_connection.iterdump())
+            saved = {row.key: row.value for row in db.query(AppSetting)}
+        return [line for line in dump if "'schwab_access_" not in line
+                and "'schwab_refresh_" not in line], saved
+
+    before, _ = snapshot()
+    result = mcp(name, **TOOLS[name])
+    after, saved = snapshot()
+
+    assert "schwab_" not in str(result["structuredContent"])  # no failure reason
+    assert "new-access" not in str(result)
+    assert posts == [schwab_auth.SCHWAB_TOKEN_URL]
+    assert saved["schwab_access_token"] == "new-access"
+    assert after == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "code, reason",
+    [
+        (SchwabAuthCode.TOKEN_MISSING, "schwab_not_connected"),
+        (SchwabAuthCode.TOKEN_EXPIRED, "schwab_sign_in_expired"),
+        (SchwabAuthCode.REFRESH_FAILED_401, "schwab_sign_in_expired"),
+        (SchwabAuthCode.NETWORK_ERROR, "schwab_refresh_failed"),
+    ],
+)
+def test_failed_schwab_refresh_gives_null_with_reason(mcp, monkeypatch, code, reason):
+    h.seed(mcp.sessions, token_minutes=-1)
+
+    def fail(_self, _db):
+        raise SchwabAuthError("detail", code=code)
 
     monkeypatch.setattr(schwab_auth.SchwabTokenManager, "_refresh_tokens", fail)
-    monkeypatch.setattr(schwab_auth.httpx, "post", fail)
     position = mcp("get_positions")["structuredContent"]["positions"][0]
     option = mcp("get_open_options")["structuredContent"]["options"][0]
     scan = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"][0]
-    assert position["last_price"] is None
-    for reasons, field in (
-        (position["null_reasons"], "last_price"),
-        (option["null_reasons"], "current_price"),
-        (scan["null_reasons"], "current_price"),
-    ):
-        assert reasons[field].startswith("schwab_token_expired")
+    for item, field in ((position, "last_price"), (option, "current_price"), (scan, "current_price")):
+        assert item[field] is None
+        assert item["null_reasons"][field].startswith(reason)
 
 
 @pytest.mark.integration

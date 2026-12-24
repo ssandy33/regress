@@ -39,8 +39,6 @@ class SchwabAuthCode(str, Enum):
     REFRESH_FAILED = "refresh_failed"
     NETWORK_ERROR = "network_error"
     API_401 = "api_401"
-    # A read-only caller found no usable access token and may not refresh (#480).
-    REFRESH_REQUIRED = "refresh_required"
 
 
 class SchwabAuthError(Exception):
@@ -105,40 +103,6 @@ class SchwabTokenManager:
         with self._lock:
             self._cached_access_token = None
             self._cached_access_token_expires = None
-
-    def get_access_token_without_refresh(self) -> str:
-        """Return the stored access token if it is still valid, else raise.
-
-        For read-only callers (the MCP tools, issue #480). Refreshing rotates
-        and persists tokens, which is a database write, so this never does it.
-        """
-        now = datetime.now(timezone.utc)
-        with self._lock:
-            token = self._cached_access_token
-            expires = self._cached_access_token_expires
-        if token and expires and expires > now:
-            return token
-
-        from app.models.database import AppSetting, SessionLocal
-        db = SessionLocal()
-        try:
-            token = _read_setting(db, "schwab_access_token")
-            entry = db.query(AppSetting).filter(
-                AppSetting.key == "schwab_access_token_expires"
-            ).first()
-            expires_raw = entry.value if entry else None
-        finally:
-            db.close()
-        if not token:
-            raise SchwabAuthError(
-                "Schwab is not connected.", code=SchwabAuthCode.TOKEN_MISSING
-            )
-        if not expires_raw or datetime.fromisoformat(expires_raw) <= now:
-            raise SchwabAuthError(
-                "The saved Schwab access token has expired.",
-                code=SchwabAuthCode.REFRESH_REQUIRED,
-            )
-        return token
 
     def get_access_token(self) -> str:
         """Return a valid access token, refreshing if needed."""

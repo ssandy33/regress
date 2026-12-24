@@ -449,7 +449,8 @@ Basic auth covers the whole site, so it also blocks the Claude connector below.
 
 Regress can act as a read-only custom connector, so you can ask Claude about your
 positions, open options, cash, trade history, option scans and trading rules. It
-cannot place, change or cancel an order, or change saved data.
+cannot place, change or cancel an order, or change your saved data. The one thing it
+saves is a refreshed Schwab token, the same way the app does.
 
 **Set it up once**
 
@@ -469,9 +470,12 @@ cannot place, change or cancel an order, or change saved data.
 
 **When a value is null**
 
-Claude gets a reason with every missing or stale value. The usual one is an expired
-Schwab token: it lasts 30 minutes, and the connector never refreshes it, because
-that would write to the database. Open the Regress dashboard, then ask again.
+Claude gets a reason with every missing or stale value. The usual ones:
+
+- **Prices:** the Schwab sign-in lasts 7 days. After that, reconnect it in Regress
+  settings.
+- **Cash:** balances come from the app's 15-minute cache. Open the Regress dashboard
+  to update them, then ask again.
 
 **Revoke access**
 

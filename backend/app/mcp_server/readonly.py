@@ -2,9 +2,12 @@
 
 * Database: a separate engine whose connections run with SQLite's
   ``query_only`` pragma, so a write fails inside SQLite whatever the code does.
-* Schwab: a client that offers only quotes and option chains, and that uses the
-  stored access token without ever refreshing it. A refresh would rotate and save
-  tokens. It has no account, order or transaction methods.
+* Schwab: a client that offers only quotes and option chains. It has no account,
+  order or transaction methods.
+
+There is one deliberate exception. When the saved Schwab access token has expired,
+``SchwabTokenManager`` refreshes it and saves the new tokens through its own
+connection, exactly as it does for the web app.
 """
 
 from sqlalchemy import create_engine, event
@@ -34,19 +37,23 @@ ReadOnlySession = sessionmaker(
 )
 
 
-class _NoRefreshSchwabClient(SchwabClient):
-    """``SchwabClient`` that never triggers a token refresh."""
+_NOT_CONNECTED = "schwab_not_connected: connect Schwab in Regress settings."
+_SIGN_IN_EXPIRED = "schwab_sign_in_expired: reconnect Schwab in Regress settings."
+_REFRESH_FAILED = "schwab_refresh_failed: the Schwab token could not be refreshed. Try again later."
 
-    def _headers(self) -> dict:
-        token = SchwabTokenManager().get_access_token_without_refresh()
-        return {"Authorization": f"Bearer {token}"}
+_AUTH_REASONS = {
+    SchwabAuthCode.TOKEN_MISSING: _NOT_CONNECTED,
+    SchwabAuthCode.NOT_CONFIGURED: _NOT_CONNECTED,
+    SchwabAuthCode.TOKEN_EXPIRED: _SIGN_IN_EXPIRED,
+    SchwabAuthCode.REFRESH_FAILED_401: _SIGN_IN_EXPIRED,
+}
 
 
 class ReadOnlyMarketClient:
     """Quotes and option chains, and nothing else."""
 
     def __init__(self) -> None:
-        self._client = _NoRefreshSchwabClient()
+        self._client = SchwabClient()
 
     def get_quote(self, ticker: str) -> dict:
         return self._client.get_quote(ticker)
@@ -58,18 +65,16 @@ class ReadOnlyMarketClient:
 def get_readonly_market_client(
     db: Session,
 ) -> tuple[ReadOnlyMarketClient | StubSchwabClient | None, str | None]:
-    """Return ``(client, None)``, or ``(None, reason)`` when prices are unavailable."""
+    """Return ``(client, None)``, or ``(None, reason)`` when prices are unavailable.
+
+    Refreshes the Schwab token first if it has expired.
+    """
     if settings.pricing_mode == "stub" and settings.app_env != "production":
         return StubSchwabClient(db), None
     try:
-        SchwabTokenManager().get_access_token_without_refresh()
+        SchwabTokenManager().get_access_token()
     except SchwabAuthError as exc:
-        if exc.code == SchwabAuthCode.REFRESH_REQUIRED:
-            return None, (
-                "schwab_token_expired: the saved Schwab token has expired and this read-only "
-                "server may not refresh it. Open the Regress dashboard, then try again."
-            )
-        return None, "schwab_not_connected: connect Schwab in Regress settings."
+        return None, _AUTH_REASONS.get(exc.code, _REFRESH_FAILED)
     return ReadOnlyMarketClient(), None
 
 

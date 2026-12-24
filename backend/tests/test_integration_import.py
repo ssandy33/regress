@@ -315,7 +315,6 @@ class TestImportAuthErrors:
             SchwabAuthCode.NOT_CONFIGURED: "Schwab app credentials are not configured. Please set up in Settings.",
             SchwabAuthCode.REFRESH_FAILED: "Schwab authentication failed. Please re-authorize in Settings.",
             SchwabAuthCode.NETWORK_ERROR: "Schwab authentication failed. Please re-authorize in Settings.",
-            SchwabAuthCode.REFRESH_REQUIRED: "Schwab authentication failed. Please re-authorize in Settings.",
         }
         assert set(cases.keys()) == set(SchwabAuthCode), "Missing code in test coverage"
         for code, expected in cases.items():
