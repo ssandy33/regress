@@ -1,0 +1,156 @@
+"""Response shapes for the MCP tools (issue #480).
+
+These are not HTTP route responses, so they live here and not in
+``app/models/schemas.py``. A value that is missing or stale is ``None``, and
+``null_reasons`` on the same object says why, keyed by field name.
+"""
+
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+from app.services.rules_config import RulesConfig
+
+TradeStatus = Literal["opened", "closed", "rolled", "assigned"]
+
+
+class WithReasons(BaseModel):
+    null_reasons: dict[str, str] = Field(
+        default_factory=dict, description="Why each null field on this object is null."
+    )
+
+
+class ToolResponse(WithReasons):
+    as_of: str = Field(description="When this response was built (UTC, ISO 8601).")
+    source: str = Field(description="Where the data came from.")
+    notes: list[str] = Field(default_factory=list, description="Limits to keep in mind.")
+
+
+class PositionItem(WithReasons):
+    ticker: str
+    shares: int
+    broker_cost_basis: float = Field(description="Total dollars, not per share.")
+    premiums_collected: float = Field(
+        description="Net option premium in dollars: credits received minus debits paid."
+    )
+    adjusted_cost_basis: float = Field(
+        description="Total dollars: broker cost basis less premiums it does not already include."
+    )
+    last_price: Optional[float] = None
+    last_price_as_of: Optional[str] = None
+
+
+class PositionsResponse(ToolResponse):
+    positions: list[PositionItem]
+
+
+class OpenOptionItem(WithReasons):
+    ticker: str
+    put_or_call: Literal["put", "call"]
+    strike: float
+    expiration: str
+    contracts: int
+    premium_received_per_share: Optional[float] = None
+    premium_received_total: Optional[float] = Field(
+        default=None, description="Dollars, before fees."
+    )
+    current_price: Optional[float] = Field(default=None, description="Option mark, per share.")
+    percent_of_max_profit_captured: Optional[float] = Field(
+        default=None, description="50 means half the premium is captured. Negative is a loss."
+    )
+
+
+class OpenOptionsResponse(ToolResponse):
+    options: list[OpenOptionItem]
+
+
+class CashAccountItem(WithReasons):
+    account: str = Field(description="A label, not an account number.")
+    account_type: Optional[str] = None
+    cash_balance: Optional[float] = Field(
+        default=None, description="Cash and money market, including cash securing puts."
+    )
+    cash_securing_puts: Optional[float] = None
+    free_cash: Optional[float] = None
+
+
+class CashResponse(ToolResponse):
+    balances_as_of: Optional[str] = None
+    accounts: list[CashAccountItem]
+    total_cash_balance: Optional[float] = None
+    total_cash_securing_puts: Optional[float] = Field(
+        default=None, description="Strike x 100 x contracts over all open short puts."
+    )
+    total_free_cash: Optional[float] = Field(
+        default=None, description="Total cash balance less cash securing puts."
+    )
+
+
+class TradeItem(WithReasons):
+    ticker: str
+    trade_type: str
+    status: TradeStatus = Field(description="The trade's status now, not on a past date.")
+    strike: Optional[float] = None
+    expiration: Optional[str] = None
+    quantity: int = Field(description="Contracts for options, shares for stock.")
+    premium_per_share: Optional[float] = Field(
+        default=None, description="Options only. Positive is a credit, negative a debit."
+    )
+    share_price: Optional[float] = Field(default=None, description="Stock trades only.")
+    fees: float
+    opened_at: str
+    closed_at: Optional[str] = None
+    close_reason: Optional[str] = None
+
+
+class TradeHistoryResponse(ToolResponse):
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    total_matching: int
+    truncated: bool
+    trades: list[TradeItem]
+
+
+class ScanCandidate(WithReasons):
+    rank: int
+    strike: float
+    expiration: str
+    days_to_expiration: int
+    bid: float
+    ask: float
+    mid: float
+    spread_percent: Optional[float] = None
+    delta: Optional[float] = None
+    delta_source: Optional[Literal["market", "calculated"]] = None
+    open_interest: int
+    volume: int
+    premium_per_contract: float
+    return_percent: float = Field(description="Premium over capital at risk, to expiration.")
+    annualized_return_percent: float
+    distance_from_price_percent: float
+    breakeven: Optional[float] = None
+
+
+class ScanTickerResult(WithReasons):
+    ticker: str
+    status: Literal["scanned", "not_scanned"]
+    current_price: Optional[float] = None
+    scanned_at: Optional[str] = None
+    next_earnings_date: Optional[str] = None
+    candidates: list[ScanCandidate] = Field(default_factory=list)
+    rejection_counts: dict[str, int] = Field(
+        default_factory=dict,
+        description="Why strikes were rejected, from the first 50 rejected strikes.",
+    )
+
+
+class ScanResponse(ToolResponse):
+    strategy: Literal["cash_secured_put", "covered_call"]
+    filters: dict[str, float] = Field(
+        description="The limits applied: your saved rules plus any you passed."
+    )
+    results: list[ScanTickerResult]
+
+
+class RulesResponse(ToolResponse):
+    rules: RulesConfig

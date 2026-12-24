@@ -31,7 +31,7 @@ from app.models.database import (
 from app.services import journal as journal_service
 from app.services.action_engine import compute_next_actions
 from app.services.alpha_vantage_client import get_cached_next_earnings_date
-from app.services.market_client import get_market_client
+from app.services.market_client import StubSchwabClient, get_market_client
 from app.services.dashboard_legs import (
     MARKET_TZ,
     build_option_leg_index,
@@ -265,6 +265,7 @@ def _fetch_quotes_parallel(
     tickers: Iterable[str],
     schwab_configured: bool,
     db: DBSession,
+    client: SchwabClient | StubSchwabClient | None = None,
 ) -> tuple[dict[str, float | None], dict[str, QuoteView], bool]:
     """Fetch live quotes for `tickers` concurrently. Returns
     (price_by_ticker, quote_view_by_ticker, schwab_failed_flag).
@@ -300,7 +301,8 @@ def _fetch_quotes_parallel(
     schwab_failed = False
     # Live Schwab client (prod default) or deterministic stub client on the QA
     # pricing_mode=="stub" path (issue #349). Behavior-neutral on prod.
-    client = get_market_client(db)
+    # A read-only caller (the MCP tools, #480) passes its own client.
+    client = client or get_market_client(db)
 
     def _fetch(ticker: str) -> tuple[str, QuoteView, bool]:
         try:
@@ -344,6 +346,7 @@ def _fetch_option_chains_parallel(
     tickers: Iterable[str],
     schwab_configured: bool,
     db: DBSession,
+    client: SchwabClient | StubSchwabClient | None = None,
 ) -> tuple[dict[str, dict], bool]:
     """Fetch raw Schwab option chains for `tickers` concurrently.
 
@@ -374,7 +377,8 @@ def _fetch_option_chains_parallel(
     schwab_failed = False
     # Live Schwab client (prod default) or deterministic stub client on the QA
     # pricing_mode=="stub" path (issue #349). Behavior-neutral on prod.
-    client = get_market_client(db)
+    # A read-only caller (the MCP tools, #480) passes its own client.
+    client = client or get_market_client(db)
 
     def _fetch(ticker: str) -> tuple[str, dict | None, bool]:
         try:

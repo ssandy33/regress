@@ -559,6 +559,7 @@
         "properties": {
           "entries": {
             "items": {
+              "additionalProperties": true,
               "type": "object"
             },
             "title": "Entries",
@@ -2480,6 +2481,7 @@
             "title": "Earnings Buffer Days"
           },
           "entry_rules_snapshot": {
+            "additionalProperties": true,
             "title": "Entry Rules Snapshot",
             "type": "object"
           },
@@ -5346,6 +5348,7 @@
       "SessionCreate": {
         "properties": {
           "config": {
+            "additionalProperties": true,
             "title": "Config",
             "type": "object"
           },
@@ -5380,6 +5383,7 @@
       "SessionResponse": {
         "properties": {
           "config": {
+            "additionalProperties": true,
             "title": "Config",
             "type": "object"
           },
@@ -5398,6 +5402,7 @@
           "results": {
             "anyOf": [
               {
+                "additionalProperties": true,
                 "type": "object"
               },
               {
@@ -6611,6 +6616,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "additionalProperties": true,
                   "title": "Response Health Check Api Health Get",
                   "type": "object"
                 }

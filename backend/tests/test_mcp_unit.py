@@ -1,0 +1,148 @@
+"""Unit tests for the MCP helpers that need no app or database (issue #480)."""
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from app.config import settings
+from app.mcp_auth import config
+from app.mcp_auth import router as oauth
+from app.mcp_server import data, readonly
+from app.mcp_server.server import RateLimiter, build_server
+from app.services.dashboard import QuoteView
+
+
+def _view(minutes_old=0, last=10.0):
+    quoted = datetime.now(timezone.utc) - timedelta(minutes=minutes_old)
+    return QuoteView(last=last, quote_time_ms=int(quoted.timestamp() * 1000))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "view, code",
+    [
+        (_view(minutes_old=40), "quote_stale"),
+        (_view(last=None), "quote_unavailable"),
+        (QuoteView(last=10.0), "quote_time_missing"),
+    ],
+)
+def test_null_with_reason_on_stale(view, code):
+    fields = data._price_fields(view, datetime.now(timezone.utc))
+    assert "last_price" not in fields
+    assert fields["null_reasons"]["last_price"].startswith(code)
+
+
+@pytest.mark.unit
+def test_fresh_price_is_returned():
+    fields = data._price_fields(_view(minutes_old=1), datetime.now(timezone.utc))
+    assert fields["last_price"] == 10.0
+    assert "null_reasons" not in fields
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "trade_type, closed_at, close_reason, expected",
+    [
+        ("sell_put", None, None, "opened"),
+        ("buy_stock", None, None, "opened"),
+        ("sell_put", "2026-01-01", "fifty_pct_target", "closed"),
+        ("buy_put_close", None, None, "closed"),
+        ("expired", None, None, "closed"),
+        ("sell_call", "2026-01-01", "rolled", "rolled"),
+        ("assignment", None, None, "assigned"),
+        ("sell_call", "2026-01-01", "called_away", "assigned"),
+    ],
+)
+def test_trade_status(trade_type, closed_at, close_reason, expected):
+    trade = SimpleNamespace(
+        trade_type=trade_type, closed_at=closed_at, close_reason=close_reason
+    )
+    assert data._trade_status(trade) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_all_tools_have_readonly_annotation():
+    tools = await build_server().list_tools()
+    assert len(tools) == 6
+    assert all(tool.annotations.readOnlyHint for tool in tools)
+
+
+@pytest.mark.unit
+def test_schwab_client_offers_only_reads_the_tools_need():
+    client = readonly.ReadOnlySchwabClient()
+    public = {name for name in dir(client) if not name.startswith("_")}
+    assert public == {"get_quote", "get_option_chain", "get_cash_balances"}
+
+
+@pytest.mark.unit
+def test_rate_limiter_is_per_user_and_refills(monkeypatch):
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr("app.mcp_server.server.time.monotonic", lambda: clock.now)
+    limiter = RateLimiter()
+    assert [limiter.retry_after("a", 2) for _ in range(2)] == [0.0, 0.0]
+    assert limiter.retry_after("a", 2) == pytest.approx(30)
+    assert limiter.retry_after("b", 2) == 0.0
+    clock.now += 30
+    assert limiter.retry_after("a", 2) == 0.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "url, enabled",
+    [
+        ("https://regress.example", True),
+        ("https://regress.example/", True),
+        ("http://localhost:8000", True),
+        ("http://regress.example", False),
+        ("https://regress.example/app", False),
+        ("", False),
+    ],
+)
+def test_enabled_needs_https_origin(monkeypatch, url, enabled):
+    for name, value in {
+        "mcp_public_url": url,
+        "mcp_github_client_id": "id",
+        "mcp_github_client_secret": "secret",
+        "allowed_users": "owner",
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    assert config.is_mcp_enabled() is enabled
+
+
+@pytest.mark.unit
+def test_empty_allow_list_allows_nobody(monkeypatch):
+    monkeypatch.setattr(settings, "allowed_users", "")
+    assert not config.is_user_allowed("owner")
+    monkeypatch.setattr(settings, "allowed_users", "Owner")
+    assert config.is_user_allowed("oWNER")
+    assert not config.is_user_allowed("")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "token_body, user_status, expected",
+    [
+        ({"access_token": "gh-token"}, 200, "owner"),
+        ({"error": "bad_verification_code"}, 200, None),
+        ({"access_token": "gh-token"}, 500, None),
+    ],
+)
+async def test_fetch_github_login(monkeypatch, token_body, user_status, expected):
+    def handler(request):
+        if str(request.url) == oauth.GITHUB_TOKEN_URL:
+            assert b"client_secret" in request.content
+            return httpx.Response(200, json=token_body)
+        assert request.headers["Authorization"] == "Bearer gh-token"
+        return httpx.Response(user_status, json={"login": "owner"})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        oauth.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    assert await oauth._fetch_github_login("code") == expected

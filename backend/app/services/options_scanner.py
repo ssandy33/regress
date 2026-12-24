@@ -1,7 +1,7 @@
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
-from typing import Optional
+from typing import Callable, Optional
 
 from app.models.schemas import (
     MarketContext,
@@ -94,7 +94,20 @@ class OptionScannerError(Exception):
 
 
 class OptionScanner:
-    """Scans option chains for wheel strategy opportunities (CC and CSP)."""
+    """Scans option chains for wheel strategy opportunities (CC and CSP).
+
+    ``client`` and ``earnings_lookup`` let a read-only caller (the MCP tools,
+    issue #480) supply versions that never write to the database. Left unset,
+    the scanner uses the normal Schwab client and Alpha Vantage lookup.
+    """
+
+    def __init__(
+        self,
+        client: Optional[SchwabClient] = None,
+        earnings_lookup: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> None:
+        self._client = client
+        self._earnings_lookup = earnings_lookup
 
     def scan(self, request: OptionScanRequest) -> dict:
         """Main entry point: fetch Schwab chain, filter strikes, rank, return.
@@ -114,7 +127,7 @@ class OptionScanner:
 
         contract_type = "CALL" if request.strategy == "covered_call" else "PUT"
 
-        client = SchwabClient()
+        client = self._client or SchwabClient()
         try:
             chain_data = client.get_option_chain(
                 request.ticker,
@@ -145,7 +158,8 @@ class OptionScanner:
         daily_volume = underlying.get("totalVolume")
 
         # Earnings date from Alpha Vantage (Schwab chains don't include this)
-        earnings_date = get_next_earnings_date(request.ticker)
+        lookup = self._earnings_lookup or get_next_earnings_date
+        earnings_date = lookup(request.ticker)
 
         # Market context: VIX from Schwab, 52-week data from underlying quote
         vix = self._get_vix(client)

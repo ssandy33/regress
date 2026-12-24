@@ -328,7 +328,11 @@ class TestErrorResponseLogging:
     """Tests for logging Schwab error response bodies (issue #73)."""
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("handler_name", list(HANDLER_CALL_ARGS.keys()))
+    # Not get_accounts: its body could carry account numbers (#480), and
+    # test_cash_failure_is_null_and_logs_no_response_body checks it stays out.
+    @pytest.mark.parametrize(
+        "handler_name", [name for name in HANDLER_CALL_ARGS if name != "get_accounts"]
+    )
     @patch("app.services.schwab_client.SchwabTokenManager")
     @patch("app.services.schwab_client.httpx.get")
     def test_error_logs_response_body(self, mock_get, mock_tm_cls, caplog, handler_name):
