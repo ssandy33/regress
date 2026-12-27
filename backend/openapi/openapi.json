@@ -5678,6 +5678,17 @@
             "title": "Mid",
             "type": "number"
           },
+          "monthly_return_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Monthly Return Pct"
+          },
           "open_interest": {
             "title": "Open Interest",
             "type": "integer"

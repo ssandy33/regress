@@ -240,7 +240,7 @@ function nearPassReturnBelow(match) {
   const pct = parseFloat(match[1]);
   const minPct = parseFloat(match[2]);
   const gap = minPct - pct;
-  return `Would pass — return ${fmtPct(pct, 2)} is below your ${fmtPct(minPct, 1)} target (${fmtPp(gap, 2)} short).`;
+  return `Would pass — monthly return ${fmtPct(pct, 2)} is below your ${fmtPct(minPct, 1)} target (${fmtPp(gap, 2)} short).`;
 }
 
 function nearPassReturnAbove(match) {

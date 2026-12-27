@@ -39,7 +39,7 @@ from app.models.database import Position, Trade
 from app.models.schemas import OptionScanRequest
 from app.routers.options import _resolve_scan_rules
 from app.services import journal
-from app.services.alpha_vantage_client import get_cached_next_earnings_date
+from app.services.alpha_vantage_client import lookup_next_earnings_date
 from app.services.dashboard import (
     QuoteView,
     _fetch_option_chains_parallel,
@@ -134,6 +134,13 @@ def get_positions(db: Session) -> PositionsResponse:
             view.quote_time_ms,
             feed_reason or "quote_unavailable: Schwab returned no price.",
         )
+        current_basis = position["current_shares_adjusted_basis"]
+        if current_basis is None:
+            price["null_reasons"]["current_shares_adjusted_basis"] = (
+                "no_shares: no shares are held."
+                if position["shares"] <= 0
+                else "not_known: the journal's trades do not add up to the shares held."
+            )
         items.append(
             PositionItem(
                 ticker=position["ticker"],
@@ -141,6 +148,9 @@ def get_positions(db: Session) -> PositionsResponse:
                 broker_cost_basis=round(position["broker_cost_basis"], 2),
                 premiums_collected=round(position["total_premiums"], 2),
                 adjusted_cost_basis=round(position["adjusted_cost_basis"], 2),
+                current_shares_adjusted_basis=(
+                    None if current_basis is None else round(current_basis, 2)
+                ),
                 **price,
             )
         )
@@ -413,6 +423,51 @@ def get_trade_history(
 
 # --- scan_option_chain ---
 
+# The scan request's name for each saved rule it applies, in ``get_rules`` terms.
+_SCAN_RULES = {
+    "entry.dte_range.min": "min_dte",
+    "entry.dte_range.max": "max_dte",
+    "entry.min_monthly_return_pct": "min_return_pct",
+    "entry.earnings_buffer_days": "exclude_earnings_dte",
+    "universe.min_open_interest": "min_open_interest",
+    "universe.max_bid_ask_spread_pct": "max_bid_ask_spread_pct",
+}
+_COVERED_CALL_RULES = {
+    "entry.delta_range_cc.min": "min_delta",
+    "entry.delta_range_cc.max": "max_delta",
+    "entry.min_call_distance_pct": "min_call_distance_pct",
+    "entry.min_call_distance_from_cost_basis_pct": "min_call_distance_from_cost_basis_pct",
+}
+_CASH_SECURED_PUT_RULES = {
+    "entry.delta_range_csp.min": "min_delta",
+    "entry.delta_range_csp.max": "max_delta",
+}
+# Checks that are part of the scan itself, with no saved setting.
+_BUILT_IN_SCAN_CHECKS = [
+    "watchlist: only tickers on the Regress watchlist are scanned.",
+    "itm_put: a put strike above the stock price is rejected.",
+    "zero_bid: a contract nobody is bidding on is rejected.",
+]
+_NOT_ENFORCED = {
+    "universe.min_iv_rank": (
+        "Not applied: Regress has no source for IV rank, so no strike is rejected for it."
+    )
+}
+# ``fails_10pct_rule`` dates from when the rule was always 10%. It is a saved setting now.
+_REJECTION_NAMES = {"fails_10pct_rule": "below_min_call_distance"}
+
+_NO_EARNINGS_DATE = {
+    "none_scheduled": "none_scheduled: Alpha Vantage lists no earnings date in the next 3 months.",
+    "no_api_key": (
+        "no_api_key: no Alpha Vantage key is set in Regress, so strikes near earnings were "
+        "not filtered out."
+    ),
+    "unavailable": (
+        "earnings_unavailable: Alpha Vantage did not return a date, possibly because its daily "
+        "limit was reached. Strikes near earnings were not filtered out."
+    ),
+}
+
 
 @dataclass(frozen=True)
 class ScanFilters:
@@ -446,6 +501,7 @@ def _not_scanned(ticker: str, reason: str) -> ScanTickerResult:
             **_null_price("current_price", reason),
             "scanned_at": reason,
             "next_earnings_date": reason,
+            "cost_basis_per_share": reason,
         },
     )
 
@@ -483,6 +539,7 @@ def _candidate(strike) -> ScanCandidate:
         volume=strike.volume,
         premium_per_contract=strike.premium_per_contract,
         return_percent=strike.return_on_capital_pct,
+        monthly_return_percent=strike.monthly_return_pct,
         annualized_return_percent=strike.annualized_return_pct,
         distance_from_price_percent=strike.distance_from_price_pct,
         breakeven=strike.breakeven,
@@ -490,7 +547,10 @@ def _candidate(strike) -> ScanCandidate:
     )
 
 
-def _scan_one(scanner: OptionScanner, request: OptionScanRequest) -> ScanTickerResult:
+def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
+    # Not saved, because the connector never writes to the database.
+    earnings = lookup_next_earnings_date(request.ticker, save=False)
+    scanner = OptionScanner(client=client, earnings_lookup=lambda _ticker: earnings.date)
     try:
         result = scanner.scan(request)
     except Exception as exc:  # noqa: BLE001 — one bad ticker must not fail the rest.
@@ -512,22 +572,21 @@ def _scan_one(scanner: OptionScanner, request: OptionScanRequest) -> ScanTickerR
         "quote_unavailable: Schwab returned no price.",
     )
     reasons = price["null_reasons"]
-    earnings = result["earnings_date"]
-    if earnings is None:
-        reasons["next_earnings_date"] = (
-            "not_cached: no recent earnings date is saved, so strikes near earnings were "
-            "not filtered out."
-        )
+    if earnings.date is None:
+        reasons["next_earnings_date"] = _NO_EARNINGS_DATE[earnings.status]
+    if request.cost_basis is None:
+        reasons["cost_basis_per_share"] = "not_applicable: only used for covered calls."
     return ScanTickerResult(
         ticker=request.ticker,
         status="scanned",
         scanned_at=result["scan_time"],
-        next_earnings_date=earnings,
+        next_earnings_date=earnings.date,
+        cost_basis_per_share=request.cost_basis,
         candidates=[_candidate(strike) for strike in result["recommendations"]],
         rejection_counts=Counter(
-            reason.split(":")[0]
+            _REJECTION_NAMES.get(name, name)
             for rejected in result["rejected"]
-            for reason in rejected.rejection_reasons
+            for name in (reason.split(":")[0] for reason in rejected.rejection_reasons)
         ),
         **price,
     )
@@ -578,18 +637,20 @@ def scan_option_chain(
             requests.append(build_request(ticker, basis))
 
     if requests:
-        scanner = OptionScanner(client=client, earnings_lookup=get_cached_next_earnings_date)
         with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
-            for result in pool.map(lambda request: _scan_one(scanner, request), requests):
+            for result in pool.map(lambda request: _scan_one(client, request), requests):
                 results[result.ticker] = result
 
-    applied = {name: getattr(template, name) for name in vars(filters)}
+    names = _SCAN_RULES | (
+        _COVERED_CALL_RULES if strategy == "covered_call" else _CASH_SECURED_PUT_RULES
+    )
     return ScanResponse(
         as_of=_now(),
         source=f"{market_source()}; rules, watchlist and cost basis: Regress",
         notes=["Only tickers on your Regress watchlist are scanned."],
         strategy=strategy,
-        filters={name: value for name, value in applied.items() if value is not None},
+        filters={rule: getattr(template, name) for rule, name in names.items()},
+        rules_not_applied=_NOT_ENFORCED,
         results=[results[ticker] for ticker in symbols],
     )
 
@@ -621,5 +682,7 @@ def get_rules(db: Session) -> RulesResponse:
         as_of=_now(),
         source="Regress trading rules (saved settings, with defaults for anything unset)",
         rules=rules,
+        rules_not_applied=_NOT_ENFORCED,
+        built_in_scan_checks=_BUILT_IN_SCAN_CHECKS,
         null_reasons=reasons,
     )

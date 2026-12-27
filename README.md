@@ -478,6 +478,9 @@ closed) or `stale`. The usual reason for a null is the Schwab sign-in, which las
 After that, prices and cash balances stay null until you reconnect Schwab in Regress
 settings.
 
+Scans look up a missing earnings date from Alpha Vantage, which counts toward its daily
+limit. The connector keeps the date in memory and does not save it.
+
 **Revoke access**
 
 - Everything at once, on the server:

@@ -6,7 +6,9 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models.database import Position, Trade, TradeEntryCompliance
 from app.models.schemas import PositionCreate, PositionUpdate, TradeCreate, TradeUpdate
+from app.services.covered_call_rule import required_call_strike
 from app.services.positions import compute_assignment_netting
+from app.services.rules_config import DEFAULT_RULES_CONFIG, load_rules_config
 
 logger = logging.getLogger(__name__)
 
@@ -34,15 +36,61 @@ def compute_adjusted_basis(broker_cost_basis: float, total_premiums: float) -> f
     return broker_cost_basis - total_premiums
 
 
-def compute_min_cc_strike(adjusted_basis: float, shares: int) -> float:
-    """Minimum compliant covered-call strike = (adjusted_basis / shares) * 1.10.
+def compute_min_cc_strike(
+    adjusted_basis: float,
+    shares: int,
+    min_call_distance_pct: float = DEFAULT_RULES_CONFIG.entry.min_call_distance_pct,
+) -> float:
+    """Lowest covered-call strike that keeps the saved distance above adjusted basis.
 
-    Rounded to 2 decimal places.
+    ``min_call_distance_pct`` is the trader's saved rule. Rounded to 2 decimal places.
     """
     if shares <= 0:
         logger.warning("compute_min_cc_strike called with shares=%d", shares)
         return 0.0
-    return round((adjusted_basis / shares) * 1.10, 2)
+    return required_call_strike(adjusted_basis / shares, min_call_distance_pct)
+
+
+def compute_current_shares_adjusted_basis(
+    trades: list, shares: int, broker_cost_basis: float
+) -> float | None:
+    """Broker basis less the net premiums since the current shares were acquired.
+
+    ``adjusted_cost_basis`` subtracts every premium in the position's history,
+    including those earned on earlier shares that were since called away or sold.
+    This counts only premiums received or paid after the holding last went from zero
+    shares to some. Premium from an assigned put is already in the broker basis, so
+    it is not subtracted again.
+
+    Returns ``None`` when no shares are held, or when the trades do not add up to
+    ``shares`` (a position entered by hand), because the start is then unknown.
+    """
+    # The same order and share counts as ``positions.recompute_position_state``.
+    ordered = sorted(trades, key=lambda t: (t.opened_at or "", t.id or ""))
+    held = 0
+    since_acquired: list = []
+    for trade in ordered:
+        before = held
+        quantity = int(trade.quantity or 1)
+        if trade.trade_type == "assignment":
+            held += quantity * 100
+        elif trade.trade_type == "called_away":
+            held -= min(quantity * 100, held)
+        elif trade.trade_type == "buy_stock":
+            held += quantity
+        elif trade.trade_type == "sell_stock" and quantity <= held:
+            held -= quantity
+        if before == 0:
+            since_acquired = []
+        else:
+            since_acquired.append(trade)
+    if held <= 0 or held != shares:
+        return None
+    netted = compute_assignment_netting(trades)
+    premiums = compute_total_premiums(since_acquired) - sum(
+        netted.get(trade.id, 0.0) for trade in since_acquired
+    )
+    return broker_cost_basis - premiums
 
 
 def compute_per_share_basis(total: float, shares: int) -> float | None:
@@ -145,7 +193,10 @@ def _build_trade_response(trade: Trade) -> dict:
     }
 
 
-def _build_position_response(position: Position) -> dict:
+def _build_position_response(
+    position: Position,
+    min_call_distance_pct: float = DEFAULT_RULES_CONFIG.entry.min_call_distance_pct,
+) -> dict:
     """Build a PositionResponse dict from a Position ORM object.
 
     ``total_premiums`` reports the gross premium collected/paid across every
@@ -177,7 +228,7 @@ def _build_position_response(position: Position) -> dict:
         min_compliant_cc_strike = 0.0
     else:
         min_compliant_cc_strike = compute_min_cc_strike(
-            adjusted_cost_basis, position.shares
+            adjusted_cost_basis, position.shares, min_call_distance_pct
         )
 
     # Issue #320: per-share basis so the Positions table reads against the
@@ -204,6 +255,10 @@ def _build_position_response(position: Position) -> dict:
         "notes": position.notes,
         "total_premiums": total_premiums,
         "adjusted_cost_basis": adjusted_cost_basis,
+        # For the MCP connector; the web API does not return it.
+        "current_shares_adjusted_basis": compute_current_shares_adjusted_basis(
+            trades, position.shares, position.broker_cost_basis
+        ),
         "broker_cost_basis_per_share": broker_cost_basis_per_share,
         "adjusted_cost_basis_per_share": adjusted_cost_basis_per_share,
         "min_compliant_cc_strike": min_compliant_cc_strike,
@@ -221,7 +276,8 @@ def get_positions(db: Session, status: str | None = None) -> list[dict]:
     if status is not None:
         query = query.filter(Position.status == status)
     positions = query.all()
-    return [_build_position_response(p) for p in positions]
+    distance = load_rules_config(db).entry.min_call_distance_pct
+    return [_build_position_response(p, distance) for p in positions]
 
 
 def get_position(db: Session, position_id: str) -> dict | None:
@@ -229,7 +285,9 @@ def get_position(db: Session, position_id: str) -> dict | None:
     position = db.query(Position).filter(Position.id == position_id).first()
     if position is None:
         return None
-    return _build_position_response(position)
+    return _build_position_response(
+        position, load_rules_config(db).entry.min_call_distance_pct
+    )
 
 
 def create_position(db: Session, data: PositionCreate) -> dict:
@@ -259,7 +317,9 @@ def create_position(db: Session, data: PositionCreate) -> dict:
         raise
     db.refresh(position)
     logger.info("Created position %s for %s", position.id, position.ticker)
-    return _build_position_response(position)
+    return _build_position_response(
+        position, load_rules_config(db).entry.min_call_distance_pct
+    )
 
 
 def update_position(db: Session, position_id: str, data: PositionUpdate) -> dict | None:
@@ -279,7 +339,9 @@ def update_position(db: Session, position_id: str, data: PositionUpdate) -> dict
         raise
     db.refresh(position)
     logger.info("Updated position %s", position_id)
-    return _build_position_response(position)
+    return _build_position_response(
+        position, load_rules_config(db).entry.min_call_distance_pct
+    )
 
 
 def create_trade(db: Session, data: TradeCreate) -> dict | None:

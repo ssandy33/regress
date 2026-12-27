@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from app.config import settings
 from app.mcp_server import data
 from app.models.database import AppSetting, Trade
-from app.services import schwab_account_value, schwab_auth, schwab_client
+from app.services import alpha_vantage_client, schwab_account_value, schwab_auth, schwab_client
 from app.services.dashboard import QuoteView, _build_position_rows
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
 from app.services.schwab_client import SchwabClient, SchwabClientError
@@ -91,6 +92,8 @@ def test_positions_values(mcp):
     assert (aapl["ticker"], aapl["shares"], aapl["last_price"]) == ("AAPL", 100, 160.0)
     assert aapl["premiums_collected"] == 300.0
     assert aapl["adjusted_cost_basis"] == 14700.0
+    assert aapl["current_shares_adjusted_basis"] == 14700.0
+    assert ford["null_reasons"]["current_shares_adjusted_basis"].startswith("no_shares")
     assert (ford["ticker"], ford["last_price"]) == ("F", 13.0)
 
 
@@ -281,13 +284,13 @@ def test_trade_history_filters(mcp):
 def test_scan_values(mcp):
     h.seed(mcp.sessions)
     body = mcp(
-        "scan_option_chain", tickers=["f", "TSLA"], min_return_percent=1, max_delta=0.4
+        "scan_option_chain", tickers=["f", "TSLA"], min_monthly_return_percent=1, max_delta=0.4
     )["structuredContent"]
     ford, tesla = body["results"]
     assert ford["status"] == "scanned"
     assert ford["candidates"][0]["strike"] == 12.0
     assert ford["candidates"][0]["return_percent"] == pytest.approx(2.0833)
-    assert body["filters"]["max_delta"] == 0.4
+    assert body["filters"]["entry.delta_range_csp.max"] == 0.4
     assert tesla["status"] == "not_scanned"
     assert tesla["null_reasons"]["current_price"].startswith("not_on_watchlist")
 
@@ -301,7 +304,7 @@ def test_scan_values(mcp):
 def test_scan_covered_call_uses_held_basis(mcp):
     h.seed(mcp.sessions)
     body = mcp(
-        "scan_option_chain", tickers=["AAPL", "F"], strategy="covered_call", min_return_percent=0
+        "scan_option_chain", tickers=["AAPL", "F"], strategy="covered_call", min_monthly_return_percent=0
     )["structuredContent"]
     apple, ford = body["results"]
     assert apple["candidates"][0]["strike"] == 170.0
@@ -472,3 +475,97 @@ def test_internal_errors_are_generic(mcp, monkeypatch):
     result = mcp("get_rules")
     assert result["isError"]
     assert "secret detail" not in str(result)
+
+
+def _save_rules(mcp, value):
+    with mcp.sessions() as db:
+        db.add(AppSetting(key="rules_config", value=value))
+        db.commit()
+
+
+@pytest.mark.integration
+def test_covered_call_scan_uses_the_saved_call_distance(mcp):
+    h.seed(mcp.sessions)
+
+    def scan():
+        body = mcp(
+            "scan_option_chain", tickers=["AAPL"], strategy="covered_call",
+            min_monthly_return_percent=0,
+        )["structuredContent"]
+        return body["filters"]["entry.min_call_distance_pct"], body["results"][0]
+
+    # AAPL's one call is at $170, 13.3% above its $150 broker basis.
+    distance, result = scan()
+    assert (distance, len(result["candidates"])) == (10.0, 1)
+    assert result["cost_basis_per_share"] == 150.0
+
+    _save_rules(mcp, '{"entry": {"min_call_distance_pct": 15}}')
+    distance, result = scan()
+    assert (distance, result["candidates"]) == (15.0, [])
+    assert result["rejection_counts"] == {"below_min_call_distance": 1}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("strategy", ["cash_secured_put", "covered_call"])
+def test_get_rules_lists_every_rule_a_scan_applies(mcp, strategy):
+    h.seed(mcp.sessions)
+    scan = mcp("scan_option_chain", tickers=["F"], strategy=strategy)["structuredContent"]
+    rules = mcp("get_rules")["structuredContent"]
+    for name, applied in scan["filters"].items():
+        saved = rules["rules"]
+        for part in name.split("."):
+            saved = saved[part]
+        assert saved == applied, name
+    assert {check.split(":")[0] for check in rules["built_in_scan_checks"]} == {
+        "watchlist", "itm_put", "zero_bid",
+    }
+
+
+@pytest.mark.integration
+def test_iv_rank_is_reported_as_not_applied(mcp):
+    h.seed(mcp.sessions)
+    scan = mcp("scan_option_chain", tickers=["F"])["structuredContent"]
+    rules = mcp("get_rules")["structuredContent"]
+    assert "no source for IV rank" in scan["rules_not_applied"]["universe.min_iv_rank"]
+    assert rules["rules_not_applied"] == scan["rules_not_applied"]
+    assert "universe.min_iv_rank" not in scan["filters"]
+
+
+@pytest.mark.integration
+def test_scan_fetches_a_missing_earnings_date_without_saving_it(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
+    csv = f"symbol,reportDate\nF,{h.day(25)}"
+    response = Mock(status_code=200, text=csv, headers={"content-type": "text/csv"})
+    fetch = Mock(return_value=response)
+    monkeypatch.setattr(alpha_vantage_client.requests, "get", fetch)
+
+    for _ in range(2):
+        body = mcp("scan_option_chain", tickers=["F"])["structuredContent"]
+        assert body["results"][0]["next_earnings_date"] == h.day(25)
+    fetch.assert_called_once()
+    with mcp.sessions() as db:
+        saved = [key for (key,) in db.query(AppSetting.key)]
+    assert not [key for key in saved if key.startswith(alpha_vantage_client._DB_KEY_PREFIX)]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "key,fetch,reason",
+    [
+        ("", {}, "no_api_key"),
+        ("key", {"side_effect": httpx.ConnectError("down")}, "earnings_unavailable"),
+        (
+            "key",
+            {"return_value": Mock(text="symbol,reportDate", headers={"content-type": "text/csv"})},
+            "none_scheduled",
+        ),
+    ],
+)
+def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, reason):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: key)
+    monkeypatch.setattr(alpha_vantage_client.requests, "get", Mock(**fetch))
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["status"] == "scanned"
+    assert ford["null_reasons"]["next_earnings_date"].startswith(reason)

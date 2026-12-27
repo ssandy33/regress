@@ -224,7 +224,7 @@ function ExpandedDetails({ strike, strategy = 'covered_call', costBasis = null }
             <RuleCheck label="DTE Range" passed={strike.rule_compliance.passes_dte_range} />
             <RuleCheck label="Delta Range" passed={strike.rule_compliance.passes_delta_range} />
             <RuleCheck label="Earnings Check" passed={strike.rule_compliance.passes_earnings_check} />
-            <RuleCheck label="Return Target" passed={strike.rule_compliance.passes_return_target} />
+            <RuleCheck label="Monthly Return Target" passed={strike.rule_compliance.passes_return_target} />
           </div>
           {strike.flags.length > 0 && (
             <div className="mt-2 text-xs text-yellow-600 dark:text-yellow-400">

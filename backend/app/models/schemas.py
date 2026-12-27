@@ -242,6 +242,8 @@ class StrikeRecommendation(BaseModel):
     premium_per_contract: float
     total_premium: float
     return_on_capital_pct: float
+    # ``return_on_capital_pct`` over a 30-day month, which the return rule checks.
+    monthly_return_pct: Optional[float] = None
     annualized_return_pct: float
     distance_from_price_pct: float
     distance_from_basis_pct: Optional[float] = None
@@ -297,6 +299,7 @@ class OptionScanRequest(BaseModel):
     # Entry-rule fields — None means "resolve from rules_config" (issue #156).
     min_dte: Optional[int] = None
     max_dte: Optional[int] = None
+    # Whole-percent return per 30 days, like ``entry.min_monthly_return_pct``.
     min_return_pct: Optional[float] = None
     max_return_pct: Optional[float] = None
     min_call_distance_pct: Optional[float] = None

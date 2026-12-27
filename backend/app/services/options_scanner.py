@@ -13,6 +13,7 @@ from app.models.schemas import (
 from app.services.schwab_client import SchwabClient, SchwabClientError
 from app.services.schwab_auth import SchwabAuthError
 from app.services.alpha_vantage_client import get_next_earnings_date
+from app.services.entry_compliance import to_monthly_return_pct
 from app.services.greeks import calculate_greeks
 from app.services.covered_call_rule import (
     fails_10pct_raw,
@@ -296,9 +297,9 @@ class OptionScanner:
                     request, strike, current_price, mid, dte,
                 )
 
-                if metrics["return_on_capital_pct"] < request.min_return_pct:
+                if metrics["monthly_return_pct"] < request.min_return_pct:
                     return_below_reasons = [
-                        f"return_below_target: {metrics['return_on_capital_pct']:.2f}% < {request.min_return_pct}%"
+                        f"return_below_target: {metrics['monthly_return_pct']:.2f}% < {request.min_return_pct}%"
                     ]
                     rejected.append(RejectedStrike(
                         strike=strike,
@@ -327,7 +328,7 @@ class OptionScanner:
                         delta is not None and request.min_delta <= abs(delta) <= request.max_delta
                     ),
                     passes_earnings_check=True,
-                    passes_return_target=metrics["return_on_capital_pct"] >= request.min_return_pct,
+                    passes_return_target=metrics["monthly_return_pct"] >= request.min_return_pct,
                 )
 
                 candidates.append(StrikeRecommendation(
@@ -348,6 +349,7 @@ class OptionScanner:
                     premium_per_contract=metrics["premium_per_contract"],
                     total_premium=metrics["total_premium"],
                     return_on_capital_pct=metrics["return_on_capital_pct"],
+                    monthly_return_pct=metrics["monthly_return_pct"],
                     annualized_return_pct=metrics["annualized_return_pct"],
                     distance_from_price_pct=metrics["distance_from_price_pct"],
                     distance_from_basis_pct=metrics.get("distance_from_basis_pct"),
@@ -647,6 +649,7 @@ class OptionScanner:
                 "premium_per_contract": round(premium_per_contract, 2),
                 "total_premium": round(total_premium, 2),
                 "return_on_capital_pct": round(return_on_capital, 4),
+                "monthly_return_pct": round(to_monthly_return_pct(return_on_capital, dte), 4),
                 "annualized_return_pct": round(annualized, 2),
                 "distance_from_price_pct": round(distance_price, 2),
                 "distance_from_basis_pct": round(distance_basis, 2),
@@ -669,6 +672,7 @@ class OptionScanner:
                 "premium_per_contract": round(premium_per_contract, 2),
                 "total_premium": round(total_premium, 2),
                 "return_on_capital_pct": round(return_on_capital, 4),
+                "monthly_return_pct": round(to_monthly_return_pct(return_on_capital, dte), 4),
                 "annualized_return_pct": round(annualized, 2),
                 "distance_from_price_pct": round(distance_price, 2),
                 "max_profit": round(total_premium, 2),

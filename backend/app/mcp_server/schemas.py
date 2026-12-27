@@ -49,7 +49,17 @@ class PositionItem(WithPriceStatus):
         description="Net option premium in dollars: credits received minus debits paid."
     )
     adjusted_cost_basis: float = Field(
-        description="Total dollars: broker cost basis less premiums it does not already include."
+        description=(
+            "Total dollars: broker cost basis less every premium in the position's history that "
+            "it does not already include, even premiums from earlier shares since sold."
+        )
+    )
+    current_shares_adjusted_basis: Optional[float] = Field(
+        default=None,
+        description=(
+            "Total dollars: broker cost basis less only the net premiums received since the "
+            "current shares were acquired."
+        ),
     )
     last_price: Optional[float] = None
     last_price_as_of: Optional[str] = Field(
@@ -146,6 +156,9 @@ class ScanCandidate(WithReasons):
     volume: int
     premium_per_contract: float
     return_percent: float = Field(description="Premium over capital at risk, to expiration.")
+    monthly_return_percent: float = Field(
+        description="return_percent over 30 days. The minimum return rule checks this."
+    )
     annualized_return_percent: float
     distance_from_price_percent: float
     breakeven: Optional[float] = None
@@ -162,6 +175,13 @@ class ScanTickerResult(WithPriceStatus):
     )
     scanned_at: Optional[str] = None
     next_earnings_date: Optional[str] = None
+    cost_basis_per_share: Optional[float] = Field(
+        default=None,
+        description=(
+            "Covered calls only: the broker cost basis per share that strikes and returns are "
+            "measured from. Later premiums are not subtracted."
+        ),
+    )
     candidates: list[ScanCandidate] = Field(default_factory=list)
     rejection_counts: dict[str, int] = Field(
         default_factory=dict,
@@ -172,10 +192,19 @@ class ScanTickerResult(WithPriceStatus):
 class ScanResponse(ToolResponse):
     strategy: Literal["cash_secured_put", "covered_call"]
     filters: dict[str, float] = Field(
-        description="The limits applied: your saved rules plus any you passed."
+        description="Every limit applied, by its get_rules name: saved rules plus any you passed."
+    )
+    rules_not_applied: dict[str, str] = Field(
+        description="Saved rules this scan could not apply, and why."
     )
     results: list[ScanTickerResult]
 
 
 class RulesResponse(ToolResponse):
     rules: RulesConfig
+    rules_not_applied: dict[str, str] = Field(
+        description="Saved rules that scans do not apply, and why."
+    )
+    built_in_scan_checks: list[str] = Field(
+        description="Checks every scan makes that are not saved settings."
+    )
