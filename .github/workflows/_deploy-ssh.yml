@@ -47,6 +47,12 @@ on:
       # rollback; rotate ahead of expiry.
       GHCR_PULL_TOKEN:
         required: true
+      # GitHub OAuth App for the Claude connector (#480). Passed for production
+      # only. Optional: without them the box's .env is left as it is.
+      MCP_GITHUB_CLIENT_ID:
+        required: false
+      MCP_GITHUB_CLIENT_SECRET:
+        required: false
 
 permissions:
   contents: read
@@ -76,7 +82,7 @@ jobs:
             echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
             chmod 600 ~/.ssh/deploy_key
             # Pass the digests, GHCR actor + pull token as POSITIONAL ARGS to the
-            # remote `bash -s` ($1..$4). This keeps the heredoc SINGLE-QUOTED
+            # remote `bash -s` ($1..$6). This keeps the heredoc SINGLE-QUOTED
             # (<<'ENDSSH') so the existing $(...) / $VAR expressions still run on
             # the BOX, not the runner — the build->pull swap must not change that.
             # Actions masks the secret token in logs.
@@ -93,7 +99,9 @@ jobs:
               '${{ inputs.backend_image_digest }}' \
               '${{ inputs.frontend_image_digest }}' \
               '${{ github.actor }}' \
-              '${{ secrets.GHCR_PULL_TOKEN }}' 2>&1 <<'ENDSSH' | tee /tmp/deploy_ssh.out
+              '${{ secrets.GHCR_PULL_TOKEN }}' \
+              '${{ secrets.MCP_GITHUB_CLIENT_ID }}' \
+              '${{ secrets.MCP_GITHUB_CLIENT_SECRET }}' 2>&1 <<'ENDSSH' | tee /tmp/deploy_ssh.out
             set -e
             # Image-pinned deploy (#341/SUB-2, ADR #338): the compose files now
             # reference ghcr.io/ssandy33/regress-{backend,frontend}@${...DIGEST}.
@@ -114,6 +122,10 @@ jobs:
             git fetch origin --tags --prune
             git reset --hard ${{ inputs.git_ref }}
             mkdir -p data data/backups
+            # Claude connector settings (#480), before compose reads .env.
+            # </dev/null: the script must not read this heredoc as its stdin.
+            MCP_GITHUB_CLIENT_ID="${5:-}" MCP_GITHUB_CLIENT_SECRET="${6:-}" \
+              bash deploy/save-mcp-env.sh </dev/null
             # docker-compose declares caddy_net as external (issue #330) —
             # `up -d` fails if it doesn't exist on the box yet.
             docker network create caddy_net 2>/dev/null || true
