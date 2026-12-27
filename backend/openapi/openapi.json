@@ -1134,6 +1134,11 @@
       },
       "DashboardCacheStatus": {
         "properties": {
+          "displayed_last_session": {
+            "default": 0,
+            "title": "Displayed Last Session",
+            "type": "integer"
+          },
           "displayed_stale": {
             "default": 0,
             "title": "Displayed Stale",
@@ -1940,6 +1945,22 @@
               }
             ],
             "title": "Pl Pct"
+          },
+          "price_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "live",
+                  "last_session",
+                  "stale"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price Status"
           },
           "quote_age_seconds": {
             "anyOf": [

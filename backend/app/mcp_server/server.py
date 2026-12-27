@@ -44,8 +44,11 @@ logger = logging.getLogger(__name__)
 
 _INSTRUCTIONS = (
     "Read-only access to one trader's wheel-strategy data in Regress. Nothing here can place, "
-    "change or cancel an order, or change saved data. A null value means the data is missing or "
-    "stale: report the matching null_reasons entry and never estimate it."
+    "change or cancel an order, or change saved data. A null value means the data is missing: "
+    "report the matching null_reasons entry and never estimate it. Prices are returned even when "
+    "they are old, so check price_status: live, last_session (the market is closed and the price "
+    "is from the most recent session) or stale (older). Give the quote time with any price that "
+    "is not live."
 )
 _TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
 
@@ -125,12 +128,12 @@ def build_server() -> FastMCP:
 
     @read_only("Get positions", live=True)
     async def get_positions() -> PositionsResponse:
-        """List open positions: shares, cost basis, premiums collected and last price."""
+        """List open positions: shares, cost basis, premiums collected, and last price with its age."""
         return await _run("get_positions", data.get_positions)
 
     @read_only("Get open options", live=True)
     async def get_open_options() -> OpenOptionsResponse:
-        """List open short puts and calls: premium received, price now, percent of max profit."""
+        """List open short puts and calls: premium, last price with its age, percent of max profit."""
         return await _run("get_open_options", data.get_open_options)
 
     @read_only("Get cash", live=True)

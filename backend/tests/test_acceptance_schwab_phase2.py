@@ -143,9 +143,9 @@ class TestAC2_CurrentPriceViaSchwab:
         mock_client.get_quote.return_value = {"lastPrice": 185.50}
         scanner = OptionScanner()
 
-        price = scanner._get_current_price_fallback(mock_client, "AAPL")
+        price, quote_time_ms = scanner._get_current_price_fallback(mock_client, "AAPL")
 
-        assert price == 185.50
+        assert (price, quote_time_ms) == (185.50, None)
         mock_client.get_quote.assert_called_once_with("AAPL")
 
     @pytest.mark.unit

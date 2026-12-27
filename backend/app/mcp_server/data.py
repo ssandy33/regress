@@ -42,10 +42,8 @@ from app.services import journal
 from app.services.alpha_vantage_client import get_cached_next_earnings_date
 from app.services.dashboard import (
     QuoteView,
-    _compute_quote_freshness,
     _fetch_option_chains_parallel,
     _fetch_quotes_parallel,
-    _market_reference_now,
 )
 from app.services.dashboard_legs import (
     OPTION_MULTIPLIER,
@@ -54,6 +52,7 @@ from app.services.dashboard_legs import (
     derive_open_legs,
 )
 from app.services.options_scanner import OptionScanner, evaluate_watchlist_gate
+from app.services.quote_freshness import assess_quote
 from app.services.rules_config import load_rules_config
 from app.services.watchlist import list_watchlist
 
@@ -76,24 +75,45 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-# --- get_positions ---
+# --- Prices ---
 
 
-def _price_fields(view: QuoteView, reference: datetime) -> dict:
-    """Return the price fields, dropping any price not known to be fresh."""
-    age, stale, quoted_at = _compute_quote_freshness(view, reference)
-    if view.last is None:
-        reason = "quote_unavailable: Schwab returned no price."
-    elif quoted_at is None:
-        reason = "quote_time_missing: the price has no timestamp, so its age is unknown."
-    elif stale:
-        reason = f"quote_stale: the last quote is {age // 60} minutes old."
-    else:
-        return {"last_price": view.last, "last_price_as_of": quoted_at}
-    fields: dict = {"last_price_as_of": quoted_at, "null_reasons": {"last_price": reason}}
-    if quoted_at is None:
-        fields["null_reasons"]["last_price_as_of"] = reason
+def _null_price(name: str, reason: str) -> dict:
+    """Return ``null_reasons`` entries for a price and everything that describes it."""
+    return dict.fromkeys((name, f"{name}_as_of", "price_status", "quote_age_minutes"), reason)
+
+
+def _price_fields(
+    name: str,
+    price: float | None,
+    quote_time_ms: int | None,
+    unavailable: str,
+    now: datetime | None = None,
+) -> dict:
+    """Return a price with its quote time, age and status.
+
+    An old price is still returned, marked ``last_session`` or ``stale``. It is null,
+    with ``unavailable`` as the reason, only when there is no price at all.
+    """
+    if price is None:
+        return {"null_reasons": _null_price(name, unavailable)}
+    quote = assess_quote(quote_time_ms, now)
+    fields: dict = {
+        name: price,
+        f"{name}_as_of": quote.quoted_at,
+        "price_status": quote.price_status,
+        "quote_age_minutes": None if quote.age_seconds is None else quote.age_seconds // 60,
+        "null_reasons": {},
+    }
+    if quote.quoted_at is None:
+        fields["null_reasons"] = _null_price(
+            name, "quote_time_missing: Schwab sent no time for this price, so its age is unknown."
+        )
+        del fields["null_reasons"][name]
     return fields
+
+
+# --- get_positions ---
 
 
 def get_positions(db: Session) -> PositionsResponse:
@@ -104,16 +124,16 @@ def get_positions(db: Session) -> PositionsResponse:
         _prices, views, _failed = _fetch_quotes_parallel(
             [p["ticker"] for p in positions], schwab_configured=True, db=db, client=client
         )
-    reference = _market_reference_now(datetime.now(timezone.utc))
 
     items = []
     for position in positions:
-        if feed_reason:
-            price = {
-                "null_reasons": {"last_price": feed_reason, "last_price_as_of": feed_reason}
-            }
-        else:
-            price = _price_fields(views[position["ticker"]], reference)
+        view = views.get(position["ticker"], QuoteView())
+        price = _price_fields(
+            "last_price",
+            view.last,
+            view.quote_time_ms,
+            feed_reason or "quote_unavailable: Schwab returned no price.",
+        )
         items.append(
             PositionItem(
                 ticker=position["ticker"],
@@ -135,19 +155,18 @@ def get_positions(db: Session) -> PositionsResponse:
 
 def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptionItem:
     premium, mark = leg["premium"], leg["current_mid"]
-    reasons: dict[str, str] = {}
     if leg["dte"] < 0:
         # An expired contract has no price, whatever a chain might still show.
         mark = None
-        reasons["current_price"] = (
-            "expired: this contract is past expiration but still open in the journal."
-        )
-    elif mark is None:
-        reasons["current_price"] = feed_reason or (
-            "no_mark: Schwab has no current price for this contract."
+        unavailable = "expired: this contract is past expiration but still open in the journal."
+    else:
+        unavailable = feed_reason or (
+            "no_mark: Schwab has no price for this contract."
             if fetched
             else "chain_unavailable: the option chain could not be loaded."
         )
+    price = _price_fields("current_price", mark, leg["quote_time_ms"], unavailable)
+    reasons = price["null_reasons"]
 
     captured = leg["profit_target_status"]["captured_pct"] if mark is not None else None
     if captured is None:
@@ -162,9 +181,8 @@ def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptio
         contracts=leg["quantity"],
         premium_received_per_share=premium,
         premium_received_total=round(premium * OPTION_MULTIPLIER * leg["quantity"], 2),
-        current_price=mark,
         percent_of_max_profit_captured=None if captured is None else round(captured * 100, 2),
-        null_reasons=reasons,
+        **price,
     )
 
 
@@ -187,8 +205,8 @@ def get_open_options(db: Session) -> OpenOptionsResponse:
         as_of=_now(),
         source=f"{JOURNAL}; prices: {market_source()}",
         notes=[
-            "Option prices are read from Schwab as this response is built. The time of each "
-            "contract's own last quote is not available, so thinly traded prices may lag."
+            "Each option price is that contract's own last quote, so a thinly traded contract "
+            "can be older than its stock. Check price_status and quote_age_minutes."
         ],
         options=[_open_option(leg, feed_reason, leg["ticker"] in chains) for leg in legs],
     )
@@ -424,7 +442,11 @@ def _not_scanned(ticker: str, reason: str) -> ScanTickerResult:
     return ScanTickerResult(
         ticker=ticker,
         status="not_scanned",
-        null_reasons=dict.fromkeys(("current_price", "scanned_at", "next_earnings_date"), reason),
+        null_reasons={
+            **_null_price("current_price", reason),
+            "scanned_at": reason,
+            "next_earnings_date": reason,
+        },
     )
 
 
@@ -483,8 +505,14 @@ def _scan_one(scanner: OptionScanner, request: OptionScanRequest) -> ScanTickerR
         return _not_scanned(
             request.ticker, "scan_failed: no option chain could be loaded for these dates."
         )
+    price = _price_fields(
+        "current_price",
+        result["current_price"],
+        result["quote_time_ms"],
+        "quote_unavailable: Schwab returned no price.",
+    )
+    reasons = price["null_reasons"]
     earnings = result["earnings_date"]
-    reasons = {}
     if earnings is None:
         reasons["next_earnings_date"] = (
             "not_cached: no recent earnings date is saved, so strikes near earnings were "
@@ -493,7 +521,6 @@ def _scan_one(scanner: OptionScanner, request: OptionScanRequest) -> ScanTickerR
     return ScanTickerResult(
         ticker=request.ticker,
         status="scanned",
-        current_price=result["current_price"],
         scanned_at=result["scan_time"],
         next_earnings_date=earnings,
         candidates=[_candidate(strike) for strike in result["recommendations"]],
@@ -502,7 +529,7 @@ def _scan_one(scanner: OptionScanner, request: OptionScanRequest) -> ScanTickerR
             for rejected in result["rejected"]
             for reason in rejected.rejection_reasons
         ),
-        null_reasons=reasons,
+        **price,
     )
 
 

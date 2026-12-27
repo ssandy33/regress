@@ -10,6 +10,7 @@ from app.config import settings
 from app.mcp_server import data
 from app.models.database import AppSetting, Trade
 from app.services import schwab_account_value, schwab_auth, schwab_client
+from app.services.dashboard import QuoteView, _build_position_rows
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
 from app.services.schwab_client import SchwabClient, SchwabClientError
 
@@ -102,6 +103,87 @@ def test_open_options_values(mcp):
     assert put["premium_received_total"] == 100.0
     assert put["current_price"] == 0.25
     assert put["percent_of_max_profit_captured"] == 50.0
+
+
+def _priced_items(mcp) -> dict[str, dict]:
+    return {
+        "get_positions": mcp("get_positions")["structuredContent"]["positions"][1],
+        "get_open_options": next(
+            option
+            for option in mcp("get_open_options")["structuredContent"]["options"]
+            if option["ticker"] == "F"
+        ),
+        "scan_option_chain": mcp("scan_option_chain", tickers=["F"])["structuredContent"][
+            "results"
+        ][0],
+    }
+
+
+@pytest.mark.integration
+def test_new_quotes_carry_time_age_and_status(mcp):
+    h.seed(mcp.sessions)
+    for name, item in _priced_items(mcp).items():
+        assert item["price_status"] in ("live", "last_session"), name
+        assert 0 <= item["quote_age_minutes"] <= 3, name
+
+
+@pytest.mark.integration
+def test_old_quotes_are_returned_as_stale_and_match_the_dashboard(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    # Older than the latest session at any hour of any week.
+    old = h.ms_ago(days=10)
+    real_chain = h.fake_chain
+
+    def old_chain(*args, **kwargs):
+        chain = real_chain(*args, **kwargs)
+        chain["underlying"]["quoteTime"] = old
+        for exp_map in (chain["callExpDateMap"], chain["putExpDateMap"]):
+            for strikes in exp_map.values():
+                for contracts in strikes.values():
+                    contracts[0]["quoteTimeInLong"] = old
+        return chain
+
+    monkeypatch.setattr(
+        SchwabClient, "get_quote", lambda *_: {"lastPrice": 13.0, "quoteTime": old}
+    )
+    monkeypatch.setattr(SchwabClient, "get_option_chain", old_chain)
+    items = _priced_items(mcp)
+    assert items["get_positions"]["last_price"] == 13.0
+    assert items["get_open_options"]["current_price"] == 0.25
+    assert items["scan_option_chain"]["current_price"] == 13.0
+    for name, item in items.items():
+        assert item["price_status"] == "stale", name
+        assert item["quote_age_minutes"] == pytest.approx(10 * 24 * 60, abs=2), name
+
+    view = QuoteView(last=13.0, quote_time_ms=old)
+    position = {
+        "id": "p2", "ticker": "F", "shares": 0, "strategy": "csp",
+        "adjusted_cost_basis": 0.0, "broker_cost_basis": 0.0,
+    }
+    (row,) = _build_position_rows([position], {"F": 13.0}, [], rich_quotes={"F": view})
+    assert row["price_status"] == items["get_positions"]["price_status"]
+    assert row["quote_fetched_at"] == items["get_positions"]["last_price_as_of"]
+
+
+@pytest.mark.integration
+def test_prices_without_a_quote_time_are_kept(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    real_chain = h.fake_chain
+
+    def untimed_chain(*args, **kwargs):
+        chain = real_chain(*args, **kwargs)
+        del chain["underlying"]["quoteTime"]
+        for strikes in chain["putExpDateMap"].values():
+            for contracts in strikes.values():
+                del contracts[0]["quoteTimeInLong"]
+        return chain
+
+    monkeypatch.setattr(SchwabClient, "get_quote", lambda *_: {"lastPrice": 13.0})
+    monkeypatch.setattr(SchwabClient, "get_option_chain", untimed_chain)
+    for name, item in _priced_items(mcp).items():
+        assert item.get("last_price", item.get("current_price")) is not None, name
+        assert item["price_status"] is None, name
+        assert item["null_reasons"]["price_status"].startswith("quote_time_missing"), name
 
 
 @pytest.mark.integration
