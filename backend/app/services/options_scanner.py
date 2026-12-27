@@ -19,6 +19,7 @@ from app.services.covered_call_rule import (
     meets_call_distance,
     required_call_strike,
 )
+from app.services.quote_freshness import read_quote_time_ms
 from app.services.rejection_messages import HumanizeContext, humanize_reasons
 from app.services.rules_config import DEFAULT_RULES_CONFIG
 from app.utils.parsing import to_float, to_int
@@ -150,8 +151,12 @@ class OptionScanner:
         # Extract underlying price from chain response
         underlying = chain_data.get("underlying", {})
         current_price = underlying.get("last", 0) or underlying.get("close", 0)
+        # The underlying's quote time does not describe a prior close.
+        quote_time_ms = read_quote_time_ms(underlying) if underlying.get("last") else None
         if not current_price or current_price <= 0:
-            current_price = self._get_current_price_fallback(client, request.ticker)
+            current_price, quote_time_ms = self._get_current_price_fallback(
+                client, request.ticker
+            )
 
         fifty_two_week_high = underlying.get("fiftyTwoWeekHigh")
         fifty_two_week_low = underlying.get("fiftyTwoWeekLow")
@@ -181,6 +186,7 @@ class OptionScanner:
             return {
                 "ticker": request.ticker,
                 "current_price": current_price,
+                "quote_time_ms": quote_time_ms,
                 "strategy": request.strategy,
                 "scan_time": datetime.now(timezone.utc).isoformat(),
                 "earnings_date": earnings_date,
@@ -358,6 +364,7 @@ class OptionScanner:
         return {
             "ticker": request.ticker,
             "current_price": current_price,
+            "quote_time_ms": quote_time_ms,
             "strategy": request.strategy,
             "scan_time": datetime.now(timezone.utc).isoformat(),
             "earnings_date": earnings_date,
@@ -451,13 +458,16 @@ class OptionScanner:
 
     # ---- Data fetching ----
 
-    def _get_current_price_fallback(self, client: SchwabClient, symbol: str) -> float:
+    def _get_current_price_fallback(
+        self, client: SchwabClient, symbol: str
+    ) -> tuple[float, Optional[int]]:
+        """Return the last price and its quote time (epoch millis)."""
         last_error = None
         try:
             quote = client.get_quote(symbol)
             price = quote.get("lastPrice")
             if price and price > 0:
-                return float(price)
+                return float(price), read_quote_time_ms(quote)
             logger.warning("Quote for '%s' returned invalid price: %s", symbol, price)
         except (SchwabClientError, SchwabAuthError) as e:
             last_error = e

@@ -11,34 +11,52 @@ from app.mcp_auth import config
 from app.mcp_auth import router as oauth
 from app.mcp_server import data, readonly
 from app.mcp_server.server import RateLimiter, build_server
-from app.services.dashboard import QuoteView
 
 
-def _view(minutes_old=0, last=10.0):
-    quoted = datetime.now(timezone.utc) - timedelta(minutes=minutes_old)
-    return QuoteView(last=last, quote_time_ms=int(quoted.timestamp() * 1000))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "view, code",
-    [
-        (_view(minutes_old=40), "quote_stale"),
-        (_view(last=None), "quote_unavailable"),
-        (QuoteView(last=10.0), "quote_time_missing"),
-    ],
-)
-def test_null_with_reason_on_stale(view, code):
-    fields = data._price_fields(view, datetime.now(timezone.utc))
-    assert "last_price" not in fields
-    assert fields["null_reasons"]["last_price"].startswith(code)
+NOW = datetime(2026, 12, 27, 5, 44, tzinfo=timezone.utc)
+QUOTED_MS = int(datetime(2026, 12, 24, 21, 55, tzinfo=timezone.utc).timestamp() * 1000)
 
 
 @pytest.mark.unit
-def test_fresh_price_is_returned():
-    fields = data._price_fields(_view(minutes_old=1), datetime.now(timezone.utc))
-    assert fields["last_price"] == 10.0
-    assert "null_reasons" not in fields
+def test_old_price_is_returned_with_its_real_age():
+    fields = data._price_fields("last_price", 13.25, QUOTED_MS, "unused", NOW)
+    assert fields == {
+        "last_price": 13.25,
+        "last_price_as_of": "2026-12-24T21:55:00+00:00",
+        "price_status": "last_session",
+        "quote_age_minutes": 3349,
+        "null_reasons": {},
+    }
+    stale = data._price_fields("last_price", 13.25, QUOTED_MS, "unused", NOW + timedelta(days=2))
+    assert (stale["last_price"], stale["price_status"]) == (13.25, "stale")
+
+
+@pytest.mark.unit
+def test_no_price_is_null_with_a_reason():
+    fields = data._price_fields("last_price", None, QUOTED_MS, "quote_unavailable: x", NOW)
+    assert fields == {
+        "null_reasons": {
+            "last_price": "quote_unavailable: x",
+            "last_price_as_of": "quote_unavailable: x",
+            "price_status": "quote_unavailable: x",
+            "quote_age_minutes": "quote_unavailable: x",
+        }
+    }
+
+
+@pytest.mark.unit
+def test_price_without_a_time_is_kept_and_its_status_is_null():
+    fields = data._price_fields("current_price", 1.5, None, "unused", NOW)
+    assert (fields["current_price"], fields["price_status"]) == (1.5, None)
+    reasons = fields["null_reasons"]
+    assert set(reasons) == {"current_price_as_of", "price_status", "quote_age_minutes"}
+    assert all(reason.startswith("quote_time_missing") for reason in reasons.values())
+
+
+@pytest.mark.unit
+def test_instructions_do_not_call_null_stale():
+    assert "missing or stale" not in build_server().instructions
+    assert "price_status" in build_server().instructions
 
 
 @pytest.mark.unit

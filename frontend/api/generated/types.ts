@@ -1880,6 +1880,11 @@ export interface components {
         /** DashboardCacheStatus */
         DashboardCacheStatus: {
             /**
+             * Displayed Last Session
+             * @default 0
+             */
+            displayed_last_session: number;
+            /**
              * Displayed Stale
              * @default 0
              */
@@ -2214,6 +2219,8 @@ export interface components {
             open_legs_count: number;
             /** Pl Pct */
             pl_pct?: number | null;
+            /** Price Status */
+            price_status?: ("live" | "last_session" | "stale") | null;
             /** Quote Age Seconds */
             quote_age_seconds?: number | null;
             /** Quote Fetched At */

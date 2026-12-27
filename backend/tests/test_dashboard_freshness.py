@@ -1,17 +1,12 @@
 """Unit tests for the honest quote-freshness signal (issue #417, PRD #415 R5).
 
 Covers:
-- ``_market_reference_now`` / ``_most_recent_session_close`` — the market-hours
-  reference the freshness age is measured against (``now`` during RTH, else the
-  most recent session close), so weekends/after-hours don't false-positive
-  (Risk #2 — the 2026-07-04 evidence was itself a market-closed day).
-- ``_compute_quote_freshness`` — per-symbol age / stale flag / fetched-at ISO
-  from a ``QuoteView.quote_time_ms``, including the unassessable (no timestamp)
-  degrade path.
 - ``_build_quote_freshness_signal`` — the aggregate displayed-quote pill signal
   (``displayed_total`` / ``displayed_stale`` / ``stalest_symbol`` /
   ``stalest_age_seconds``) driven by the OLDEST displayed quote.
 - ``_build_position_rows`` — stamps the freshness fields on each row.
+
+The age and status rules themselves are tested in ``test_quote_freshness.py``.
 
 All timestamps are derived from an explicit reference instant (no pinned ISO
 literals, per CLAUDE.md) so the assertions stay valid as wall-clock advances.
@@ -25,16 +20,13 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.services.dashboard import (
-    QUOTE_FRESH_BUDGET_SECONDS,
     QuoteView,
     _build_position_rows,
     _build_quote_freshness_signal,
-    _compute_quote_freshness,
-    _market_reference_now,
-    _most_recent_session_close,
 )
 from app.services.dashboard_legs import MARKET_TZ
 from app.services.market_client import _iso_to_epoch_millis
+from app.services.quote_freshness import assess_quote
 from app.services.seed_qa import build_archetypes
 
 
@@ -48,133 +40,24 @@ def _quote_time_ms(dt: datetime) -> int:
     return int(dt.timestamp() * 1000)
 
 
-# --- market reference (Risk #2) --------------------------------------------
-
-
-@pytest.mark.unit
-def test_market_reference_is_now_during_rth():
-    """During regular trading hours the reference is ``now`` — quotes must keep
-    updating, so age accrues in real time."""
-    # 2026-07-08 is a Wednesday; 14:00 ET is inside 09:30–16:00.
-    now = _et(2026, 7, 8, 14, 0)
-    assert _market_reference_now(now) == now
-
-
-@pytest.mark.unit
-def test_market_reference_is_last_close_on_weekend():
-    """On a weekend the reference is the most recent session close, not ``now`` —
-    a quote captured near Friday's close is not "stale" all weekend."""
-    # 2026-07-11 is a Saturday; most recent close is Friday 2026-07-10 16:00 ET.
-    now = _et(2026, 7, 11, 12, 0)
-    expected = _et(2026, 7, 10, 16, 0).astimezone(timezone.utc)
-    assert _market_reference_now(now) == expected
-
-
-@pytest.mark.unit
-def test_market_reference_after_close_uses_today_close():
-    """After 16:00 on a weekday the reference is today's close."""
-    # Wednesday 2026-07-08 20:00 ET → today's 16:00 close.
-    now = _et(2026, 7, 8, 20, 0)
-    expected = _et(2026, 7, 8, 16, 0).astimezone(timezone.utc)
-    assert _market_reference_now(now) == expected
-
-
-@pytest.mark.unit
-def test_market_reference_pre_open_uses_prior_session_close():
-    """Before 09:30 on a weekday the reference is the previous session close."""
-    # Wednesday 2026-07-08 08:00 ET (pre-open) → Tuesday 2026-07-07 16:00 close.
-    now = _et(2026, 7, 8, 8, 0)
-    expected = _et(2026, 7, 7, 16, 0).astimezone(timezone.utc)
-    assert _market_reference_now(now) == expected
-
-
-@pytest.mark.unit
-def test_most_recent_session_close_skips_weekend():
-    """Monday pre-open rewinds over the weekend to Friday's close."""
-    # Monday 2026-07-13 08:00 ET → Friday 2026-07-10 16:00 close.
-    monday = _et(2026, 7, 13, 8, 0)
-    expected = _et(2026, 7, 10, 16, 0).astimezone(timezone.utc)
-    assert _most_recent_session_close(monday) == expected
-
-
-# --- per-symbol freshness ---------------------------------------------------
-
-
-@pytest.mark.unit
-def test_compute_quote_freshness_fresh_during_rth():
-    """A 5-minute-old quote during RTH is fresh (age under the 15m budget)."""
-    reference = _et(2026, 7, 8, 14, 0).astimezone(timezone.utc)
-    quote_dt = reference - timedelta(minutes=5)
-    view = QuoteView(last=12.5, quote_time_ms=_quote_time_ms(quote_dt))
-    age, stale, fetched_at = _compute_quote_freshness(view, reference)
-    assert age == pytest.approx(300, abs=1)
-    assert stale is False
-    assert fetched_at == quote_dt.astimezone(timezone.utc).isoformat()
-
-
-@pytest.mark.unit
-def test_compute_quote_freshness_stale_past_budget():
-    """A quote older than the intraday budget is flagged stale."""
-    reference = _et(2026, 7, 8, 14, 0).astimezone(timezone.utc)
-    quote_dt = reference - timedelta(seconds=QUOTE_FRESH_BUDGET_SECONDS + 60)
-    view = QuoteView(last=12.5, quote_time_ms=_quote_time_ms(quote_dt))
-    age, stale, _ = _compute_quote_freshness(view, reference)
-    assert age > QUOTE_FRESH_BUDGET_SECONDS
-    assert stale is True
-
-
-@pytest.mark.unit
-def test_stale_flag_respects_market_hours_budget():
-    """A quote captured 2 minutes before Friday's close is NOT stale on Saturday
-    (measured against the last session close), even though its wall-clock age is
-    ~a day. This is the Risk #2 / #417 core guarantee."""
-    saturday = _et(2026, 7, 11, 12, 0)
-    reference = _market_reference_now(saturday)  # Friday 16:00 close
-    quote_dt = _et(2026, 7, 10, 15, 58).astimezone(timezone.utc)  # 2m before close
-    view = QuoteView(last=12.5, quote_time_ms=_quote_time_ms(quote_dt))
-    age, stale, _ = _compute_quote_freshness(view, reference)
-    assert age == pytest.approx(120, abs=1)
-    assert stale is False
-
-
-@pytest.mark.unit
-def test_stale_flag_fires_for_quote_that_died_mid_session():
-    """A quote that stopped updating 3h before Friday's close IS stale on Saturday
-    — market-hours suppression does not mask a genuinely dead feed."""
-    saturday = _et(2026, 7, 11, 12, 0)
-    reference = _market_reference_now(saturday)  # Friday 16:00 close
-    quote_dt = _et(2026, 7, 10, 13, 0).astimezone(timezone.utc)  # 3h before close
-    view = QuoteView(last=12.5, quote_time_ms=_quote_time_ms(quote_dt))
-    age, stale, _ = _compute_quote_freshness(view, reference)
-    assert age == pytest.approx(3 * 3600, abs=2)
-    assert stale is True
-
-
-@pytest.mark.unit
-def test_compute_quote_freshness_unassessable_when_no_timestamp():
-    """No ``quoteTime`` → null age + not-stale (never a false stale flag)."""
-    reference = datetime.now(timezone.utc)
-    age, stale, fetched_at = _compute_quote_freshness(QuoteView(last=12.5), reference)
-    assert age is None
-    assert stale is False
-    assert fetched_at is None
-
-
-@pytest.mark.unit
-def test_compute_quote_freshness_none_view():
-    """A missing view degrades to unassessable, never raises."""
-    assert _compute_quote_freshness(None, datetime.now(timezone.utc)) == (
-        None,
-        False,
-        None,
-    )
-
-
 # --- aggregate pill signal --------------------------------------------------
 
 
-def _row(ticker, age, stale):
-    return {"ticker": ticker, "quote_age_seconds": age, "quote_stale": stale}
+def _row(ticker, age, stale, status=None):
+    return {
+        "ticker": ticker,
+        "quote_age_seconds": age,
+        "quote_stale": stale,
+        "price_status": status,
+    }
+
+
+@pytest.mark.unit
+def test_last_session_quotes_are_counted_and_not_stale():
+    rows = [_row("NOK", 90000, False, "last_session"), _row("BB", 400000, True, "stale")]
+    signal = _build_quote_freshness_signal(rows)
+    assert signal["displayed_last_session"] == 1
+    assert signal["displayed_stale"] == 1
 
 
 @pytest.mark.unit
@@ -252,7 +135,7 @@ def test_empty_rows_yield_null_stalest():
 @pytest.mark.unit
 def test_build_position_rows_stamps_freshness_fields():
     """``_build_position_rows`` stamps age/stale/fetched_at from the rich quote
-    against a market-hours reference derived from the injected ``now``."""
+    as of the injected ``now``."""
     now = _et(2026, 7, 8, 14, 0).astimezone(timezone.utc)  # Wednesday RTH
     stale_dt = now - timedelta(hours=3)
     positions = [
@@ -272,6 +155,7 @@ def test_build_position_rows_stamps_freshness_fields():
     row = rows[0]
     assert row["quote_age_seconds"] == pytest.approx(3 * 3600, abs=2)
     assert row["quote_stale"] is True
+    assert row["price_status"] == "stale"
     assert row["quote_fetched_at"] == stale_dt.astimezone(timezone.utc).isoformat()
 
 
@@ -283,8 +167,7 @@ def test_qa_stale_archetype_flags_stale_during_market_hours():
     """The QA seed's stale archetype (SEEDH, ~3h-old quote) renders the amber
     stale flag when viewed during regular trading hours — the normal QA demo
     window. Ties the seed_qa fixture to the #417 rendered state."""
-    # Seed at a Wednesday 14:00 ET instant (RTH); reference == now, so a 3h-old
-    # quote is 3h stale.
+    # Seed at a Wednesday 14:00 ET instant, while the market is open.
     seed_now = _et(2026, 7, 8, 14, 0).astimezone(timezone.utc)
     archetypes = build_archetypes(now=seed_now)
     stale_arch = next(a for a in archetypes if a.ticker == "SEEDH")
@@ -294,9 +177,7 @@ def test_qa_stale_archetype_flags_stale_during_market_hours():
         last=stale_arch.quote_price,
         quote_time_ms=_iso_to_epoch_millis(stale_arch.quote_time),
     )
-    age, stale, _ = _compute_quote_freshness(view, _market_reference_now(seed_now))
-    assert stale is True
-    assert age > QUOTE_FRESH_BUDGET_SECONDS
+    assert assess_quote(view.quote_time_ms, seed_now).price_status == "stale"
 
 
 @pytest.mark.unit
@@ -309,8 +190,7 @@ def test_qa_fresh_archetype_is_not_stale():
         last=fresh_arch.quote_price,
         quote_time_ms=_iso_to_epoch_millis(fresh_arch.quote_time),
     )
-    _, stale, _ = _compute_quote_freshness(view, _market_reference_now(seed_now))
-    assert stale is False
+    assert assess_quote(view.quote_time_ms, seed_now).price_status == "live"
 
 
 @pytest.mark.unit
