@@ -69,8 +69,6 @@ def mcp_app(tmp_path, monkeypatch):
     schwab_account_value.clear_cache()
     alpha_vantage_client.clear_cache()
     scan_limiter._buckets.clear()
-    for pending in (oauth._at_github, oauth._awaiting_approval, oauth._codes):
-        pending.items.clear()
 
     from app.main import app
 
