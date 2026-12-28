@@ -13,12 +13,14 @@ from app.models.schemas import (
 from app.services.schwab_client import SchwabClient, SchwabClientError
 from app.services.schwab_auth import SchwabAuthError
 from app.services.alpha_vantage_client import get_next_earnings_date
+from app.services.entry_compliance import to_monthly_return_pct
 from app.services.greeks import calculate_greeks
 from app.services.covered_call_rule import (
     fails_10pct_raw,
     meets_call_distance,
     required_call_strike,
 )
+from app.services.quote_freshness import read_quote_time_ms
 from app.services.rejection_messages import HumanizeContext, humanize_reasons
 from app.services.rules_config import DEFAULT_RULES_CONFIG
 from app.utils.parsing import to_float, to_int
@@ -150,8 +152,12 @@ class OptionScanner:
         # Extract underlying price from chain response
         underlying = chain_data.get("underlying", {})
         current_price = underlying.get("last", 0) or underlying.get("close", 0)
+        # The underlying's quote time does not describe a prior close.
+        quote_time_ms = read_quote_time_ms(underlying) if underlying.get("last") else None
         if not current_price or current_price <= 0:
-            current_price = self._get_current_price_fallback(client, request.ticker)
+            current_price, quote_time_ms = self._get_current_price_fallback(
+                client, request.ticker
+            )
 
         fifty_two_week_high = underlying.get("fiftyTwoWeekHigh")
         fifty_two_week_low = underlying.get("fiftyTwoWeekLow")
@@ -181,6 +187,7 @@ class OptionScanner:
             return {
                 "ticker": request.ticker,
                 "current_price": current_price,
+                "quote_time_ms": quote_time_ms,
                 "strategy": request.strategy,
                 "scan_time": datetime.now(timezone.utc).isoformat(),
                 "earnings_date": earnings_date,
@@ -290,9 +297,9 @@ class OptionScanner:
                     request, strike, current_price, mid, dte,
                 )
 
-                if metrics["return_on_capital_pct"] < request.min_return_pct:
+                if metrics["monthly_return_pct"] < request.min_return_pct:
                     return_below_reasons = [
-                        f"return_below_target: {metrics['return_on_capital_pct']:.2f}% < {request.min_return_pct}%"
+                        f"return_below_target: {metrics['monthly_return_pct']:.2f}% < {request.min_return_pct}%"
                     ]
                     rejected.append(RejectedStrike(
                         strike=strike,
@@ -321,7 +328,7 @@ class OptionScanner:
                         delta is not None and request.min_delta <= abs(delta) <= request.max_delta
                     ),
                     passes_earnings_check=True,
-                    passes_return_target=metrics["return_on_capital_pct"] >= request.min_return_pct,
+                    passes_return_target=metrics["monthly_return_pct"] >= request.min_return_pct,
                 )
 
                 candidates.append(StrikeRecommendation(
@@ -342,6 +349,7 @@ class OptionScanner:
                     premium_per_contract=metrics["premium_per_contract"],
                     total_premium=metrics["total_premium"],
                     return_on_capital_pct=metrics["return_on_capital_pct"],
+                    monthly_return_pct=metrics["monthly_return_pct"],
                     annualized_return_pct=metrics["annualized_return_pct"],
                     distance_from_price_pct=metrics["distance_from_price_pct"],
                     distance_from_basis_pct=metrics.get("distance_from_basis_pct"),
@@ -358,6 +366,7 @@ class OptionScanner:
         return {
             "ticker": request.ticker,
             "current_price": current_price,
+            "quote_time_ms": quote_time_ms,
             "strategy": request.strategy,
             "scan_time": datetime.now(timezone.utc).isoformat(),
             "earnings_date": earnings_date,
@@ -451,13 +460,16 @@ class OptionScanner:
 
     # ---- Data fetching ----
 
-    def _get_current_price_fallback(self, client: SchwabClient, symbol: str) -> float:
+    def _get_current_price_fallback(
+        self, client: SchwabClient, symbol: str
+    ) -> tuple[float, Optional[int]]:
+        """Return the last price and its quote time (epoch millis)."""
         last_error = None
         try:
             quote = client.get_quote(symbol)
             price = quote.get("lastPrice")
             if price and price > 0:
-                return float(price)
+                return float(price), read_quote_time_ms(quote)
             logger.warning("Quote for '%s' returned invalid price: %s", symbol, price)
         except (SchwabClientError, SchwabAuthError) as e:
             last_error = e
@@ -637,6 +649,7 @@ class OptionScanner:
                 "premium_per_contract": round(premium_per_contract, 2),
                 "total_premium": round(total_premium, 2),
                 "return_on_capital_pct": round(return_on_capital, 4),
+                "monthly_return_pct": round(to_monthly_return_pct(return_on_capital, dte), 4),
                 "annualized_return_pct": round(annualized, 2),
                 "distance_from_price_pct": round(distance_price, 2),
                 "distance_from_basis_pct": round(distance_basis, 2),
@@ -659,6 +672,7 @@ class OptionScanner:
                 "premium_per_contract": round(premium_per_contract, 2),
                 "total_premium": round(total_premium, 2),
                 "return_on_capital_pct": round(return_on_capital, 4),
+                "monthly_return_pct": round(to_monthly_return_pct(return_on_capital, dte), 4),
                 "annualized_return_pct": round(annualized, 2),
                 "distance_from_price_pct": round(distance_price, 2),
                 "max_profit": round(total_premium, 2),

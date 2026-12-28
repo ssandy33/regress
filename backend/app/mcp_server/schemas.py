@@ -1,14 +1,16 @@
 """Response shapes for the MCP tools (issue #480).
 
 These are not HTTP route responses, so they live here and not in
-``app/models/schemas.py``. A value that is missing or stale is ``None``, and
-``null_reasons`` on the same object says why, keyed by field name.
+``app/models/schemas.py``. A missing value is ``None``, and
+``null_reasons`` on the same object says why, keyed by field name. An old price is
+not missing: it is returned with a ``price_status``.
 """
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from app.services.quote_freshness import PriceStatus
 from app.services.rules_config import RulesConfig
 
 TradeStatus = Literal["opened", "closed", "rolled", "assigned"]
@@ -20,13 +22,26 @@ class WithReasons(BaseModel):
     )
 
 
+class WithPriceStatus(WithReasons):
+    price_status: Optional[PriceStatus] = Field(
+        default=None,
+        description=(
+            "live: the market is open and the quote is at most 15 minutes old. last_session: "
+            "the market is closed and the quote is from the most recent session. stale: older."
+        ),
+    )
+    quote_age_minutes: Optional[int] = Field(
+        default=None, description="Real minutes since the quote, including closed hours."
+    )
+
+
 class ToolResponse(WithReasons):
     as_of: str = Field(description="When this response was built (UTC, ISO 8601).")
     source: str = Field(description="Where the data came from.")
     notes: list[str] = Field(default_factory=list, description="Limits to keep in mind.")
 
 
-class PositionItem(WithReasons):
+class PositionItem(WithPriceStatus):
     ticker: str
     shares: int
     broker_cost_basis: float = Field(description="Total dollars, not per share.")
@@ -34,17 +49,29 @@ class PositionItem(WithReasons):
         description="Net option premium in dollars: credits received minus debits paid."
     )
     adjusted_cost_basis: float = Field(
-        description="Total dollars: broker cost basis less premiums it does not already include."
+        description=(
+            "Total dollars: broker cost basis less every premium in the position's history that "
+            "it does not already include, even premiums from earlier shares since sold."
+        )
+    )
+    current_shares_adjusted_basis: Optional[float] = Field(
+        default=None,
+        description=(
+            "Total dollars: broker cost basis less only the net premiums received since the "
+            "current shares were acquired."
+        ),
     )
     last_price: Optional[float] = None
-    last_price_as_of: Optional[str] = None
+    last_price_as_of: Optional[str] = Field(
+        default=None, description="When the price was quoted (UTC)."
+    )
 
 
 class PositionsResponse(ToolResponse):
     positions: list[PositionItem]
 
 
-class OpenOptionItem(WithReasons):
+class OpenOptionItem(WithPriceStatus):
     ticker: str
     put_or_call: Literal["put", "call"]
     strike: float
@@ -55,6 +82,9 @@ class OpenOptionItem(WithReasons):
         default=None, description="Dollars, before fees."
     )
     current_price: Optional[float] = Field(default=None, description="Option mark, per share.")
+    current_price_as_of: Optional[str] = Field(
+        default=None, description="When this contract was last quoted (UTC)."
+    )
     percent_of_max_profit_captured: Optional[float] = Field(
         default=None, description="50 means half the premium is captured. Negative is a loss."
     )
@@ -126,17 +156,32 @@ class ScanCandidate(WithReasons):
     volume: int
     premium_per_contract: float
     return_percent: float = Field(description="Premium over capital at risk, to expiration.")
+    monthly_return_percent: float = Field(
+        description="return_percent over 30 days. The minimum return rule checks this."
+    )
     annualized_return_percent: float
     distance_from_price_percent: float
     breakeven: Optional[float] = None
 
 
-class ScanTickerResult(WithReasons):
+class ScanTickerResult(WithPriceStatus):
     ticker: str
     status: Literal["scanned", "not_scanned"]
-    current_price: Optional[float] = None
+    current_price: Optional[float] = Field(
+        default=None, description="The stock price. price_status describes this price."
+    )
+    current_price_as_of: Optional[str] = Field(
+        default=None, description="When the stock price was quoted (UTC)."
+    )
     scanned_at: Optional[str] = None
     next_earnings_date: Optional[str] = None
+    cost_basis_per_share: Optional[float] = Field(
+        default=None,
+        description=(
+            "Covered calls only: the broker cost basis per share that strikes and returns are "
+            "measured from. Later premiums are not subtracted."
+        ),
+    )
     candidates: list[ScanCandidate] = Field(default_factory=list)
     rejection_counts: dict[str, int] = Field(
         default_factory=dict,
@@ -147,10 +192,52 @@ class ScanTickerResult(WithReasons):
 class ScanResponse(ToolResponse):
     strategy: Literal["cash_secured_put", "covered_call"]
     filters: dict[str, float] = Field(
-        description="The limits applied: your saved rules plus any you passed."
+        description="Every limit applied, by its get_rules name: saved rules plus any you passed."
+    )
+    rules_not_applied: dict[str, str] = Field(
+        description="Saved rules this scan could not apply, and why."
     )
     results: list[ScanTickerResult]
 
 
 class RulesResponse(ToolResponse):
     rules: RulesConfig
+    rules_not_applied: dict[str, str] = Field(
+        description="Saved rules that scans do not apply, and why."
+    )
+    built_in_scan_checks: list[str] = Field(
+        description="Checks every scan makes that are not saved settings."
+    )
+
+
+class RuleChange(BaseModel):
+    """One leaf-level change applied by ``set_rules``."""
+
+    path: str = Field(
+        description="Dotted rule path, e.g. 'entry.min_monthly_return_pct'."
+    )
+    old_value: Optional[Any] = Field(
+        default=None, description="The value before the update. Null means the limit was off."
+    )
+    new_value: Optional[Any] = Field(
+        default=None, description="The value after the update. Null means the limit is now off."
+    )
+
+
+class SetRulesResponse(ToolResponse):
+    dry_run: bool = Field(
+        description="True when the update was validated but not saved."
+    )
+    saved: bool = Field(
+        description=(
+            "True when a change was actually written. False on a dry run, and false when "
+            "every value in updates already matched the saved rules (nothing to write)."
+        )
+    )
+    changes: list[RuleChange] = Field(
+        default_factory=list,
+        description="Each leaf-level change, with the old and new value.",
+    )
+    rules: RulesConfig = Field(
+        description="The full resulting rules, in the same shape as get_rules."
+    )

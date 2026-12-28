@@ -53,8 +53,12 @@ class Settings(BaseSettings):
     mcp_public_url: str = ""
     mcp_github_client_id: str = ""
     mcp_github_client_secret: str = ""
-    # Comma-separated, matched exactly.
-    mcp_allowed_redirect_uris: str = "https://claude.ai/api/mcp/auth_callback"
+    # Comma-separated, matched exactly. The defaults are Claude's hosted
+    # connector and Grok Bot, which signs in through cursor.com.
+    mcp_allowed_redirect_uris: str = (
+        "https://claude.ai/api/mcp/auth_callback,"
+        "https://www.cursor.com/agents/mcp/oauth/callback"
+    )
     mcp_scan_calls_per_minute: int = Field(default=10, ge=1)
 
     # ``extra="ignore"`` so undeclared keys in ``.env`` (e.g. the

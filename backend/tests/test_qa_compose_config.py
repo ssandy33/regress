@@ -115,10 +115,11 @@ class TestQaComposeServices:
 
     @pytest.mark.unit
     def test_qa_compose_axiom_dataset_is_qa(self, qa_config: dict) -> None:
-        """Backend routes Axiom logs to the dedicated regression-tool-qa dataset."""
+        """QA shares prod's dataset whatever its .env says; events carry env=qa."""
         env = qa_config["services"]["qa-backend"]["environment"]
         dataset_line = next(e for e in env if e.startswith("AXIOM_DATASET="))
-        assert "regression-tool-qa" in dataset_line
+        assert dataset_line == "AXIOM_DATASET=regression-tool"
+        assert "APP_ENV=qa" in env
 
     @pytest.mark.unit
     def test_qa_compose_nextauth_url_is_qa_subdomain(self, qa_config: dict) -> None:

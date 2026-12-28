@@ -31,6 +31,7 @@ It is not broker execution, predictive AI, or a generic charting platform. It is
 - **Alpha Vantage API Key** (free, optional) — [Get one here](https://www.alphavantage.co/support/#api-key)
   - Used for earnings calendar data (25 requests/day on free tier)
   - Options scanner works without it but won't exclude earnings-adjacent expirations
+  - In production, save it as the GitHub Actions secret `ALPHA_VANTAGE_API_KEY`; the deploy copies it to the server
 
 ## Quick Start (Docker)
 
@@ -447,17 +448,26 @@ Basic auth covers the whole site, so it also blocks the Claude connector below.
 
 ### Connect Claude
 
-Regress can act as a read-only custom connector, so you can ask Claude about your
-positions, open options, cash, trade history, option scans and trading rules. It
-cannot place, change or cancel an order, or change your saved data. The one thing it
-saves is a refreshed Schwab token, the same way the app does.
+Regress can act as a custom connector, so you can ask Claude about your positions,
+open options, cash, trade history, option scans and trading rules. It can also edit
+your saved trading rules — the same set the web **Settings → Trading Rules** page
+edits, through the same validation. It cannot place, change or cancel an order,
+touch Schwab or change your journal or trade data. The one thing it saves outside
+the trading rules is a refreshed Schwab token, the same way the app does.
+
+The seven tools are `get_positions`, `get_open_options`, `get_cash`,
+`get_trade_history`, `scan_option_chain`, `get_rules` (all read-only), and
+`set_rules` (edits the saved trading rules only, supports `dry_run` for a validate-only
+preview).
 
 **Set it up once**
 
 1. Create a [GitHub OAuth App](https://github.com/settings/developers) just for
    this, with the callback URL `https://<your-domain>/oauth/github/callback`.
-2. In the server's `.env`, set `MCP_GITHUB_CLIENT_ID` and
-   `MCP_GITHUB_CLIENT_SECRET`. Make sure `ALLOWED_USERS` holds only your GitHub
+2. Save its client ID and secret as the GitHub Actions secrets
+   `MCP_GITHUB_CLIENT_ID` and `MCP_GITHUB_CLIENT_SECRET`. The production deploy
+   copies them into the server's `.env`. If you don't deploy with GitHub Actions, set
+   them in `.env` yourself. Make sure `ALLOWED_USERS` holds only your GitHub
    username: everyone listed there can connect, and if it is empty nobody can.
 3. Deploy, then restart Caddy so it picks up the new routes:
    `docker compose -f docker-compose.prod.yml restart caddy`
@@ -468,11 +478,29 @@ saves is a refreshed Schwab token, the same way the app does.
 2. Enter `https://<your-domain>/mcp`. Leave the client ID and secret empty.
 3. Select **Connect**, sign in to GitHub, and approve the request.
 
+**Other MCP clients (Grok Bot, MCP Inspector, Claude Desktop, …)**
+
+Any standards-compliant MCP client works too. Point it at `https://<your-domain>/mcp`
+and let it register itself via RFC 7591 dynamic client registration. The server
+accepts RFC 8252 §7.3 loopback redirect URIs out of the box — `http://localhost:<port>/<path>`,
+`http://127.0.0.1:<port>/<path>` and `http://[::1]:<port>/<path>`, with any port
+and any path — so a client that listens on an ephemeral local port can complete
+the OAuth flow without any per-client allowlist entry. Two hosted redirects are
+accepted by default: Claude's, and the `www.cursor.com` one that Grok Bot signs in
+through. Other non-loopback `http` and `https` redirects are refused unless added to
+`MCP_ALLOWED_REDIRECT_URIS`; setting it replaces both defaults. Grok Bot also registers
+a `cursor://` app link, which the server ignores and never redirects to.
+
 **When a value is null**
 
-Claude gets a reason with every missing or stale value. The usual one is the Schwab
-sign-in, which lasts 7 days. After that, prices and cash balances stay null until you
-reconnect Schwab in Regress settings.
+Claude gets a reason with every missing value. An old price is not missing: it comes with
+its quote time, its age and a `price_status` of `live`, `last_session` (the market is
+closed) or `stale`. The usual reason for a null is the Schwab sign-in, which lasts 7 days.
+After that, prices and cash balances stay null until you reconnect Schwab in Regress
+settings.
+
+Scans look up a missing earnings date from Alpha Vantage, which counts toward its daily
+limit. The connector keeps the date in memory and does not save it.
 
 **Revoke access**
 
@@ -480,7 +508,8 @@ reconnect Schwab in Regress settings.
   `docker compose -f docker-compose.prod.yml exec backend python -m app.cli mcp-revoke`
 - One person: remove them from `ALLOWED_USERS` and redeploy. Their tokens stop
   working right away.
-- Turn the connector off: clear `MCP_GITHUB_CLIENT_ID` and redeploy.
+- Turn the connector off: delete both GitHub Actions secrets, clear
+  `MCP_GITHUB_CLIENT_ID` in the server's `.env`, and redeploy.
 - Removing the connector in Claude, or the OAuth App's access in GitHub, does not
   by itself cancel tokens already issued. Run the command above as well.
 

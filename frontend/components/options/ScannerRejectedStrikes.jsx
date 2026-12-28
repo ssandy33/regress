@@ -104,7 +104,7 @@ const CLIENT_COPY_FALLBACK = {
   zero_bid:
     'No buyers are quoting this contract right now. You cannot reliably sell here.',
   return_below_target:
-    'Premium is below your minimum return-on-capital target.',
+    'Premium is below your minimum monthly return target.',
   return_above_cap:
     'Return is above your sanity-check cap — likely a stale quote or an unusual contract.',
 };

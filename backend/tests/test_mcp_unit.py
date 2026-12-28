@@ -11,34 +11,52 @@ from app.mcp_auth import config
 from app.mcp_auth import router as oauth
 from app.mcp_server import data, readonly
 from app.mcp_server.server import RateLimiter, build_server
-from app.services.dashboard import QuoteView
 
 
-def _view(minutes_old=0, last=10.0):
-    quoted = datetime.now(timezone.utc) - timedelta(minutes=minutes_old)
-    return QuoteView(last=last, quote_time_ms=int(quoted.timestamp() * 1000))
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "view, code",
-    [
-        (_view(minutes_old=40), "quote_stale"),
-        (_view(last=None), "quote_unavailable"),
-        (QuoteView(last=10.0), "quote_time_missing"),
-    ],
-)
-def test_null_with_reason_on_stale(view, code):
-    fields = data._price_fields(view, datetime.now(timezone.utc))
-    assert "last_price" not in fields
-    assert fields["null_reasons"]["last_price"].startswith(code)
+NOW = datetime(2026, 12, 27, 5, 44, tzinfo=timezone.utc)
+QUOTED_MS = int(datetime(2026, 12, 24, 21, 55, tzinfo=timezone.utc).timestamp() * 1000)
 
 
 @pytest.mark.unit
-def test_fresh_price_is_returned():
-    fields = data._price_fields(_view(minutes_old=1), datetime.now(timezone.utc))
-    assert fields["last_price"] == 10.0
-    assert "null_reasons" not in fields
+def test_old_price_is_returned_with_its_real_age():
+    fields = data._price_fields("last_price", 13.25, QUOTED_MS, "unused", NOW)
+    assert fields == {
+        "last_price": 13.25,
+        "last_price_as_of": "2026-12-24T21:55:00+00:00",
+        "price_status": "last_session",
+        "quote_age_minutes": 3349,
+        "null_reasons": {},
+    }
+    stale = data._price_fields("last_price", 13.25, QUOTED_MS, "unused", NOW + timedelta(days=2))
+    assert (stale["last_price"], stale["price_status"]) == (13.25, "stale")
+
+
+@pytest.mark.unit
+def test_no_price_is_null_with_a_reason():
+    fields = data._price_fields("last_price", None, QUOTED_MS, "quote_unavailable: x", NOW)
+    assert fields == {
+        "null_reasons": {
+            "last_price": "quote_unavailable: x",
+            "last_price_as_of": "quote_unavailable: x",
+            "price_status": "quote_unavailable: x",
+            "quote_age_minutes": "quote_unavailable: x",
+        }
+    }
+
+
+@pytest.mark.unit
+def test_price_without_a_time_is_kept_and_its_status_is_null():
+    fields = data._price_fields("current_price", 1.5, None, "unused", NOW)
+    assert (fields["current_price"], fields["price_status"]) == (1.5, None)
+    reasons = fields["null_reasons"]
+    assert set(reasons) == {"current_price_as_of", "price_status", "quote_age_minutes"}
+    assert all(reason.startswith("quote_time_missing") for reason in reasons.values())
+
+
+@pytest.mark.unit
+def test_instructions_do_not_call_null_stale():
+    assert "missing or stale" not in build_server().instructions
+    assert "price_status" in build_server().instructions
 
 
 @pytest.mark.unit
@@ -64,10 +82,25 @@ def test_trade_status(trade_type, closed_at, close_reason, expected):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_all_tools_have_readonly_annotation():
-    tools = await build_server().list_tools()
-    assert len(tools) == 6
-    assert all(tool.annotations.readOnlyHint for tool in tools)
+async def test_tool_annotations_match_their_side_effects():
+    tools = {tool.name: tool for tool in await build_server().list_tools()}
+    assert set(tools) == {
+        "get_positions",
+        "get_open_options",
+        "get_cash",
+        "get_trade_history",
+        "scan_option_chain",
+        "get_rules",
+        "set_rules",
+    }
+    for name, tool in tools.items():
+        if name == "set_rules":
+            assert tool.annotations.readOnlyHint is False, name
+        else:
+            assert tool.annotations.readOnlyHint is True, name
+    # No tool may claim it is "destructive" — the write is reversible by
+    # applying the opposite update, and the reads touch nothing.
+    assert not any(tool.annotations.destructiveHint for tool in tools.values())
 
 
 @pytest.mark.unit
@@ -113,6 +146,97 @@ def test_enabled_needs_https_origin(monkeypatch, url, enabled):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "uri",
+    [
+        # Explicit allowlist (the default).
+        "https://claude.ai/api/mcp/auth_callback",
+        # RFC 8252 §7.3 loopback URIs — any port, any path.
+        "http://localhost:8787/callback",
+        "http://127.0.0.1:8787/callback",
+        "http://[::1]:8787/callback",
+        "http://localhost/callback",  # no port
+        "http://127.0.0.1:0/callback",  # port 0 (pre-bind)
+        "http://localhost:54321/some/nested/path",
+    ],
+)
+def test_is_redirect_uri_allowed_accepts(monkeypatch, uri):
+    monkeypatch.setattr(
+        settings, "mcp_allowed_redirect_uris", "https://claude.ai/api/mcp/auth_callback"
+    )
+    assert config.is_redirect_uri_allowed(uri)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "",
+        None,
+        "not a url",
+        "https://evil.example/cb",
+        # Trailing slash differs from the allowlist entry.
+        "https://claude.ai/api/mcp/auth_callback/",
+        # Query differs from the allowlist entry.
+        "https://claude.ai/api/mcp/auth_callback?next=https://evil.example",
+        # Non-loopback http is forbidden.
+        "http://evil.example/cb",
+        "http://claude.ai/api/mcp/auth_callback",
+        # Hostname only superficially looks like loopback.
+        "http://localhost.evil.example/cb",
+        "http://127.0.0.1.evil.example/cb",
+        # Userinfo trick: real host is evil.example.
+        "http://127.0.0.1@evil.example/cb",
+        "http://user:pass@localhost:8787/cb",
+        # OAuth redirect URIs must not carry a fragment (RFC 6749 §3.1.2).
+        "http://localhost:8787/cb#frag",
+        # Non-http(s) schemes are not allowed here.
+        "ftp://localhost/cb",
+        "file:///tmp/cb",
+    ],
+)
+def test_is_redirect_uri_allowed_rejects(monkeypatch, uri):
+    monkeypatch.setattr(
+        settings, "mcp_allowed_redirect_uris", "https://claude.ai/api/mcp/auth_callback"
+    )
+    assert not config.is_redirect_uri_allowed(uri)
+
+
+@pytest.mark.unit
+def test_redirect_uri_matches_registered_exact():
+    assert config.redirect_uri_matches_registered(
+        "https://claude.ai/api/mcp/auth_callback",
+        ["https://claude.ai/api/mcp/auth_callback"],
+    )
+    assert not config.redirect_uri_matches_registered(
+        "https://claude.ai/api/mcp/auth_callback/",
+        ["https://claude.ai/api/mcp/auth_callback"],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "requested, registered, matches",
+    [
+        # Same loopback host and path, different port — RFC 8252 §7.3.
+        ("http://127.0.0.1:54321/cb", ["http://127.0.0.1:8787/cb"], True),
+        ("http://localhost:1/cb", ["http://localhost:65535/cb"], True),
+        ("http://[::1]:9/cb", ["http://[::1]:10/cb"], True),
+        # Different path is not forgiven.
+        ("http://127.0.0.1:8787/other", ["http://127.0.0.1:8787/cb"], False),
+        # Different loopback host family is not merged (localhost != 127.0.0.1).
+        ("http://localhost:8787/cb", ["http://127.0.0.1:8787/cb"], False),
+        # Non-loopback never gets port flexibility.
+        ("https://claude.ai/a", ["https://claude.ai/b"], False),
+        # Loopback requested, but only a non-loopback was registered.
+        ("http://localhost:8787/cb", ["https://claude.ai/api/mcp/auth_callback"], False),
+    ],
+)
+def test_redirect_uri_matches_registered_loopback(requested, registered, matches):
+    assert config.redirect_uri_matches_registered(requested, registered) is matches
+
+
+@pytest.mark.unit
 def test_empty_allow_list_allows_nobody(monkeypatch):
     monkeypatch.setattr(settings, "allowed_users", "")
     assert not config.is_user_allowed("owner")
@@ -146,3 +270,58 @@ async def test_fetch_github_login(monkeypatch, token_body, user_status, expected
         lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
     )
     assert await oauth._fetch_github_login("code") == expected
+
+
+# --- set_rules helpers ---
+
+
+@pytest.mark.unit
+def test_validate_updates_rejects_empty_payload():
+    with pytest.raises(data.InvalidInputError):
+        data._validate_updates_shape({})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"": 1},
+        {"entry": 1},  # no field segment
+        {"nonsense.min_open_interest": 100},
+        {"universe.min_open_interest": None},  # not nullable
+        {"risk.loss_review_threshold_pct": None},  # not nullable
+    ],
+)
+def test_validate_updates_rejects_bad_shapes(updates):
+    with pytest.raises(data.InvalidInputError):
+        data._validate_updates_shape(updates)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "path",
+    [
+        "universe.min_iv_percentile",
+        "position.sizing_cap_account",
+        "position.max_open_positions",
+        "risk.hard_max_loss_pct",
+        "risk.max_consecutive_rolls",
+    ],
+)
+def test_validate_updates_accepts_null_on_optional_fields(path):
+    data._validate_updates_shape({path: None})
+
+
+@pytest.mark.unit
+def test_apply_update_sets_nested_leaf():
+    merged = {"entry": {"dte_range": {"min": 21, "max": 45}}}
+    data._apply_update(merged, "entry.dte_range.min", 28)
+    assert merged["entry"]["dte_range"]["min"] == 28
+
+
+@pytest.mark.unit
+def test_diff_rules_omits_schema_version():
+    old = {"schema_version": 1, "entry": {"min_monthly_return_pct": 1.0}}
+    new = {"schema_version": 2, "entry": {"min_monthly_return_pct": 2.0}}
+    changes = data._diff_rules(old, new)
+    assert [change.path for change in changes] == ["entry.min_monthly_return_pct"]

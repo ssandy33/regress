@@ -1,6 +1,9 @@
 """Builds each MCP tool's response from the app's existing services (#480).
 
-Every function takes a read-only session and only reads.
+Most functions take a read-only session and only read. ``set_rules`` is the
+one deliberate exception: it takes a writable session and persists edits to
+the ``rules_config`` app_settings row through the same Pydantic validation
+and persistence path the web Settings page uses.
 """
 
 import logging
@@ -27,25 +30,25 @@ from app.mcp_server.schemas import (
     OpenOptionsResponse,
     PositionItem,
     PositionsResponse,
+    RuleChange,
     RulesResponse,
     ScanCandidate,
     ScanResponse,
     ScanTickerResult,
+    SetRulesResponse,
     TradeHistoryResponse,
     TradeItem,
     TradeStatus,
 )
-from app.models.database import Position, Trade
+from app.models.database import AppSetting, Position, Trade
 from app.models.schemas import OptionScanRequest
 from app.routers.options import _resolve_scan_rules
 from app.services import journal
-from app.services.alpha_vantage_client import get_cached_next_earnings_date
+from app.services.alpha_vantage_client import lookup_next_earnings_date
 from app.services.dashboard import (
     QuoteView,
-    _compute_quote_freshness,
     _fetch_option_chains_parallel,
     _fetch_quotes_parallel,
-    _market_reference_now,
 )
 from app.services.dashboard_legs import (
     OPTION_MULTIPLIER,
@@ -54,8 +57,16 @@ from app.services.dashboard_legs import (
     derive_open_legs,
 )
 from app.services.options_scanner import OptionScanner, evaluate_watchlist_gate
-from app.services.rules_config import load_rules_config
+from app.services.quote_freshness import assess_quote
+from app.services.rules_config import (
+    RULES_CONFIG_KEY,
+    RULES_CONFIG_SCHEMA_VERSION,
+    RulesConfig,
+    load_rules_config,
+)
 from app.services.watchlist import list_watchlist
+
+from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -76,24 +87,45 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-# --- get_positions ---
+# --- Prices ---
 
 
-def _price_fields(view: QuoteView, reference: datetime) -> dict:
-    """Return the price fields, dropping any price not known to be fresh."""
-    age, stale, quoted_at = _compute_quote_freshness(view, reference)
-    if view.last is None:
-        reason = "quote_unavailable: Schwab returned no price."
-    elif quoted_at is None:
-        reason = "quote_time_missing: the price has no timestamp, so its age is unknown."
-    elif stale:
-        reason = f"quote_stale: the last quote is {age // 60} minutes old."
-    else:
-        return {"last_price": view.last, "last_price_as_of": quoted_at}
-    fields: dict = {"last_price_as_of": quoted_at, "null_reasons": {"last_price": reason}}
-    if quoted_at is None:
-        fields["null_reasons"]["last_price_as_of"] = reason
+def _null_price(name: str, reason: str) -> dict:
+    """Return ``null_reasons`` entries for a price and everything that describes it."""
+    return dict.fromkeys((name, f"{name}_as_of", "price_status", "quote_age_minutes"), reason)
+
+
+def _price_fields(
+    name: str,
+    price: float | None,
+    quote_time_ms: int | None,
+    unavailable: str,
+    now: datetime | None = None,
+) -> dict:
+    """Return a price with its quote time, age and status.
+
+    An old price is still returned, marked ``last_session`` or ``stale``. It is null,
+    with ``unavailable`` as the reason, only when there is no price at all.
+    """
+    if price is None:
+        return {"null_reasons": _null_price(name, unavailable)}
+    quote = assess_quote(quote_time_ms, now)
+    fields: dict = {
+        name: price,
+        f"{name}_as_of": quote.quoted_at,
+        "price_status": quote.price_status,
+        "quote_age_minutes": None if quote.age_seconds is None else quote.age_seconds // 60,
+        "null_reasons": {},
+    }
+    if quote.quoted_at is None:
+        fields["null_reasons"] = _null_price(
+            name, "quote_time_missing: Schwab sent no time for this price, so its age is unknown."
+        )
+        del fields["null_reasons"][name]
     return fields
+
+
+# --- get_positions ---
 
 
 def get_positions(db: Session) -> PositionsResponse:
@@ -104,16 +136,23 @@ def get_positions(db: Session) -> PositionsResponse:
         _prices, views, _failed = _fetch_quotes_parallel(
             [p["ticker"] for p in positions], schwab_configured=True, db=db, client=client
         )
-    reference = _market_reference_now(datetime.now(timezone.utc))
 
     items = []
     for position in positions:
-        if feed_reason:
-            price = {
-                "null_reasons": {"last_price": feed_reason, "last_price_as_of": feed_reason}
-            }
-        else:
-            price = _price_fields(views[position["ticker"]], reference)
+        view = views.get(position["ticker"], QuoteView())
+        price = _price_fields(
+            "last_price",
+            view.last,
+            view.quote_time_ms,
+            feed_reason or "quote_unavailable: Schwab returned no price.",
+        )
+        current_basis = position["current_shares_adjusted_basis"]
+        if current_basis is None:
+            price["null_reasons"]["current_shares_adjusted_basis"] = (
+                "no_shares: no shares are held."
+                if position["shares"] <= 0
+                else "not_known: the journal's trades do not add up to the shares held."
+            )
         items.append(
             PositionItem(
                 ticker=position["ticker"],
@@ -121,6 +160,9 @@ def get_positions(db: Session) -> PositionsResponse:
                 broker_cost_basis=round(position["broker_cost_basis"], 2),
                 premiums_collected=round(position["total_premiums"], 2),
                 adjusted_cost_basis=round(position["adjusted_cost_basis"], 2),
+                current_shares_adjusted_basis=(
+                    None if current_basis is None else round(current_basis, 2)
+                ),
                 **price,
             )
         )
@@ -135,19 +177,18 @@ def get_positions(db: Session) -> PositionsResponse:
 
 def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptionItem:
     premium, mark = leg["premium"], leg["current_mid"]
-    reasons: dict[str, str] = {}
     if leg["dte"] < 0:
         # An expired contract has no price, whatever a chain might still show.
         mark = None
-        reasons["current_price"] = (
-            "expired: this contract is past expiration but still open in the journal."
-        )
-    elif mark is None:
-        reasons["current_price"] = feed_reason or (
-            "no_mark: Schwab has no current price for this contract."
+        unavailable = "expired: this contract is past expiration but still open in the journal."
+    else:
+        unavailable = feed_reason or (
+            "no_mark: Schwab has no price for this contract."
             if fetched
             else "chain_unavailable: the option chain could not be loaded."
         )
+    price = _price_fields("current_price", mark, leg["quote_time_ms"], unavailable)
+    reasons = price["null_reasons"]
 
     captured = leg["profit_target_status"]["captured_pct"] if mark is not None else None
     if captured is None:
@@ -162,9 +203,8 @@ def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptio
         contracts=leg["quantity"],
         premium_received_per_share=premium,
         premium_received_total=round(premium * OPTION_MULTIPLIER * leg["quantity"], 2),
-        current_price=mark,
         percent_of_max_profit_captured=None if captured is None else round(captured * 100, 2),
-        null_reasons=reasons,
+        **price,
     )
 
 
@@ -187,8 +227,8 @@ def get_open_options(db: Session) -> OpenOptionsResponse:
         as_of=_now(),
         source=f"{JOURNAL}; prices: {market_source()}",
         notes=[
-            "Option prices are read from Schwab as this response is built. The time of each "
-            "contract's own last quote is not available, so thinly traded prices may lag."
+            "Each option price is that contract's own last quote, so a thinly traded contract "
+            "can be older than its stock. Check price_status and quote_age_minutes."
         ],
         options=[_open_option(leg, feed_reason, leg["ticker"] in chains) for leg in legs],
     )
@@ -395,6 +435,51 @@ def get_trade_history(
 
 # --- scan_option_chain ---
 
+# The scan request's name for each saved rule it applies, in ``get_rules`` terms.
+_SCAN_RULES = {
+    "entry.dte_range.min": "min_dte",
+    "entry.dte_range.max": "max_dte",
+    "entry.min_monthly_return_pct": "min_return_pct",
+    "entry.earnings_buffer_days": "exclude_earnings_dte",
+    "universe.min_open_interest": "min_open_interest",
+    "universe.max_bid_ask_spread_pct": "max_bid_ask_spread_pct",
+}
+_COVERED_CALL_RULES = {
+    "entry.delta_range_cc.min": "min_delta",
+    "entry.delta_range_cc.max": "max_delta",
+    "entry.min_call_distance_pct": "min_call_distance_pct",
+    "entry.min_call_distance_from_cost_basis_pct": "min_call_distance_from_cost_basis_pct",
+}
+_CASH_SECURED_PUT_RULES = {
+    "entry.delta_range_csp.min": "min_delta",
+    "entry.delta_range_csp.max": "max_delta",
+}
+# Checks that are part of the scan itself, with no saved setting.
+_BUILT_IN_SCAN_CHECKS = [
+    "watchlist: only tickers on the Regress watchlist are scanned.",
+    "itm_put: a put strike above the stock price is rejected.",
+    "zero_bid: a contract nobody is bidding on is rejected.",
+]
+_NOT_ENFORCED = {
+    "universe.min_iv_rank": (
+        "Not applied: Regress has no source for IV rank, so no strike is rejected for it."
+    )
+}
+# ``fails_10pct_rule`` dates from when the rule was always 10%. It is a saved setting now.
+_REJECTION_NAMES = {"fails_10pct_rule": "below_min_call_distance"}
+
+_NO_EARNINGS_DATE = {
+    "none_scheduled": "none_scheduled: Alpha Vantage lists no earnings date in the next 3 months.",
+    "no_api_key": (
+        "no_api_key: no Alpha Vantage key is set in Regress, so strikes near earnings were "
+        "not filtered out."
+    ),
+    "unavailable": (
+        "earnings_unavailable: Alpha Vantage did not return a date, possibly because its daily "
+        "limit was reached. Strikes near earnings were not filtered out."
+    ),
+}
+
 
 @dataclass(frozen=True)
 class ScanFilters:
@@ -424,7 +509,12 @@ def _not_scanned(ticker: str, reason: str) -> ScanTickerResult:
     return ScanTickerResult(
         ticker=ticker,
         status="not_scanned",
-        null_reasons=dict.fromkeys(("current_price", "scanned_at", "next_earnings_date"), reason),
+        null_reasons={
+            **_null_price("current_price", reason),
+            "scanned_at": reason,
+            "next_earnings_date": reason,
+            "cost_basis_per_share": reason,
+        },
     )
 
 
@@ -461,6 +551,7 @@ def _candidate(strike) -> ScanCandidate:
         volume=strike.volume,
         premium_per_contract=strike.premium_per_contract,
         return_percent=strike.return_on_capital_pct,
+        monthly_return_percent=strike.monthly_return_pct,
         annualized_return_percent=strike.annualized_return_pct,
         distance_from_price_percent=strike.distance_from_price_pct,
         breakeven=strike.breakeven,
@@ -468,7 +559,10 @@ def _candidate(strike) -> ScanCandidate:
     )
 
 
-def _scan_one(scanner: OptionScanner, request: OptionScanRequest) -> ScanTickerResult:
+def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
+    # Not saved, because the connector never writes to the database.
+    earnings = lookup_next_earnings_date(request.ticker, save=False)
+    scanner = OptionScanner(client=client, earnings_lookup=lambda _ticker: earnings.date)
     try:
         result = scanner.scan(request)
     except Exception as exc:  # noqa: BLE001 — one bad ticker must not fail the rest.
@@ -483,26 +577,30 @@ def _scan_one(scanner: OptionScanner, request: OptionScanRequest) -> ScanTickerR
         return _not_scanned(
             request.ticker, "scan_failed: no option chain could be loaded for these dates."
         )
-    earnings = result["earnings_date"]
-    reasons = {}
-    if earnings is None:
-        reasons["next_earnings_date"] = (
-            "not_cached: no recent earnings date is saved, so strikes near earnings were "
-            "not filtered out."
-        )
+    price = _price_fields(
+        "current_price",
+        result["current_price"],
+        result["quote_time_ms"],
+        "quote_unavailable: Schwab returned no price.",
+    )
+    reasons = price["null_reasons"]
+    if earnings.date is None:
+        reasons["next_earnings_date"] = _NO_EARNINGS_DATE[earnings.status]
+    if request.cost_basis is None:
+        reasons["cost_basis_per_share"] = "not_applicable: only used for covered calls."
     return ScanTickerResult(
         ticker=request.ticker,
         status="scanned",
-        current_price=result["current_price"],
         scanned_at=result["scan_time"],
-        next_earnings_date=earnings,
+        next_earnings_date=earnings.date,
+        cost_basis_per_share=request.cost_basis,
         candidates=[_candidate(strike) for strike in result["recommendations"]],
         rejection_counts=Counter(
-            reason.split(":")[0]
+            _REJECTION_NAMES.get(name, name)
             for rejected in result["rejected"]
-            for reason in rejected.rejection_reasons
+            for name in (reason.split(":")[0] for reason in rejected.rejection_reasons)
         ),
-        null_reasons=reasons,
+        **price,
     )
 
 
@@ -551,18 +649,20 @@ def scan_option_chain(
             requests.append(build_request(ticker, basis))
 
     if requests:
-        scanner = OptionScanner(client=client, earnings_lookup=get_cached_next_earnings_date)
         with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
-            for result in pool.map(lambda request: _scan_one(scanner, request), requests):
+            for result in pool.map(lambda request: _scan_one(client, request), requests):
                 results[result.ticker] = result
 
-    applied = {name: getattr(template, name) for name in vars(filters)}
+    names = _SCAN_RULES | (
+        _COVERED_CALL_RULES if strategy == "covered_call" else _CASH_SECURED_PUT_RULES
+    )
     return ScanResponse(
         as_of=_now(),
         source=f"{market_source()}; rules, watchlist and cost basis: Regress",
         notes=["Only tickers on your Regress watchlist are scanned."],
         strategy=strategy,
-        filters={name: value for name, value in applied.items() if value is not None},
+        filters={rule: getattr(template, name) for rule, name in names.items()},
+        rules_not_applied=_NOT_ENFORCED,
         results=[results[ticker] for ticker in symbols],
     )
 
@@ -594,5 +694,221 @@ def get_rules(db: Session) -> RulesResponse:
         as_of=_now(),
         source="Regress trading rules (saved settings, with defaults for anything unset)",
         rules=rules,
+        rules_not_applied=_NOT_ENFORCED,
+        built_in_scan_checks=_BUILT_IN_SCAN_CHECKS,
+        null_reasons=reasons,
+    )
+
+
+# --- set_rules ---
+
+# The five nested-group names set_rules accepts as the first segment of any
+# dotted path. ``schema_version`` is deliberately excluded — it is restamped on
+# save, never set by a caller.
+_RULE_GROUPS = ("universe", "entry", "position", "risk", "management")
+
+# Rule paths whose value may be set to null to turn the limit off. Mirrors the
+# Optional fields on the five group models in services/rules_config.py.
+_NULLABLE_RULE_PATHS = frozenset(
+    {
+        "universe.min_iv_percentile",
+        "position.sizing_cap_account",
+        "position.max_open_positions",
+        "risk.hard_max_loss_pct",
+        "risk.max_consecutive_rolls",
+    }
+)
+
+
+def _validate_updates_shape(updates: dict) -> None:
+    """Pre-validate caller input before any merge.
+
+    Rejects an empty payload, non-string keys, unknown top-level groups and
+    null values on required fields, so clear field-level errors are reported
+    before Pydantic sees the merged document.
+    """
+    if not isinstance(updates, dict) or not updates:
+        raise InvalidInputError("Give at least one rule path to update.")
+    errors: list[str] = []
+    seen: set[str] = set()
+    for raw_path, value in updates.items():
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            errors.append("Every update key must be a non-empty dotted rule path.")
+            continue
+        path = raw_path.strip()
+        if path in seen:
+            errors.append(f"{path}: this path appears more than once.")
+            continue
+        seen.add(path)
+        parts = path.split(".")
+        if len(parts) < 2 or any(not part for part in parts):
+            errors.append(f"{path}: not a dotted rule path (e.g. 'entry.min_monthly_return_pct').")
+            continue
+        if parts[0] not in _RULE_GROUPS:
+            errors.append(
+                f"{path}: unknown rule group '{parts[0]}'. "
+                f"Use one of: {', '.join(_RULE_GROUPS)}."
+            )
+            continue
+        if value is None and path not in _NULLABLE_RULE_PATHS:
+            errors.append(
+                f"{path}: this rule is required and cannot be set to null. "
+                "Only optional limits can be turned off."
+            )
+    if errors:
+        raise InvalidInputError("Invalid update: " + " ".join(errors))
+
+
+def _apply_update(merged: dict, path: str, value) -> None:
+    """Set the leaf at ``path`` to ``value``, creating empty dicts as needed.
+
+    The walk fails fast when a mid-path segment holds a non-dict value — that
+    means the caller named a leaf as if it were a group, and we want the
+    Pydantic validator (not a KeyError) to surface the mistake.
+    """
+    parts = path.split(".")
+    node = merged
+    for part in parts[:-1]:
+        existing = node.get(part)
+        if not isinstance(existing, dict):
+            # Replace with an empty dict so Pydantic can reject the shape with
+            # a clear field-level error on the group model.
+            node[part] = {}
+        node = node[part]
+    node[parts[-1]] = value
+
+
+def _format_validation_errors(exc: ValidationError) -> str:
+    """Turn a Pydantic ValidationError into one sentence per bad field.
+
+    The field path mirrors the dotted-path convention so a caller can map the
+    message straight back to the key they sent. Values are omitted — error
+    messages describe the constraint only, not what was sent.
+    """
+    pieces = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()) if part != "schema_version")
+        message = err.get("msg", "invalid value")
+        pieces.append(f"{loc or 'rules'}: {message}")
+    return "Invalid rule values. " + " ".join(pieces)
+
+
+def _diff_rules(old: dict, new: dict, prefix: str = "") -> list[RuleChange]:
+    """Return a flat list of leaf-level changes between two rule dumps.
+
+    The two inputs have the same shape (both come from ``RulesConfig.model_dump``),
+    so a one-sided walk is enough. ``schema_version`` is deliberately excluded
+    from the diff; it is a bookkeeping field, not a rule.
+    """
+    changes: list[RuleChange] = []
+    for key in sorted(set(old) | set(new)):
+        if prefix == "" and key == "schema_version":
+            continue
+        path = f"{prefix}.{key}" if prefix else key
+        left = old.get(key)
+        right = new.get(key)
+        if isinstance(left, dict) and isinstance(right, dict):
+            changes.extend(_diff_rules(left, right, path))
+        elif left != right:
+            changes.append(RuleChange(path=path, old_value=left, new_value=right))
+    return changes
+
+
+def set_rules(
+    db: Session,
+    updates: dict,
+    dry_run: bool = False,
+) -> SetRulesResponse:
+    """Apply a partial update to the saved trading rules.
+
+    Reuses the exact same validation (``RulesConfig`` Pydantic model) and
+    persistence (``app_settings[rules_config]`` JSON row) path as the web
+    Settings page's ``PUT /api/settings/rules`` endpoint, so this tool cannot
+    save anything the UI would reject.
+    """
+    _validate_updates_shape(updates)
+
+    current = load_rules_config(db)
+    current_dump = current.model_dump()
+    merged = current.model_dump()
+    for path, value in updates.items():
+        _apply_update(merged, path.strip(), value)
+    # The schema version is bookkeeping, never a caller input — restamp it so
+    # a stale value cannot be persisted.
+    merged["schema_version"] = RULES_CONFIG_SCHEMA_VERSION
+
+    try:
+        validated = RulesConfig(**merged)
+    except ValidationError as exc:
+        raise InvalidInputError(_format_validation_errors(exc)) from None
+
+    new_dump = validated.model_dump()
+    changes = _diff_rules(current_dump, new_dump)
+
+    saved = False
+    if changes and not dry_run:
+        payload = validated.model_dump_json()
+        row = (
+            db.query(AppSetting).filter(AppSetting.key == RULES_CONFIG_KEY).first()
+        )
+        if row:
+            row.value = payload
+        else:
+            db.add(AppSetting(key=RULES_CONFIG_KEY, value=payload))
+        db.commit()
+        saved = True
+        logger.info(
+            "mcp.rules_updated",
+            extra={
+                "event": "mcp.rules_updated",
+                "tool": "set_rules",
+                "changed_paths": sorted(change.path for change in changes),
+            },
+        )
+
+    # The rules response is masked for sizing_cap_account the same way get_rules
+    # masks it, so the caller never sees a stored account number back.
+    display_rules = validated
+    account_hidden = (
+        validated.position.sizing_cap_account not in (None, "", "sum")
+    )
+    if account_hidden:
+        display_rules = validated.model_copy(
+            update={
+                "position": validated.position.model_copy(
+                    update={"sizing_cap_account": None}
+                )
+            }
+        )
+    reasons = {
+        f"rules.{group}.{name}": "not_set: this limit is turned off."
+        for group, fields in display_rules.model_dump().items()
+        if isinstance(fields, dict)
+        for name, value in fields.items()
+        if value is None
+    }
+    if "rules.position.sizing_cap_account" in reasons:
+        reasons["rules.position.sizing_cap_account"] = (
+            "hidden: one specific account is selected, and account numbers are never returned."
+            if account_hidden
+            else "not_set: the first Schwab account is used."
+        )
+
+    notes = []
+    if dry_run:
+        notes.append("dry_run: validated the change but saved nothing.")
+    if not changes:
+        notes.append(
+            "no_change: every value in updates matched the current rules, so nothing was saved."
+        )
+
+    return SetRulesResponse(
+        as_of=_now(),
+        source="Regress trading rules (saved settings)",
+        notes=notes,
+        dry_run=dry_run,
+        saved=saved,
+        changes=changes,
+        rules=display_rules,
         null_reasons=reasons,
     )

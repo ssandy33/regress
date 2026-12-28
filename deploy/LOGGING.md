@@ -31,17 +31,15 @@ The regression_tool backend supports optional centralized logging via [Axiom](ht
 
 Unset `AXIOM_API_TOKEN` and restart. Behavior reverts to stdout-only — no Axiom code is exercised, no background thread is started.
 
-## QA dataset (issue #330)
+## QA logs
 
-The QA stack (`docker-compose.qa.yml`) is the QA distinguisher for observability:
-it reuses the **same** `AXIOM_API_TOKEN` as prod but routes every event to a
-**dedicated dataset**, `AXIOM_DATASET=regression-tool-qa`, so prod and QA logs
-never interleave. This is a zero-code-change distinguisher — `AXIOM_DATASET` is
-already env-driven.
+QA (`docker-compose.qa.yml`) uses the same `AXIOM_API_TOKEN` and the same
+`regression-tool` dataset as prod, because the Axiom plan has few dataset slots.
+Every event carries `env`, so filter on `env == "production"` or `env == "qa"`.
 
 | | Prod | QA |
 |---|---|---|
-| `AXIOM_DATASET` | `regression-tool` | `regression-tool-qa` |
+| `env` | `production` | `qa` |
 | Compose file | `docker-compose.prod.yml` | `docker-compose.qa.yml` |
 | Container stdout | Loki driver → Loki/Grafana | default json-file (`docker logs qa-backend`) |
 
@@ -49,7 +47,6 @@ QA has **no Loki/Grafana** — the loki log driver is a host-wide plugin pointin
 at `localhost:3100`, which QA doesn't run. The QA compose therefore omits the
 `logging:` block entirely and uses Docker's default `json-file` driver. Axiom
 carries the structured logs; `docker logs qa-backend` is the local fallback.
-Create the `regression-tool-qa` dataset in the Axiom UI before first QA deploy.
 
 ## How it works
 
@@ -67,13 +64,14 @@ Each event sent to Axiom is a JSON object with at least:
 | `_time` | RFC3339 timestamp with millisecond precision (from `LogRecord.created`) |
 | `level` | `info`, `warning`, `error`, etc. (lower-cased `LogRecord.levelname`) |
 | `service` | Always `regression-tool` |
+| `env` | `production`, `qa` or `development`, so production and QA can share a dataset |
 | `module` | Python module name (`LogRecord.module`) |
 | `logger` | Full logger name |
 | `message` | Formatted log message |
 | `request_id` | Request correlation ID (or `-` when not in a request context) |
 | `exception` | Traceback text (only present when `exc_info` is set) |
 
-Any additional `extra={...}` fields passed at the call site (e.g. `logger.info("synced", extra={"count": 42})`) are merged in. Non-JSON-serializable values are coerced via `repr()` rather than dropped.
+`event`, `outcome`, `method`, `path`, `status_code`, `duration_ms` and `error_class` passed in `extra={...}` become their own fields. Everything else in `extra` goes into one JSON string, `ctx`, capped at 16 KB; query it with `parse_json(ctx)`. Axiom caps the number of fields in a dataset and rejects events that would exceed it, so new log keys must not add fields. Non-JSON-serializable values are coerced via `repr()` rather than dropped.
 
 ## Troubleshooting
 

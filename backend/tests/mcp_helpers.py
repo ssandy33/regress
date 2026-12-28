@@ -24,11 +24,14 @@ from app.services.schwab_auth import SchwabTokenManager
 
 BASE_URL = "https://testserver"
 CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+GROK_CALLBACK = "https://www.cursor.com/agents/mcp/oauth/callback"
+GROK_APP_LINK = "cursor://anysphere.cursor-mcp/oauth/callback"
 VERIFIER = "v" * 64
 CHALLENGE = (
     base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b"=").decode()
 )
-ACCOUNT_NUMBER = "98765432"
+# Letters, so that no timestamp or duration can contain its last four by chance.
+ACCOUNT_NUMBER = "9876WXYZ"
 SCHWAB_TOKEN = "schwab-secret-access-token"
 
 
@@ -220,8 +223,12 @@ def seed(session_factory, *, token_minutes=20) -> None:
         db.commit()
 
 
+def ms_ago(**delta) -> int:
+    return int((datetime.now(timezone.utc) - timedelta(**delta)).timestamp() * 1000)
+
+
 def fake_quote(_self, ticker):
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    now_ms = ms_ago()
     return {"lastPrice": {"AAPL": 160.0, "F": 13.0}.get(ticker, 20.0), "quoteTime": now_ms}
 
 
@@ -232,6 +239,7 @@ def fake_chain(_self, ticker, contract_type="ALL", from_date=None, to_date=None,
                 {
                     "strikePrice": strike, "mark": mark, "bid": mark - 0.01, "ask": mark + 0.01,
                     "delta": delta, "openInterest": 5000, "totalVolume": 100,
+                    "quoteTimeInLong": ms_ago(minutes=2),
                 }
             ]
         }
@@ -239,12 +247,12 @@ def fake_chain(_self, ticker, contract_type="ALL", from_date=None, to_date=None,
     expiration = f"{day(30)}:30"
     if ticker == "AAPL":
         return {
-            "underlying": {"last": 160.0},
+            "underlying": {"last": 160.0, "quoteTime": ms_ago(minutes=1)},
             "callExpDateMap": {expiration: contract(170.0, 1.0, 0.25)},
             "putExpDateMap": {},
         }
     return {
-        "underlying": {"last": 13.0},
+        "underlying": {"last": 13.0, "quoteTime": ms_ago(minutes=1)},
         "callExpDateMap": {},
         "putExpDateMap": {expiration: contract(12.0, 0.25, -0.25)},
     }
