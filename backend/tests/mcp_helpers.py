@@ -89,10 +89,12 @@ def mcp_app(tmp_path, monkeypatch):
     readonly_engine.dispose()
 
 
-def issue(session_factory, username="Owner") -> store.TokenPair:
+def issue(
+    session_factory, username="Owner", scope="regress:read"
+) -> store.TokenPair:
     with session_factory() as db:
         return store.issue_tokens(
-            db, client_id="c1", username=username, scope="regress:read", family_id="f1"
+            db, client_id="c1", username=username, scope=scope, family_id="f1"
         )
 
 
@@ -181,7 +183,9 @@ def get_code(client) -> tuple[str, str]:
 # --- Seed data ---
 
 
-def seed(session_factory, *, token_minutes=20) -> None:
+def seed(
+    session_factory, *, token_minutes=20, refresh_hours_remaining: float | None = 6 * 24
+) -> None:
     """One wheel position with an open call, one open put, and a mix of trades."""
     with session_factory() as db:
         db.add_all(
@@ -220,6 +224,14 @@ def seed(session_factory, *, token_minutes=20) -> None:
                 ),
             ]
         )
+        if refresh_hours_remaining is not None:
+            issued_hours_ago = 7 * 24 - refresh_hours_remaining
+            db.add(
+                AppSetting(
+                    key="schwab_refresh_token_issued_at",
+                    value=iso(hours=-issued_hours_ago),
+                )
+            )
         db.commit()
 
 

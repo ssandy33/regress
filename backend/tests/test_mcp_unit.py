@@ -91,7 +91,12 @@ async def test_tool_annotations_match_their_side_effects():
         "get_trade_history",
         "scan_option_chain",
         "get_rules",
+<<<<<<< HEAD
         "get_watchlist",
+=======
+        "get_connection_status",
+        "set_rules",
+>>>>>>> origin/main
     }
     write = {"set_rules", "add_to_watchlist", "remove_from_watchlist"}
     assert set(tools) == read_only | write

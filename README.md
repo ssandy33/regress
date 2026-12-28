@@ -449,6 +449,7 @@ Basic auth covers the whole site, so it also blocks the Claude connector below.
 ### Connect Claude
 
 Regress can act as a custom connector, so you can ask Claude about your positions,
+<<<<<<< HEAD
 open options, cash, trade history, option scans and trading rules, and to read, add
 to or remove from your watchlist. It can also edit your saved trading rules — the
 same set the web **Settings → Trading Rules** page edits, through the same validation.
@@ -461,6 +462,50 @@ The nine tools are `get_positions`, `get_open_options`, `get_cash`,
 read-only), `set_rules` (edits the saved trading rules only, supports `dry_run` for a
 validate-only preview), and `add_to_watchlist` / `remove_from_watchlist` (edit the
 watchlist row only; `add_to_watchlist` validates the ticker through Schwab).
+=======
+open options, cash, trade history, option scans, trading rules and the Schwab sign-in
+status. It can also edit your saved trading rules — the same set the web
+**Settings → Trading Rules** page edits, through the same validation. It cannot place,
+change or cancel an order, touch Schwab or change your journal or trade data. The one
+thing it saves outside the trading rules is a refreshed Schwab token, the same way the
+app does.
+
+The eight tools are `get_positions`, `get_open_options`, `get_cash`,
+`get_trade_history`, `scan_option_chain`, `get_rules`, `get_connection_status`
+(all read-only), and `set_rules` (edits the saved trading rules only, supports
+`dry_run` for a validate-only preview).
+
+**Reading and writing are approved separately**
+
+Writing is gated by its own OAuth scope (`rules:write`) and is off by default.
+Every existing client is read-only: to let it edit your rules you have to
+disconnect the connector, reconnect it, and on the Regress approval screen tick
+the **Change your saved trading rules** box. A read-only token keeps working for
+every other tool; `set_rules` refuses with a clear re-authorization message.
+
+Scopes the server advertises in its OAuth metadata:
+
+| Scope | What it allows | Default on the approval screen |
+|-------|----------------|--------------------------------|
+| `regress:read` | The seven read tools (positions, options, cash, trades, scans, rules, connection status). | Always granted on a successful sign-in. |
+| `rules:write` | `set_rules` (edits your saved trading rules). | **Unchecked** — you tick it to grant. |
+| `watchlist:write` | Future write tools for the Regress watchlist. | **Unchecked** — you tick it to grant. |
+| `offline_access` | Standard refresh-token hint. | Passed through unchanged. |
+
+A client that asks for `rules:write` but is approved without ticking its box
+gets the same read-only token a `regress:read` client would. Submitting a write
+scope the client did not request on the approval form is ignored: the server
+intersects the ticked boxes with what the client actually asked for, so a
+crafted form submission cannot widen the grant.
+
+**Turn off every MCP write at once**
+
+Set `MCP_WRITES_ENABLED=false` in the server `.env` and restart the backend.
+Every MCP write tool then refuses (with a message that names the env var), even
+for a client that already holds `rules:write`. Reads are unaffected and no
+token is revoked. Flip it back to `true` and existing write-scoped tokens
+resume working — no re-authorization round is needed.
+>>>>>>> origin/main
 
 **Set it up once**
 
@@ -500,6 +545,15 @@ its quote time, its age and a `price_status` of `live`, `last_session` (the mark
 closed) or `stale`. The usual reason for a null is the Schwab sign-in, which lasts 7 days.
 After that, prices and cash balances stay null until you reconnect Schwab in Regress
 settings.
+
+**Checking the Schwab sign-in**
+
+Ask the connector `get_connection_status` to see how long the Schwab sign-in has left.
+It returns `ok`, `expiring_soon` (two days or less), `expired` or `not_connected` with
+`issued_at`, `expires_at`, `hours_remaining`, and an absolute `reconnect_url` pointing
+at Regress settings. The same `schwab_connection` block (status and expiry) is also
+embedded in `get_cash` and `get_positions`, so a caller sees expiry without an extra
+call. No tokens are ever returned or logged.
 
 Scans look up a missing earnings date from Alpha Vantage, which counts toward its daily
 limit. The connector keeps the date in memory and does not save it.

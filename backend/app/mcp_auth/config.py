@@ -6,8 +6,28 @@ from app.auth import _get_allowed_users
 from app.config import settings
 
 SCOPE_READ = "regress:read"
+SCOPE_WRITE_RULES = "rules:write"
+SCOPE_WRITE_WATCHLIST = "watchlist:write"
 SCOPE_OFFLINE = "offline_access"
-SUPPORTED_SCOPES = (SCOPE_READ, SCOPE_OFFLINE)
+
+# Every write scope the MCP server knows about. A new write scope — e.g. for a
+# future watchlist tool — only has to be registered here (and the tool wired to
+# require it via ``require_write_scope``) to pick up the same consent-screen
+# opt-in, re-authorization message and owner-level kill switch that
+# ``rules:write`` already has. The list order drives the order of checkboxes on
+# the consent screen; keep the most sensitive scopes at the top.
+WRITE_SCOPES: tuple[str, ...] = (SCOPE_WRITE_RULES, SCOPE_WRITE_WATCHLIST)
+
+SUPPORTED_SCOPES: tuple[str, ...] = (SCOPE_READ, *WRITE_SCOPES, SCOPE_OFFLINE)
+
+# What each write scope says on the approval page. The label is shown verbatim
+# next to a checkbox, so phrase it as an action the owner is approving. These
+# are the user-facing names — keep them short and specific to one thing that
+# can change.
+WRITE_SCOPE_LABELS: dict[str, str] = {
+    SCOPE_WRITE_RULES: "Change your saved trading rules",
+    SCOPE_WRITE_WATCHLIST: "Change the Regress watchlist",
+}
 
 PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource"
 AUTH_SERVER_PATH = "/.well-known/oauth-authorization-server"

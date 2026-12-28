@@ -524,3 +524,145 @@ def test_github_oauth_app_exists():
 @pytest.mark.integration
 def test_connector_works_in_claude():
     """Not automatable."""
+
+
+# --- Write scopes (rules:write / watchlist:write) ---
+
+
+def _tokens_for(client, sessions, scope):
+    """Complete a full sign-in with ``scope`` and return the token pair.
+
+    Ticks the checkbox for every requested write scope so the resulting token
+    reflects "the owner approved every write it was asked for" — the inverse,
+    where no checkbox is ticked, is exercised by its own test below.
+    """
+    client_id = h.register(client).json()["client_id"]
+    page = h.github_callback(
+        client, h.authorize(client, client_id, scope=scope)
+    )
+    import re as _re
+
+    form_token = _re.search(r'name="token" value="([^"]+)"', page.text).group(1)
+    data = {"token": form_token, "decision": "approve"}
+    for write_scope in ("rules:write", "watchlist:write"):
+        if write_scope in scope.split():
+            data.setdefault("grant_scope", [])
+            data["grant_scope"].append(write_scope)
+    # ``TestClient`` encodes a list value as repeated form fields.
+    approved = client.post("/oauth/approve", data=data)
+    code = h.query_of(approved)["code"]
+    return client_id, h.exchange(client, client_id, code).json()
+
+
+@pytest.mark.integration
+def test_metadata_advertises_every_supported_scope(mcp):
+    client, _ = mcp
+    server = client.get("/.well-known/oauth-authorization-server").json()
+    scopes = set(server["scopes_supported"])
+    assert {"regress:read", "rules:write", "watchlist:write", "offline_access"} <= scopes
+    resource = client.get("/.well-known/oauth-protected-resource").json()
+    assert "rules:write" in resource["scopes_supported"]
+
+
+@pytest.mark.integration
+def test_consent_shows_write_scope_as_unchecked_checkbox(mcp):
+    """rules:write is shown separately from reading and starts off."""
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    page = h.github_callback(
+        client, h.authorize(client, client_id, scope="regress:read rules:write")
+    )
+    assert page.status_code == 200
+    assert "Change your saved trading rules" in page.text
+    assert 'name="grant_scope"' in page.text
+    assert 'value="rules:write"' in page.text
+    # The box is listed, but unchecked — no ``checked`` attribute next to it.
+    checkbox_html = page.text.split('value="rules:write"', 1)[0].rsplit("<input", 1)[1]
+    assert "checked" not in checkbox_html
+
+
+@pytest.mark.integration
+def test_read_only_sign_in_has_no_write_checkbox(mcp):
+    """When a client asks for reading only, the approval page offers no writes."""
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    page = h.github_callback(
+        client, h.authorize(client, client_id, scope="regress:read offline_access")
+    )
+    assert "grant_scope" not in page.text
+    assert "Change your saved trading rules" not in page.text
+
+
+@pytest.mark.integration
+def test_default_approval_grants_read_only_even_when_write_requested(mcp):
+    """Approving without ticking the box issues a read-only token."""
+    client, sessions = mcp
+    client_id = h.register(client).json()["client_id"]
+    page = h.github_callback(
+        client, h.authorize(client, client_id, scope="regress:read rules:write")
+    )
+    # Approve, but do not tick the write box.
+    approved = h.approve(client, page)
+    code = h.query_of(approved)["code"]
+    tokens = h.exchange(client, client_id, code).json()
+    assert "rules:write" not in tokens["scope"].split()
+    assert "regress:read" in tokens["scope"].split()
+
+
+@pytest.mark.integration
+def test_ticking_write_box_grants_write_scope(mcp):
+    client, sessions = mcp
+    _, tokens = _tokens_for(client, sessions, "regress:read rules:write")
+    assert "rules:write" in tokens["scope"].split()
+    assert "regress:read" in tokens["scope"].split()
+    with sessions() as db:
+        row = db.query(McpOAuthToken).filter_by(kind="access").one()
+        assert "rules:write" in row.scope.split()
+
+
+@pytest.mark.integration
+def test_approve_cannot_grant_a_scope_the_client_did_not_request(mcp):
+    """A smuggled grant_scope field for an un-requested write is ignored."""
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    page = h.github_callback(
+        client, h.authorize(client, client_id, scope="regress:read")
+    )
+    import re as _re
+
+    form_token = _re.search(r'name="token" value="([^"]+)"', page.text).group(1)
+    approved = client.post(
+        "/oauth/approve",
+        data={
+            "token": form_token,
+            "decision": "approve",
+            "grant_scope": ["rules:write", "watchlist:write"],
+        },
+    )
+    code = h.query_of(approved)["code"]
+    tokens = h.exchange(client, client_id, code).json()
+    assert "rules:write" not in tokens["scope"].split()
+    assert "watchlist:write" not in tokens["scope"].split()
+
+
+@pytest.mark.integration
+def test_unknown_scope_still_rejected(mcp):
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    response = h.authorize(client, client_id, scope="regress:read admin:write")
+    assert h.query_of(response)["error"] == "invalid_scope"
+
+
+@pytest.mark.integration
+def test_watchlist_write_scope_is_registered_for_future_tools(mcp):
+    """``watchlist:write`` is a valid request and gets the same opt-in checkbox."""
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    page = h.github_callback(
+        client,
+        h.authorize(
+            client, client_id, scope="regress:read rules:write watchlist:write"
+        ),
+    )
+    assert 'value="watchlist:write"' in page.text
+    assert "Change the Regress watchlist" in page.text
