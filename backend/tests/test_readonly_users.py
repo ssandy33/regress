@@ -280,14 +280,33 @@ def test_mcp_allowed_user_can_still_write(mcp_client):
 
 
 @pytest.mark.integration
-def test_mcp_sign_in_never_offers_or_grants_writes_to_readonly_user(mcp_client):
+@pytest.mark.parametrize("login", ["bot", "Both"])
+@pytest.mark.parametrize(
+    "scope", [None, "regress:read offline_access", f"{WRITE_SCOPES} offline_access"]
+)
+def test_mcp_sign_in_never_offers_or_grants_writes_to_readonly_user(
+    mcp_client, login, scope
+):
     client, _ = mcp_client
     client_id = mcp.register(client).json()["client_id"]
-    started = mcp.authorize(client, client_id, scope=f"{WRITE_SCOPES} offline_access")
-    page = mcp.github_callback(client, started, login="bot")
+    started = mcp.authorize(client, client_id, scope=scope)
+    page = mcp.github_callback(client, started, login=login)
     assert page.status_code == 200
     assert 'name="grant_scope"' not in page.text
     # A crafted form still cannot add one.
+    approved = mcp.approve(client, page, grant_scope=["rules:write", "watchlist:write"])
+    tokens = mcp.exchange(client, client_id, mcp.query_of(approved)["code"]).json()
+    assert tokens["scope"] == "regress:read offline_access"
+
+
+@pytest.mark.integration
+def test_mcp_user_made_readonly_before_approving_gets_no_writes(mcp_client, monkeypatch):
+    """The approve step checks again, not just the page that offered the boxes."""
+    client, _ = mcp_client
+    client_id = mcp.register(client).json()["client_id"]
+    page = mcp.github_callback(client, mcp.authorize(client, client_id), login="owner")
+    assert 'name="grant_scope"' in page.text
+    monkeypatch.setattr(settings, "readonly_users", "owner")
     approved = mcp.approve(client, page, grant_scope=["rules:write"])
     tokens = mcp.exchange(client, client_id, mcp.query_of(approved)["code"]).json()
     assert tokens["scope"] == "regress:read offline_access"
