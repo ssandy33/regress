@@ -11,7 +11,7 @@ set -euo pipefail
 # Prerequisites (see deploy/qa/README.md):
 #   - qa.<domain> DNS A record resolves to the VPS IP
 #   - /root/regress-qa/.env created from deploy/qa/.env.template (QA OAuth app,
-#     fresh NEXTAUTH_SECRET, AXIOM_DATASET=regression-tool-qa, no Schwab key)
+#     fresh NEXTAUTH_SECRET, no Schwab key)
 #   - The prod stack has been deployed at least once with the qa.{$DOMAIN}
 #     Caddy block + caddy_net attachment (so the prod Caddy can route to QA)
 #
