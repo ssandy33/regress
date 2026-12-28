@@ -24,6 +24,8 @@ from app.services.schwab_auth import SchwabTokenManager
 
 BASE_URL = "https://testserver"
 CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+GROK_CALLBACK = "https://www.cursor.com/agents/mcp/oauth/callback"
+GROK_APP_LINK = "cursor://anysphere.cursor-mcp/oauth/callback"
 VERIFIER = "v" * 64
 CHALLENGE = (
     base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b"=").decode()

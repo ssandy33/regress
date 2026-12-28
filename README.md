@@ -448,10 +448,17 @@ Basic auth covers the whole site, so it also blocks the Claude connector below.
 
 ### Connect Claude
 
-Regress can act as a read-only custom connector, so you can ask Claude about your
-positions, open options, cash, trade history, option scans and trading rules. It
-cannot place, change or cancel an order, or change your saved data. The one thing it
-saves is a refreshed Schwab token, the same way the app does.
+Regress can act as a custom connector, so you can ask Claude about your positions,
+open options, cash, trade history, option scans and trading rules. It can also edit
+your saved trading rules — the same set the web **Settings → Trading Rules** page
+edits, through the same validation. It cannot place, change or cancel an order,
+touch Schwab or change your journal or trade data. The one thing it saves outside
+the trading rules is a refreshed Schwab token, the same way the app does.
+
+The seven tools are `get_positions`, `get_open_options`, `get_cash`,
+`get_trade_history`, `scan_option_chain`, `get_rules` (all read-only), and
+`set_rules` (edits the saved trading rules only, supports `dry_run` for a validate-only
+preview).
 
 **Set it up once**
 
@@ -478,9 +485,11 @@ and let it register itself via RFC 7591 dynamic client registration. The server
 accepts RFC 8252 §7.3 loopback redirect URIs out of the box — `http://localhost:<port>/<path>`,
 `http://127.0.0.1:<port>/<path>` and `http://[::1]:<port>/<path>`, with any port
 and any path — so a client that listens on an ephemeral local port can complete
-the OAuth flow without any per-client allowlist entry. The only hosted redirect
-accepted is the Claude Web one above; other non-loopback `http` and `https`
-redirects are refused unless added to `MCP_ALLOWED_REDIRECT_URIS`.
+the OAuth flow without any per-client allowlist entry. Two hosted redirects are
+accepted by default: Claude's, and the `www.cursor.com` one that Grok Bot signs in
+through. Other non-loopback `http` and `https` redirects are refused unless added to
+`MCP_ALLOWED_REDIRECT_URIS`; setting it replaces both defaults. Grok Bot also registers
+a `cursor://` app link, which the server ignores and never redirects to.
 
 **When a value is null**
 
