@@ -30,8 +30,11 @@ from app.mcp_auth import store
 from app.mcp_auth.config import (
     AUTH_SERVER_PATH,
     PROTECTED_RESOURCE_PATH,
+    SCOPE_OFFLINE,
     SCOPE_READ,
     SUPPORTED_SCOPES,
+    WRITE_SCOPE_LABELS,
+    WRITE_SCOPES,
     is_mcp_enabled,
     is_redirect_uri_allowed,
     is_user_allowed,
@@ -81,9 +84,19 @@ class _SignIn:
     redirect_uri: str
     client_state: str | None
     code_challenge: str
-    scope: str
+    # The scopes the client asked for, deduplicated and always including
+    # ``regress:read``. Every requested write scope is kept here so the
+    # approval page can show it, but a write scope only becomes part of the
+    # issued token's scope when the owner ticks its checkbox. Granting is done
+    # in ``approve``, not here.
+    requested_scope: str
     browser: str  # must match the browser's cookie on every later step
     username: str = ""
+    # Set by ``approve`` from ``requested_scope`` and the write-scope
+    # checkboxes. Falls back to ``requested_scope`` only on paths that bypass
+    # the owner's approval (today only tests that call ``issue_tokens``
+    # directly).
+    granted_scope: str = ""
 
 
 @dataclass
@@ -214,11 +227,51 @@ def _same_browser(request: Request, sign_in: _SignIn) -> bool:
 
 
 def _resolve_scope(requested: str | None) -> str | None:
-    """Return the granted scope, or ``None`` if an unknown scope was requested."""
+    """Return the requested scope, or ``None`` if an unknown scope was asked for.
+
+    The returned string always includes :data:`SCOPE_READ`; a client that asks
+    for no scope at all still gets a read-only sign-in. Write scopes stay in
+    the request here but are *not* automatically granted — the consent screen
+    makes the owner opt in to each one separately. See
+    :func:`_resolve_granted_scope` for the issue-time filtering.
+    """
     scopes = (requested or "").split()
     if any(scope not in SUPPORTED_SCOPES for scope in scopes):
         return None
     return " ".join(dict.fromkeys([SCOPE_READ, *scopes]))
+
+
+def _requested_write_scopes(scope: str) -> list[str]:
+    """Return the write scopes present in ``scope``, in :data:`WRITE_SCOPES` order.
+
+    Used to render one checkbox per requested write scope on the approval
+    page, and to pick which scopes are eligible for grant after the owner
+    submits that form.
+    """
+    present = set(scope.split())
+    return [write_scope for write_scope in WRITE_SCOPES if write_scope in present]
+
+
+def _resolve_granted_scope(requested: str, approved_writes: set[str]) -> str:
+    """Build the scope string actually written into the issued token.
+
+    Always carries :data:`SCOPE_READ`. A write scope is kept only when the
+    owner ticked its checkbox on the approval page, so a client that asked for
+    ``rules:write`` but was approved only for reading ends up with the same
+    read-only token today's ``regress:read`` sign-ins already issue.
+    ``offline_access`` passes through unchanged because it is a refresh-token
+    hint, not a permission.
+    """
+    requested_parts = requested.split()
+    granted: list[str] = [SCOPE_READ]
+    for part in requested_parts:
+        if part == SCOPE_READ:
+            continue
+        if part in WRITE_SCOPES and part in approved_writes:
+            granted.append(part)
+        elif part == SCOPE_OFFLINE:
+            granted.append(part)
+    return " ".join(dict.fromkeys(granted))
 
 
 # --- Registration ---
@@ -304,7 +357,7 @@ def authorize(request: Request, db: Session = Depends(get_db)) -> Response:
             redirect_uri=redirect_uri,
             client_state=state,
             code_challenge=challenge,
-            scope=scope,
+            requested_scope=scope,
             browser=browser,
         ),
     )
@@ -394,15 +447,39 @@ async def github_callback(request: Request) -> Response:
     form_token = secrets.token_urlsafe(32)
     _awaiting_approval.put(form_token, sign_in)
     target = urlsplit(sign_in.redirect_uri)
+
+    write_section = ""
+    requested_writes = _requested_write_scopes(sign_in.requested_scope)
+    if requested_writes:
+        # Each write scope is its own unchecked checkbox so reading and writing
+        # are two independent approvals on the same screen. The scope name is
+        # the input value — ``approve`` filters granted writes against the
+        # requested set, so a smuggled extra value cannot widen the grant.
+        checkboxes = "".join(
+            f'<label><input type="checkbox" name="grant_scope" '
+            f'value="{html.escape(scope)}"> '
+            f'{html.escape(WRITE_SCOPE_LABELS[scope])} '
+            f'(<code>{html.escape(scope)}</code>)</label><br>'
+            for scope in requested_writes
+        )
+        write_section = (
+            "<p><strong>Also requested:</strong> extra permission to change "
+            "what is saved in Regress. These are off by default — tick only the "
+            "ones you want to grant.</p>"
+            f'<div class="write-scopes">{checkboxes}</div>'
+        )
+
     return _page(
         "Connect to Regress?",
         f"<p><strong>{html.escape(sign_in.client_name)}</strong> wants read-only access to your "
-        "positions, open options, cash, trade history, option scans and trading rules.</p>"
+        "positions, open options, cash, trade history, option scans, trading rules, watchlist "
+        "and Schwab sign-in status.</p>"
         f"<p>Signed in to GitHub as <strong>{html.escape(login)}</strong>. Approving sends you to "
         f"<strong>{html.escape(target.netloc)}</strong>.</p>"
         "<p>Only approve this if you just started this connection yourself.</p>"
         '<form method="post" action="/oauth/approve">'
         f'<input type="hidden" name="token" value="{html.escape(form_token)}">'
+        f'{write_section}'
         '<button name="decision" value="approve">Approve</button>'
         '<button name="decision" value="deny">Cancel</button></form>',
         form_target=f"{target.scheme}://{target.netloc}",
@@ -419,6 +496,16 @@ async def approve(request: Request) -> Response:
     if form.get("decision") != "approve":
         params = {"error": "access_denied"}
     else:
+        # Only keep a write scope the owner ticked. The checkbox values are
+        # intersected with the requested set so a crafted form submission
+        # cannot escalate beyond what the client asked for.
+        requested_writes = set(_requested_write_scopes(sign_in.requested_scope))
+        approved_writes = {
+            value for value in form.getlist("grant_scope") if value in requested_writes
+        }
+        sign_in.granted_scope = _resolve_granted_scope(
+            sign_in.requested_scope, approved_writes
+        )
         code = secrets.token_urlsafe(32)
         _codes.put(store.hash_token(code), _Code(sign_in, family_id=secrets.token_hex(16)))
         params = {"code": code}
@@ -455,11 +542,15 @@ def _redeem_code(db: Session, form: dict[str, str], client_id: str) -> store.Tok
         or not is_user_allowed(sign_in.username)
     ):
         raise store.InvalidGrantError
+    # ``granted_scope`` was set in ``approve`` from the checkboxes; an older
+    # flow that never touched it falls back to read-only, which is the safe
+    # default for a token whose write permissions were never confirmed.
+    scope = sign_in.granted_scope or SCOPE_READ
     return store.issue_tokens(
         db,
         client_id=client_id,
         username=sign_in.username,
-        scope=sign_in.scope,
+        scope=scope,
         family_id=entry.family_id,
     )
 
