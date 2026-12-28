@@ -8,6 +8,25 @@ The box accumulates Docker build cache and dangling images over time. The
 deploy pipeline reclaims space automatically; this section documents the
 signals and the manual break-glass.
 
+### Automatic pre-deploy reclaim at 85%
+
+The first thing the SSH deploy does on the box, before `docker login`,
+`git reset --hard` or `docker compose pull`, is log `df -h /` and
+`docker system df`. If `/` is at or above 85%, it then runs:
+
+```bash
+docker container prune -f
+docker image prune -af
+docker builder prune -af
+```
+
+and logs both reports again, so the deploy log shows the space reclaimed.
+
+- It never touches volumes, database files, backups or running containers.
+- It covers the whole box: a QA deploy also removes *stopped* prod containers and
+  their images (and vice versa). Redeploy that stack to bring it back.
+- If `/` is still full afterwards, the space is not Docker's: check backups and logs.
+
 ### 85% pre-flight disk signal (#371)
 
 Before every `docker compose pull`, the SSH deploy
@@ -21,7 +40,21 @@ Before every `docker compose pull`, the SSH deploy
   host. **The warning is non-fatal by design** — it must not block the very
   deploy that reclaims space (see the builder prune below).
 
-If you see the warning repeatedly, run the break-glass full reclaim below.
+This check runs after the automatic reclaim above, so the Summary tab shows the
+level *after* reclaiming. If you still see the warning, Docker cleanup was not enough.
+
+### Routine 24h unused-image prune
+
+At the end of every successful deploy, after `docker image prune -f`, the deploy runs:
+
+```bash
+docker image prune -af --filter "until=24h"
+```
+
+This removes images that no container uses and that were built more than 24 hours
+ago. Old digest-pinned GHCR images are not "dangling", so the plain prune keeps
+them. Rollbacks are unaffected as long as GHCR is reachable: they pull the older
+images again.
 
 ### 168h builder-prune bound (#369)
 
@@ -36,8 +69,8 @@ docker builder prune -f --filter until=168h
 - The `--filter until=168h` (7-day) age bound additionally preserves the last
   week of warm cache, so routine CI rebuilds stay fast.
 - It never touches cache referenced by the currently-running prod + QA
-  containers — running images are not build cache, and `docker image prune -f`
-  only removes dangling images. Both prod and QA containers stay `Up`.
+  containers — running images are not build cache, and the image prunes only
+  remove images no container uses. Both prod and QA containers stay `Up`.
 
 Verify after a deploy: `docker system df` shows reclaimed build cache;
 `docker compose -f docker-compose.prod.yml ps` and the QA `ps` both show
