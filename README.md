@@ -31,6 +31,7 @@ It is not broker execution, predictive AI, or a generic charting platform. It is
 - **Alpha Vantage API Key** (free, optional) — [Get one here](https://www.alphavantage.co/support/#api-key)
   - Used for earnings calendar data (25 requests/day on free tier)
   - Options scanner works without it but won't exclude earnings-adjacent expirations
+  - In production, save it as the GitHub Actions secret `ALPHA_VANTAGE_API_KEY`; the deploy copies it to the server
 
 ## Quick Start (Docker)
 
