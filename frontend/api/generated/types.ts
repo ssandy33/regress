@@ -175,6 +175,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/health/trading-readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trading Readiness
+         * @description Say whether it is safe to issue trade tickets now (issue #507).
+         *
+         *     Same payload as the MCP tool ``get_health_status``. A client should treat a
+         *     failed request as red.
+         */
+        get: operations["trading_readiness_api_health_trading_readiness_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/journal/all": {
         parameters: {
             query?: never;
@@ -2589,6 +2612,24 @@ export interface components {
             /** Ticker */
             ticker: string;
         };
+        /**
+         * HealthReason
+         * @description Why one check is not green.
+         */
+        HealthReason: {
+            /**
+             * Code
+             * @description Stable identifier, e.g. 'quotes_stale'.
+             */
+            code: string;
+            /** Message */
+            message: string;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "red" | "yellow";
+        };
         /** HistoricalDataResponse */
         HistoricalDataResponse: {
             /** Data */
@@ -3085,6 +3126,71 @@ export interface components {
             trade_events: components["schemas"]["TradeEvent"][];
             /** Window */
             window: string;
+        };
+        /** ProviderHealth */
+        ProviderHealth: {
+            /** Last Failure At */
+            last_failure_at?: string | null;
+            /** Last Success At */
+            last_success_at?: string | null;
+            /** Name */
+            name: string;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * State
+             * @description outage: at least 2 calls in a row could not reach the provider, the latest within the last hour. degraded: the latest call failed in any other way. no_record: nothing has called it since Regress last started.
+             * @enum {string}
+             */
+            state: "ok" | "degraded" | "outage" | "not_configured" | "no_record";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+        };
+        /** ProvidersHealthCheck */
+        ProvidersHealthCheck: {
+            /** Providers */
+            providers: components["schemas"]["ProviderHealth"][];
+            /**
+             * Status
+             * @description The worst status among providers.
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+        };
+        /** QuotesHealthCheck */
+        QuotesHealthCheck: {
+            /** Last Session */
+            last_session: number;
+            /** Live */
+            live: number;
+            /** Stale Tickers */
+            stale_tickers: string[];
+            /**
+             * Status
+             * @description red: any open position's stock quote is stale, missing or has no quote time. green: all are live or last_session, or there are no open positions.
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+            /**
+             * Tickers Checked
+             * @description Distinct tickers with an open position.
+             */
+            tickers_checked: number;
+            /**
+             * Unavailable Tickers
+             * @description No price was returned.
+             */
+            unavailable_tickers: string[];
+            /**
+             * Unknown Age Tickers
+             * @description A price with no quote time.
+             */
+            unknown_age_tickers: string[];
         };
         /**
          * RangeRule
@@ -3741,6 +3847,34 @@ export interface components {
             /** Callback Url */
             callback_url: string;
         };
+        /** SchwabHealthCheck */
+        SchwabHealthCheck: {
+            /**
+             * Connection
+             * @enum {string}
+             */
+            connection: "connected" | "expired" | "refresh_failed" | "not_connected";
+            /**
+             * Expires At
+             * @description Recorded sign-in expiry (UTC, ISO 8601).
+             */
+            expires_at?: string | null;
+            /**
+             * Hours Remaining
+             * @description Hours until expires_at; negative when already expired.
+             */
+            hours_remaining?: number | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Status
+             * @description red: not connected, expired, failing to refresh, or 6 hours or less left. yellow: 48 hours or less left, or expiry unknown. green: more than 48 hours left.
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+        };
         /** SessionCreate */
         SessionCreate: {
             /** Config */
@@ -4052,6 +4186,65 @@ export interface components {
             /** Trade Type */
             trade_type?: ("sell_put" | "buy_put_close" | "assignment" | "sell_call" | "buy_call_close" | "called_away" | "expired" | "buy_stock" | "sell_stock" | "dividend") | null;
         };
+        /** TradingHealthChecks */
+        TradingHealthChecks: {
+            providers: components["schemas"]["ProvidersHealthCheck"];
+            quotes: components["schemas"]["QuotesHealthCheck"];
+            schwab: components["schemas"]["SchwabHealthCheck"];
+        };
+        /**
+         * TradingReadinessResponse
+         * @description The red-light signal to check before issuing a trade ticket.
+         *
+         *     Returned by both ``GET /api/health/trading-readiness`` and the MCP tool
+         *     ``get_health_status``, so the two cannot differ.
+         */
+        TradingReadinessResponse: {
+            /**
+             * As Of
+             * @description When this response was built (UTC, ISO 8601).
+             */
+            as_of: string;
+            checks: components["schemas"]["TradingHealthChecks"];
+            /**
+             * Market Open
+             * @description Whether the NYSE regular session is open now.
+             */
+            market_open: boolean;
+            /**
+             * Notes
+             * @description Limits to keep in mind.
+             */
+            notes?: string[];
+            /**
+             * Null Reasons
+             * @description Why each null field on this object is null.
+             */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Reasons
+             * @description At least one entry for every check that is not green, red ones first.
+             */
+            reasons: components["schemas"]["HealthReason"][];
+            /**
+             * Safe To Issue Tickets
+             * @description False when status is red: issue no trade ticket. True on yellow or green.
+             */
+            safe_to_issue_tickets: boolean;
+            /**
+             * Source
+             * @description Where the data came from.
+             */
+            source: string;
+            /**
+             * Status
+             * @description The worst status among the checks.
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+        };
         /**
          * UniverseRules
          * @description Universe rules — what is even tradeable (PRD #209 §R2).
@@ -4340,6 +4533,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    trading_readiness_api_health_trading_readiness_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TradingReadinessResponse"];
                 };
             };
         };

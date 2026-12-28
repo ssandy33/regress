@@ -158,7 +158,8 @@ app.add_middleware(
 
 app.add_middleware(RequestLoggingMiddleware)
 
-# Include routers — health is public, all others require authentication
+# Include routers — health is public (except /trading-readiness, which adds its own
+# auth dependency), all others require authentication
 app.include_router(health.router)
 app.include_router(assets.router, dependencies=[Depends(get_current_user)])
 app.include_router(data.router, dependencies=[Depends(get_current_user)])
