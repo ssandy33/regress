@@ -1,5 +1,5 @@
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Callable, Optional
 
@@ -22,7 +22,7 @@ from app.services.covered_call_rule import (
 )
 from app.services.quote_freshness import read_quote_time_ms
 from app.services.rejection_messages import HumanizeContext, humanize_reasons
-from app.services.rules_config import DEFAULT_RULES_CONFIG
+from app.services.rules_config import DEFAULT_RULES_CONFIG, PositionRules
 from app.utils.parsing import to_float, to_int
 
 logger = logging.getLogger(__name__)
@@ -95,6 +95,27 @@ class OptionScannerError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class PortfolioContext:
+    """Account figures that let a scan enforce the position rules (issue #506).
+
+    ``equity`` is the account's total value in dollars and ``ticker_exposure``
+    is what is already committed to the scanned ticker (shares plus open put
+    collateral). ``rules`` carries the caps; pass the trader's saved
+    ``rules_config.position`` to use their values instead of the defaults.
+    """
+
+    equity: float
+    ticker_exposure: float = 0.0
+    rules: PositionRules = field(default_factory=PositionRules)
+
+    def __post_init__(self) -> None:
+        if not self.equity > 0:
+            raise ValueError("equity must be > 0")
+        if not self.ticker_exposure >= 0:
+            raise ValueError("ticker_exposure must be >= 0")
+
+
 class OptionScanner:
     """Scans option chains for wheel strategy opportunities (CC and CSP).
 
@@ -111,7 +132,12 @@ class OptionScanner:
         self._client = client
         self._earnings_lookup = earnings_lookup
 
-    def scan(self, request: OptionScanRequest) -> dict:
+    def scan(
+        self,
+        request: OptionScanRequest,
+        *,
+        portfolio: Optional[PortfolioContext] = None,
+    ) -> dict:
         """Main entry point: fetch Schwab chain, filter strikes, rank, return.
 
         Rule fields on ``request`` are normally resolved from the persisted
@@ -119,6 +145,9 @@ class OptionScanner:
         ``None`` here — a direct caller that skipped the router — is filled
         defensively from the catalog defaults so ``scan`` never crashes on an
         unresolved rule.
+
+        ``portfolio`` turns on the ticker-concentration and sizing-cap checks.
+        Without it those two rules cannot be evaluated and are skipped.
         """
         self._validate_request(request)
         self._resolve_rule_defaults(request)
@@ -283,6 +312,9 @@ class OptionScanner:
                 # IV rank is a per-scan gate; it applies uniformly to every
                 # strike. Inert today (no IV-rank data source — see above).
                 reasons = reasons + iv_rank_reasons
+                reasons = reasons + self._check_position_limits(
+                    request, strike, portfolio
+                )
 
                 if reasons:
                     rejected.append(RejectedStrike(
@@ -617,6 +649,43 @@ class OptionScanner:
         if iv_rank < req.min_iv_rank:
             return [f"iv_rank_below_floor: {iv_rank:.1f} < {req.min_iv_rank}"]
         return []
+
+    def _check_position_limits(
+        self,
+        req: OptionScanRequest,
+        strike: float,
+        portfolio: Optional[PortfolioContext],
+    ) -> list[str]:
+        """Return reasons when one more put would breach a position cap.
+
+        Measured on a single contract's collateral (``strike * 100``), so a
+        strike is rejected only when not even one contract fits. Covered calls
+        are exempt: they are written on shares already held and commit no new
+        capital to the ticker.
+        """
+        if portfolio is None or req.strategy != "cash_secured_put":
+            return []
+
+        reasons = []
+        collateral = strike * 100
+
+        concentration_pct = (
+            (portfolio.ticker_exposure + collateral) / portfolio.equity * 100
+        )
+        max_concentration_pct = portfolio.rules.max_ticker_concentration_pct
+        if concentration_pct > max_concentration_pct:
+            reasons.append(
+                f"exceeds_ticker_concentration: {concentration_pct:.2f}% > "
+                f"{max_concentration_pct}%"
+            )
+
+        size_pct = collateral / portfolio.equity * 100
+        if size_pct > portfolio.rules.sizing_cap_pct:
+            reasons.append(
+                f"exceeds_sizing_cap: {size_pct:.2f}% > "
+                f"{portfolio.rules.sizing_cap_pct}%"
+            )
+        return reasons
 
     def _passes_10pct_rule(self, req: OptionScanRequest, strike: float) -> bool:
         if req.strategy != "covered_call" or not req.cost_basis:
