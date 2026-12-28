@@ -1,0 +1,114 @@
+name: Synthetic monitor
+
+# Scheduled, read-only checks of production during US market hours (#509). Catches
+# what breaks between deploys: an expired Schwab sign-in, stale prices, a provider
+# outage. Runs the same checks as a deploy (_post-deploy-verify.yml).
+#
+# It only alerts. It never changes production, because a failure here says nothing
+# about the release that is running.
+#
+# What each `overall_status` does:
+#   passed, skipped   nothing (skipped = no credentials, so only public checks ran)
+#   failed            Slack + GitHub issue + red run
+#   empty             the checks could not be set up: check-prod is red by itself, no alert
+#
+# Credentials and their expiry: see deploy/RUNBOOK.md.
+
+on:
+  schedule:
+    # Cron is always UTC and ignores daylight saving. Mon-Fri, every 2 hours:
+    #
+    #   UTC     ET in summer (EDT, UTC-4)   ET in winter (EST, UTC-5)   AZ (UTC-7, all year)
+    #   14:00   10am                        9am                         7am
+    #   16:00   12pm                        11am                        9am
+    #   18:00   2pm                         1pm                         11am
+    #   20:00   4pm                         3pm                         1pm
+    #
+    # The market is open 9:30am-4pm ET, so the first winter run is just before the
+    # open; the checks accept last-session prices. GitHub may start a run late.
+    - cron: '0 14,16,18,20 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  group: synthetic-monitor-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write     # for the alert issue
+
+jobs:
+  check-prod:
+    uses: ./.github/workflows/_post-deploy-verify.yml
+    secrets: inherit
+    with:
+      environment: production
+      base_url: https://regression.shawnjsandy.com
+      run_mcp_smoke: true
+
+  alert:
+    needs: [check-prod]
+    if: ${{ !cancelled() && needs.check-prod.outputs.overall_status == 'failed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Write the alert
+        env:
+          MCP: ${{ needs.check-prod.outputs.mcp_status }}
+          PLAYWRIGHT: ${{ needs.check-prod.outputs.playwright_status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "ALERT_TITLE=Synthetic monitor failed: production"
+            echo "ALERT_BODY<<ALERT_EOF"
+            echo "- Checks: MCP ${MCP:-unknown}, Playwright ${PLAYWRIGHT:-unknown}"
+            echo "- Possible causes: Schwab sign-in expiry, stale prices, a provider outage, the site being down, or an expired check credential. The run log names the failed check."
+            echo "- Run: ${RUN_URL}"
+            echo "ALERT_EOF"
+          } >> "$GITHUB_ENV"
+
+      # A webhook posts to the channel it was created for (#bot-reports). The
+      # <#ID|name> form also links the channel in the message.
+      - name: Post to Slack
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "${SLACK_WEBHOOK_URL}" ]; then
+            echo "SLACK_WEBHOOK_URL is not set: skipping Slack. The GitHub issue still alerts."
+            exit 0
+          fi
+          jq -n --arg text ":rotating_light: *${ALERT_TITLE}* <#C0CNRBEUDCY|bot-reports>"$'\n'"${ALERT_BODY}" '{text: $text}' |
+            curl -sS --fail --max-time 20 -o /dev/null \
+              -H 'Content-Type: application/json' --data @- "${SLACK_WEBHOOK_URL}" ||
+            echo "::warning::Could not post the alert to Slack."
+
+      # While an alert issue is open, later failures become comments on it. The
+      # repository owner is assigned so that GitHub notifies them.
+      - name: Open or update the alert issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          gh label create synthetic-monitor-alert --color B60205 \
+            --description "Scheduled production checks failed" --force
+          number=$(gh issue list --state open --label synthetic-monitor-alert --json number \
+            | jq -r '.[0].number // ""')
+          if [ -n "${number}" ]; then
+            gh issue comment "${number}" --body "${ALERT_BODY}"
+          else
+            gh issue create --title "${ALERT_TITLE}" --body "${ALERT_BODY}" \
+              --label synthetic-monitor-alert --assignee "${OWNER}"
+          fi
+
+      # check-prod reports failure as an output, so without this the run would be
+      # green and GitHub would not send its own failure notification.
+      - name: Mark the run as failed
+        if: always()
+        run: |
+          echo "::error::${ALERT_TITLE:-Synthetic monitor failed}"
+          exit 1
