@@ -6,7 +6,7 @@ These are not HTTP route responses, so they live here and not in
 not missing: it is returned with a ``price_status``.
 """
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -207,4 +207,37 @@ class RulesResponse(ToolResponse):
     )
     built_in_scan_checks: list[str] = Field(
         description="Checks every scan makes that are not saved settings."
+    )
+
+
+class RuleChange(BaseModel):
+    """One leaf-level change applied by ``set_rules``."""
+
+    path: str = Field(
+        description="Dotted rule path, e.g. 'entry.min_monthly_return_pct'."
+    )
+    old_value: Optional[Any] = Field(
+        default=None, description="The value before the update. Null means the limit was off."
+    )
+    new_value: Optional[Any] = Field(
+        default=None, description="The value after the update. Null means the limit is now off."
+    )
+
+
+class SetRulesResponse(ToolResponse):
+    dry_run: bool = Field(
+        description="True when the update was validated but not saved."
+    )
+    saved: bool = Field(
+        description=(
+            "True when a change was actually written. False on a dry run, and false when "
+            "every value in updates already matched the saved rules (nothing to write)."
+        )
+    )
+    changes: list[RuleChange] = Field(
+        default_factory=list,
+        description="Each leaf-level change, with the old and new value.",
+    )
+    rules: RulesConfig = Field(
+        description="The full resulting rules, in the same shape as get_rules."
     )
