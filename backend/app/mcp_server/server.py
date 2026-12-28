@@ -26,6 +26,7 @@ from app.mcp_auth import store
 from app.mcp_auth.config import (
     SCOPE_READ,
     SCOPE_WRITE_RULES,
+    SCOPE_WRITE_WATCHLIST,
     is_mcp_enabled,
     protected_resource_metadata_url,
     public_url,
@@ -48,24 +49,15 @@ from app.models import database
 logger = logging.getLogger(__name__)
 
 _INSTRUCTIONS = (
-    "Access to one trader's wheel-strategy data in Regress. Seven tools read live and journal "
+    "Access to one trader's wheel-strategy data in Regress. Eight tools read live and journal "
     "data (positions, open options, cash, trade history, option scans, saved trading rules, "
-<<<<<<< HEAD
-    "watchlist); three tools, set_rules, add_to_watchlist and remove_from_watchlist, edit the "
+    "watchlist, Schwab connection status); three tools, set_rules, add_to_watchlist and remove_from_watchlist, edit the "
     "saved trading rules or the watchlist only. Nothing here can place, change or cancel an "
     "order, touch Schwab beyond quotes and chain lookups, or change journal or trade data. A "
     "null value means the data is missing: report the matching null_reasons entry and never "
     "estimate it. Prices are returned even when they are old, so check price_status: live, "
     "last_session (the market is closed and the price is from the most recent session) or "
     "stale (older). Give the quote time with any price that is not live."
-=======
-    "Schwab connection status); an eighth tool, set_rules, edits the saved trading rules "
-    "only. Nothing here can place, change or cancel an order, touch Schwab or change journal "
-    "or trade data. A null value means the data is missing: report the matching null_reasons "
-    "entry and never estimate it. Prices are returned even when they are old, so check "
-    "price_status: live, last_session (the market is closed and the price is from the most "
-    "recent session) or stale (older). Give the quote time with any price that is not live."
->>>>>>> origin/main
 )
 _TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
 
@@ -127,8 +119,8 @@ def require_write_scope(tool: str, required_scope: str) -> None:
     switch is checked second (so an already-approved client sees the correct
     reason when writes are temporarily disabled on the server).
 
-    Future write tools (e.g. watchlist) call this helper with their own
-    ``required_scope`` value — no new approval or audit wiring is needed.
+    Each write tool calls this helper with its own ``required_scope`` value
+    (``rules:write`` or ``watchlist:write``), so one grant never implies another.
     """
     present = set(_token_scope.get().split())
     if required_scope not in present:
@@ -169,8 +161,8 @@ def require_write_scope(tool: str, required_scope: str) -> None:
 async def _write(name: str, build: Callable):
     """Log the call, then run a writable build in a worker thread.
 
-    Used only by tools that persist a change (currently ``set_rules``). The
-    session is rolled back on any error so a partial edit cannot leak into the
+    Used only by tools that persist a change (``set_rules``,
+    ``add_to_watchlist`` and ``remove_from_watchlist``). The session is rolled back on any error so a partial edit cannot leak into the
     database.
     """
     logger.info("mcp.tool_call", extra={"event": "mcp.tool_call", "tool": name})
@@ -209,11 +201,7 @@ async def _dispatch(name: str, work: Callable):
 
 
 def build_server() -> FastMCP:
-<<<<<<< HEAD
-    """Create the server with its seven read-only tools and three write tools."""
-=======
-    """Create the server with its seven read-only tools and one rules editor."""
->>>>>>> origin/main
+    """Create the server with its eight read-only tools and three write tools."""
     server = FastMCP("regress", instructions=_INSTRUCTIONS)
 
     def read_only(title: str, live: bool = False):
@@ -386,7 +374,6 @@ def build_server() -> FastMCP:
             lambda db: data.set_rules(db, dict(updates), dry_run=bool(dry_run)),
         )
 
-<<<<<<< HEAD
     @server.tool(
         title="Add to watchlist",
         annotations=ToolAnnotations(
@@ -425,7 +412,12 @@ def build_server() -> FastMCP:
         Refuses duplicates, and refuses when the watchlist already has the scan cap of tickers.
         Refuses when Schwab is not connected, with a clear reason. Touches only the watchlist:
         positions, trades and journal entries are never read or changed.
+
+        Requires the ``watchlist:write`` scope. A read-only token refuses with a
+        message telling the owner to reconnect the MCP client and tick the
+        "Change the Regress watchlist" checkbox on the approval screen.
         """
+        require_write_scope("add_to_watchlist", SCOPE_WRITE_WATCHLIST)
         del note  # The watchlist row has no note column; see the tool description.
         return await _write("add_to_watchlist", lambda db: data.add_to_watchlist(db, ticker))
 
@@ -456,11 +448,16 @@ def build_server() -> FastMCP:
 
         Touches only the watchlist row: positions, trades and journal entries for the ticker are
         never read or changed.
+
+        Requires the ``watchlist:write`` scope. A read-only token refuses with a
+        message telling the owner to reconnect the MCP client and tick the
+        "Change the Regress watchlist" checkbox on the approval screen.
         """
+        require_write_scope("remove_from_watchlist", SCOPE_WRITE_WATCHLIST)
         return await _write(
             "remove_from_watchlist", lambda db: data.remove_from_watchlist(db, ticker)
         )
-=======
+
     @read_only("Get connection status")
     async def get_connection_status() -> ConnectionStatusResponse:
         """Get the Schwab sign-in status and how long it has left.
@@ -470,7 +467,6 @@ def build_server() -> FastMCP:
         other tools until the owner reconnects at reconnect_url.
         """
         return await _run("get_connection_status", data.get_connection_status)
->>>>>>> origin/main
 
     return server
 

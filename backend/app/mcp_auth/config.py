@@ -10,12 +10,12 @@ SCOPE_WRITE_RULES = "rules:write"
 SCOPE_WRITE_WATCHLIST = "watchlist:write"
 SCOPE_OFFLINE = "offline_access"
 
-# Every write scope the MCP server knows about. A new write scope — e.g. for a
-# future watchlist tool — only has to be registered here (and the tool wired to
-# require it via ``require_write_scope``) to pick up the same consent-screen
-# opt-in, re-authorization message and owner-level kill switch that
-# ``rules:write`` already has. The list order drives the order of checkboxes on
-# the consent screen; keep the most sensitive scopes at the top.
+# Every write scope the MCP server knows about. A new write scope only has to be
+# registered and labelled here (and the tool wired to require it via
+# ``require_write_scope``) to pick up the same consent-screen opt-in,
+# re-authorization message and owner-level kill switch that ``rules:write`` and
+# ``watchlist:write`` already have. The list order drives the order of
+# checkboxes on the consent screen; keep the most sensitive scopes at the top.
 WRITE_SCOPES: tuple[str, ...] = (SCOPE_WRITE_RULES, SCOPE_WRITE_WATCHLIST)
 
 SUPPORTED_SCOPES: tuple[str, ...] = (SCOPE_READ, *WRITE_SCOPES, SCOPE_OFFLINE)

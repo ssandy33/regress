@@ -63,10 +63,11 @@ class Settings(BaseSettings):
     # Owner-level kill switch for every MCP write tool (issue tracked
     # alongside #498's post-merge review). ``true`` lets clients that hold the
     # matching write scope — see ``app/mcp_auth/config.py`` — call set_rules
-    # and future write tools. ``false`` makes every write tool refuse, even
-    # for a correctly scoped token, without changing what reads can do and
-    # without revoking any token. Scopes still appear on the consent screen so
-    # the kill switch can be flipped back on without a re-authorize round.
+    # and the watchlist add/remove tools. ``false`` makes every write tool
+    # refuse, even for a correctly scoped token, without changing what reads can
+    # do and without revoking any token. Scopes still appear on the consent
+    # screen so the kill switch can be flipped back on without a re-authorize
+    # round.
     mcp_writes_enabled: bool = True
 
     # ``extra="ignore"`` so undeclared keys in ``.env`` (e.g. the

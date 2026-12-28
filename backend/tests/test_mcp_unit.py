@@ -5,11 +5,12 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 
 from app.config import settings
 from app.mcp_auth import config
 from app.mcp_auth import router as oauth
-from app.mcp_server import data, readonly
+from app.mcp_server import data, readonly, server
 from app.mcp_server.server import RateLimiter, build_server
 
 
@@ -91,12 +92,8 @@ async def test_tool_annotations_match_their_side_effects():
         "get_trade_history",
         "scan_option_chain",
         "get_rules",
-<<<<<<< HEAD
         "get_watchlist",
-=======
         "get_connection_status",
-        "set_rules",
->>>>>>> origin/main
     }
     write = {"set_rules", "add_to_watchlist", "remove_from_watchlist"}
     assert set(tools) == read_only | write
@@ -108,6 +105,47 @@ async def test_tool_annotations_match_their_side_effects():
     # (set_rules by applying the opposite update, add/remove_from_watchlist
     # by its inverse), and the reads touch nothing.
     assert not any(tool.annotations.destructiveHint for tool in tools.values())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("required", config.WRITE_SCOPES)
+def test_require_write_scope_needs_the_exact_scope(monkeypatch, required):
+    """Holding every other scope is not enough, and a granted one passes."""
+    monkeypatch.setattr(settings, "mcp_writes_enabled", True)
+    others = " ".join(scope for scope in config.SUPPORTED_SCOPES if scope != required)
+    reset = server._token_scope.set(others)
+    try:
+        with pytest.raises(ToolError, match=f"'{required}'"):
+            server.require_write_scope("some_tool", required)
+        server._token_scope.set(f"{config.SCOPE_READ} {required}")
+        server.require_write_scope("some_tool", required)
+        monkeypatch.setattr(settings, "mcp_writes_enabled", False)
+        with pytest.raises(ToolError, match="MCP_WRITES_ENABLED"):
+            server.require_write_scope("some_tool", required)
+    finally:
+        server._token_scope.reset(reset)
+
+
+@pytest.mark.unit
+def test_every_write_scope_is_supported_and_labelled():
+    assert set(config.WRITE_SCOPES) == {"rules:write", "watchlist:write"}
+    assert set(config.WRITE_SCOPES) <= set(config.SUPPORTED_SCOPES)
+    assert set(config.WRITE_SCOPE_LABELS) == set(config.WRITE_SCOPES)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "approved, expected",
+    [
+        (set(), "regress:read"),
+        ({"watchlist:write"}, "regress:read watchlist:write"),
+        ({"rules:write"}, "regress:read rules:write"),
+        ({"rules:write", "watchlist:write"}, "regress:read rules:write watchlist:write"),
+    ],
+)
+def test_each_write_scope_is_granted_independently(approved, expected):
+    requested = "regress:read rules:write watchlist:write"
+    assert oauth._resolve_granted_scope(requested, approved) == expected
 
 
 @pytest.mark.unit

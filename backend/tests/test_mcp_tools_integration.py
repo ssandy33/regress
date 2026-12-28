@@ -26,15 +26,8 @@ READ_ONLY_TOOLS = {
     "get_trade_history": {},
     "scan_option_chain": {"tickers": ["F"]},
     "get_rules": {},
-<<<<<<< HEAD
     "get_watchlist": {},
-=======
     "get_connection_status": {},
-    # ``set_rules`` runs the same code path as the web Settings page PUT; the
-    # dry-run flag keeps each call read-only so this fixture row can be reused
-    # by the shape and read-only tests that iterate over every tool.
-    "set_rules": {"updates": {"entry.min_monthly_return_pct": 2.0}, "dry_run": True},
->>>>>>> origin/main
 }
 WRITE_TOOLS = {
     # ``set_rules`` runs the same code path as the web Settings page PUT; the
@@ -53,11 +46,14 @@ def mcp(tmp_path, monkeypatch):
     monkeypatch.setattr(SchwabClient, "get_option_chain", h.fake_chain)
     monkeypatch.setattr(SchwabClient, "get_accounts", h.fake_accounts)
     with h.mcp_app(tmp_path, monkeypatch) as (client, sessions):
-        # ``set_rules`` requires ``rules:write`` — the shared tool fixture
-        # therefore issues a write-scoped token so every tool in TOOLS can be
-        # exercised through it. Tests that need to confirm a read-only token
+        # ``set_rules`` requires ``rules:write`` and the watchlist add/remove
+        # tools require ``watchlist:write`` — the shared tool fixture therefore
+        # issues a token with both so every tool in TOOLS can be exercised
+        # through it. Tests that need to confirm a read-only token
         # is refused mint their own token with ``h.issue(..., scope=...)``.
-        token = h.issue(sessions, scope="regress:read rules:write").access_token
+        token = h.issue(
+            sessions, scope="regress:read rules:write watchlist:write"
+        ).access_token
 
         def call(name, **arguments):
             return h.call_tool(client, token, name, **arguments)
@@ -1116,7 +1112,82 @@ def test_tools_list_works_with_a_read_only_token(mcp):
     response = h.rpc(mcp.client, "tools/list", token=read_token)
     assert response.status_code == 200
     names = {tool["name"] for tool in response.json()["result"]["tools"]}
-    assert "set_rules" in names
+    assert {"set_rules", "add_to_watchlist", "remove_from_watchlist"} <= names
+
+
+# --- Write-scope gate on the watchlist tools ---
+
+WATCHLIST_WRITES = [("add_to_watchlist", "TSLA"), ("remove_from_watchlist", "F")]
+
+
+def _watchlist_rows(mcp):
+    with mcp.sessions() as db:
+        return {row.ticker for row in db.query(WatchlistTicker)}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scope", ["regress:read", "regress:read watchlist:write"])
+def test_get_watchlist_needs_only_the_read_scope(mcp, scope):
+    h.seed(mcp.sessions)
+    token = h.issue(mcp.sessions, scope=scope).access_token
+    result = _call_with_token(mcp.client, token, "get_watchlist")
+    assert not result.get("isError"), result
+    assert result["structuredContent"]["count"] == 2
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scope", ["regress:read", "regress:read rules:write"])
+@pytest.mark.parametrize("tool, ticker", WATCHLIST_WRITES)
+def test_watchlist_writes_refused_without_watchlist_scope(mcp, caplog, tool, ticker, scope):
+    """Neither a read-only token nor a rules-only token can edit the watchlist."""
+    h.seed(mcp.sessions)
+    caplog.set_level(logging.WARNING)
+    token = h.issue(mcp.sessions, scope=scope).access_token
+    result = _call_with_token(mcp.client, token, tool, ticker=ticker)
+    assert result["isError"], result
+    message = result["content"][0]["text"]
+    assert "'watchlist:write'" in message
+    assert tool in message
+    assert "reconnect" in message
+    assert _watchlist_rows(mcp) == {"AAPL", "F"}
+    (record,) = [
+        r for r in caplog.records if getattr(r, "event", "") == "mcp.write_scope_denied"
+    ]
+    assert (record.tool, record.required_scope) == (tool, "watchlist:write")
+    assert (record.reason, record.outcome) == ("missing_scope", "failed")
+
+
+@pytest.mark.integration
+def test_watchlist_scoped_token_can_add_and_remove_but_not_set_rules(mcp):
+    h.seed(mcp.sessions)
+    token = h.issue(mcp.sessions, scope="regress:read watchlist:write").access_token
+    added = _call_with_token(mcp.client, token, "add_to_watchlist", ticker="TSLA")
+    assert not added.get("isError"), added
+    assert _watchlist_rows(mcp) == {"AAPL", "F", "TSLA"}
+    removed = _call_with_token(mcp.client, token, "remove_from_watchlist", ticker="TSLA")
+    assert not removed.get("isError"), removed
+    assert _watchlist_rows(mcp) == {"AAPL", "F"}
+
+    before = _read_rules_row(mcp)
+    refused = _call_with_token(
+        mcp.client, token, "set_rules", updates={"entry.min_monthly_return_pct": 2.5}
+    )
+    assert refused["isError"], refused
+    assert "'rules:write'" in refused["content"][0]["text"]
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("tool, ticker", WATCHLIST_WRITES)
+def test_watchlist_writes_refused_when_writes_disabled(mcp, monkeypatch, tool, ticker):
+    """The owner-level kill switch overrides a correctly scoped token."""
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(settings, "mcp_writes_enabled", False)
+    result = mcp(tool, ticker=ticker)
+    assert result["isError"], result
+    assert "MCP_WRITES_ENABLED" in result["content"][0]["text"]
+    assert _watchlist_rows(mcp) == {"AAPL", "F"}
+    assert not mcp("get_watchlist").get("isError")
 
 
 # --- get_connection_status + embedded schwab_connection block ---
