@@ -94,6 +94,7 @@ async def test_tool_annotations_match_their_side_effects():
         "get_rules",
         "get_watchlist",
         "get_connection_status",
+        "get_realized_pnl",
     }
     write = {"set_rules", "add_to_watchlist", "remove_from_watchlist"}
     assert set(tools) == read_only | write
@@ -175,7 +176,14 @@ def test_resolve_scope(requested, expected):
 def test_schwab_client_offers_only_reads_the_tools_need():
     client = readonly.ReadOnlySchwabClient()
     public = {name for name in dir(client) if not name.startswith("_")}
-    assert public == {"get_quote", "get_option_chain", "get_cash_balances"}
+    assert public == {
+        "get_quote",
+        "get_option_chain",
+        "get_cash_balances",
+        "get_account_hashes",
+        "get_transactions",
+        "get_share_counts",
+    }
 
 
 @pytest.mark.unit

@@ -4048,6 +4048,611 @@
         "title": "RangeRule",
         "type": "object"
       },
+      "RealizedDataWindow": {
+        "properties": {
+          "end": {
+            "title": "End",
+            "type": "string"
+          },
+          "start": {
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "RealizedDataWindow",
+        "type": "object"
+      },
+      "RealizedFigures": {
+        "properties": {
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis"
+          },
+          "excluded_rows": {
+            "default": 0,
+            "description": "Rows left out of these figures because their cost is unknown.",
+            "title": "Excluded Rows",
+            "type": "integer"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "proceeds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proceeds"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          }
+        },
+        "title": "RealizedFigures",
+        "type": "object"
+      },
+      "RealizedGroup": {
+        "properties": {
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis"
+          },
+          "excluded_rows": {
+            "default": 0,
+            "description": "Rows left out of these figures because their cost is unknown.",
+            "title": "Excluded Rows",
+            "type": "integer"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "proceeds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proceeds"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/RealizedRow"
+            },
+            "title": "Rows",
+            "type": "array"
+          }
+        },
+        "title": "RealizedGroup",
+        "type": "object"
+      },
+      "RealizedOption": {
+        "properties": {
+          "expiration": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expiration"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "put_or_call": {
+            "enum": [
+              "put",
+              "call"
+            ],
+            "title": "Put Or Call",
+            "type": "string"
+          },
+          "strike": {
+            "title": "Strike",
+            "type": "number"
+          }
+        },
+        "required": [
+          "put_or_call",
+          "strike"
+        ],
+        "title": "RealizedOption",
+        "type": "object"
+      },
+      "RealizedPnlResponse": {
+        "description": "Realized gains and losses for one tax year. An estimate, not a 1099-B.\n\nReturned by both ``GET /api/pnl/realized`` and the MCP tool ``get_realized_pnl``, so\nthe two cannot differ.",
+        "properties": {
+          "as_of": {
+            "description": "When this response was built (UTC, ISO 8601).",
+            "title": "As Of",
+            "type": "string"
+          },
+          "by_ticker": {
+            "items": {
+              "$ref": "#/components/schemas/RealizedTicker"
+            },
+            "title": "By Ticker",
+            "type": "array"
+          },
+          "data_source": {
+            "enum": [
+              "schwab_transactions",
+              "synthetic"
+            ],
+            "title": "Data Source",
+            "type": "string"
+          },
+          "data_window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RealizedDataWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The transaction dates that were read."
+          },
+          "estimated": {
+            "const": true,
+            "default": true,
+            "title": "Estimated",
+            "type": "boolean"
+          },
+          "long_term": {
+            "$ref": "#/components/schemas/RealizedTerm"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "notes": {
+            "description": "Limits to keep in mind.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Why each null field is null, and what is incomplete.",
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "short_term": {
+            "$ref": "#/components/schemas/RealizedTerm"
+          },
+          "source": {
+            "description": "Where the data came from.",
+            "title": "Source",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/RealizedTotals"
+          },
+          "unknown_term": {
+            "description": "Closed lots with no known opening date. In no total.",
+            "items": {
+              "$ref": "#/components/schemas/RealizedRow"
+            },
+            "title": "Unknown Term",
+            "type": "array"
+          },
+          "year": {
+            "title": "Year",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "year",
+          "as_of",
+          "source",
+          "method",
+          "data_source",
+          "short_term",
+          "long_term",
+          "totals"
+        ],
+        "title": "RealizedPnlResponse",
+        "type": "object"
+      },
+      "RealizedRow": {
+        "description": "One closed lot. A sale that closes several lots gives several rows.",
+        "properties": {
+          "close_date": {
+            "title": "Close Date",
+            "type": "string"
+          },
+          "close_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "sale",
+                  "buy_to_close",
+                  "expired",
+                  "assigned",
+                  "exercised"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Close Reason"
+          },
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dollars, including fees.",
+            "title": "Cost Basis"
+          },
+          "holding_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holding Days"
+          },
+          "instrument_type": {
+            "enum": [
+              "stock",
+              "option"
+            ],
+            "title": "Instrument Type",
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Why each null field on this object is null.",
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "open_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Open Date"
+          },
+          "option": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RealizedOption"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proceeds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dollars, after fees.",
+            "title": "Proceeds"
+          },
+          "quantity": {
+            "description": "Shares, or contracts for options.",
+            "title": "Quantity",
+            "type": "number"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          },
+          "side": {
+            "enum": [
+              "long",
+              "short"
+            ],
+            "title": "Side",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "The ticker, or the full OCC symbol of an option.",
+            "title": "Symbol",
+            "type": "string"
+          },
+          "term": {
+            "anyOf": [
+              {
+                "enum": [
+                  "short_term",
+                  "long_term"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Term"
+          },
+          "underlying": {
+            "title": "Underlying",
+            "type": "string"
+          },
+          "wash_sale": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True: a loss, and the same stock was bought within 30 days before or after. Null: possible, or not known yet; see null_reasons. The basis is not adjusted.",
+            "title": "Wash Sale"
+          }
+        },
+        "required": [
+          "underlying",
+          "symbol",
+          "instrument_type",
+          "side",
+          "quantity",
+          "close_date"
+        ],
+        "title": "RealizedRow",
+        "type": "object"
+      },
+      "RealizedTerm": {
+        "properties": {
+          "options": {
+            "$ref": "#/components/schemas/RealizedGroup"
+          },
+          "stock": {
+            "$ref": "#/components/schemas/RealizedGroup"
+          },
+          "total": {
+            "$ref": "#/components/schemas/RealizedFigures"
+          }
+        },
+        "required": [
+          "stock",
+          "options",
+          "total"
+        ],
+        "title": "RealizedTerm",
+        "type": "object"
+      },
+      "RealizedTicker": {
+        "properties": {
+          "excluded_rows": {
+            "default": 0,
+            "title": "Excluded Rows",
+            "type": "integer"
+          },
+          "long_term_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Long Term Pnl"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "short_term_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Short Term Pnl"
+          },
+          "total_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Pnl"
+          },
+          "underlying": {
+            "title": "Underlying",
+            "type": "string"
+          },
+          "wash_sale_flags": {
+            "description": "Rows whose wash_sale is true.",
+            "title": "Wash Sale Flags",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "underlying",
+          "wash_sale_flags"
+        ],
+        "title": "RealizedTicker",
+        "type": "object"
+      },
+      "RealizedTotals": {
+        "properties": {
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis"
+          },
+          "excluded_rows": {
+            "default": 0,
+            "description": "Rows left out of these figures because their cost is unknown.",
+            "title": "Excluded Rows",
+            "type": "integer"
+          },
+          "gains": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sum of the winning rows.",
+            "title": "Gains"
+          },
+          "losses": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sum of the losing rows, as a negative number.",
+            "title": "Losses"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "proceeds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proceeds"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          }
+        },
+        "title": "RealizedTotals",
+        "type": "object"
+      },
       "ReconcilePositionDiff": {
         "description": "Per-position before/after snapshot for the reconcile result.\n\nField shape mirrors :class:`app.services.reconcile.ReconcilePositionDiff`\nso the route handler can do a trivial dataclass→model conversion.",
         "properties": {
@@ -7622,6 +8227,63 @@
         "summary": "Scan Relax",
         "tags": [
           "options"
+        ]
+      }
+    },
+    "/api/pnl/realized": {
+      "get": {
+        "description": "Return estimated realized gains and losses for a tax year.\n\nShort-term and long-term, each split into stock and options. When Schwab is not\nconnected the figures are null, with the reason in ``null_reasons``.",
+        "operationId": "get_realized_api_pnl_realized_get",
+        "parameters": [
+          {
+            "description": "Tax year. Defaults to the current year in Arizona.",
+            "in": "query",
+            "name": "year",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Tax year. Defaults to the current year in Arizona.",
+              "title": "Year"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RealizedPnlResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Realized",
+        "tags": [
+          "pnl"
         ]
       }
     },

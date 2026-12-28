@@ -28,6 +28,7 @@ READ_ONLY_TOOLS = {
     "get_rules": {},
     "get_watchlist": {},
     "get_connection_status": {},
+    "get_realized_pnl": {},
 }
 WRITE_TOOLS = {
     # ``set_rules`` runs the same code path as the web Settings page PUT; the
@@ -45,6 +46,9 @@ def mcp(tmp_path, monkeypatch):
     monkeypatch.setattr(SchwabClient, "get_quote", h.fake_quote)
     monkeypatch.setattr(SchwabClient, "get_option_chain", h.fake_chain)
     monkeypatch.setattr(SchwabClient, "get_accounts", h.fake_accounts)
+    monkeypatch.setattr(SchwabClient, "get_account_numbers", h.fake_account_numbers)
+    monkeypatch.setattr(SchwabClient, "get_transactions", h.fake_transactions)
+    monkeypatch.setattr(SchwabClient, "get_account_positions", h.fake_positions)
     with h.mcp_app(tmp_path, monkeypatch) as (client, sessions):
         # ``set_rules`` requires ``rules:write`` and the watchlist add/remove
         # tools require ``watchlist:write`` — the shared tool fixture therefore

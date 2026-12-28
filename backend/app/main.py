@@ -20,7 +20,7 @@ from app.mcp_auth.router import router as mcp_auth_router
 from app.mcp_server.server import mcp_endpoint
 from app.middleware import RequestLoggingMiddleware
 from app.models.database import init_db, SessionLocal
-from app.routers import assets, covered_call, dashboard, data, health, journal, legs, okrs, options, positions, regression, research, sessions, settings, watchlist
+from app.routers import assets, covered_call, dashboard, data, health, journal, legs, okrs, options, pnl, positions, regression, research, sessions, settings, watchlist
 from app.services.backup import create_backup
 from app.services.cache import CacheService
 from app.services.data_fetcher import DataFetcher, DataFetchError, InvalidTickerError, DataAlignmentError
@@ -168,6 +168,7 @@ app.include_router(settings.router, dependencies=[Depends(get_current_user)])
 app.include_router(options.router, dependencies=[Depends(get_current_user)])
 app.include_router(journal.router, dependencies=[Depends(get_current_user)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user)])
+app.include_router(pnl.router, dependencies=[Depends(get_current_user)])
 app.include_router(positions.router, dependencies=[Depends(get_current_user)])
 app.include_router(research.router, dependencies=[Depends(get_current_user)])
 app.include_router(legs.router, dependencies=[Depends(get_current_user)])

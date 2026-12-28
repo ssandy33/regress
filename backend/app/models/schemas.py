@@ -1693,3 +1693,116 @@ class WatchlistAddRequest(BaseModel):
             raise ValueError("ticker must not be empty")
         return normalized
 
+
+# --- realized P&L ---
+
+
+class RealizedOption(BaseModel):
+    put_or_call: Literal["put", "call"]
+    strike: float
+    expiration: Optional[str] = None
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedRow(BaseModel):
+    """One closed lot. A sale that closes several lots gives several rows."""
+
+    underlying: str
+    symbol: str = Field(description="The ticker, or the full OCC symbol of an option.")
+    instrument_type: Literal["stock", "option"]
+    option: Optional[RealizedOption] = None
+    side: Literal["long", "short"]
+    quantity: float = Field(description="Shares, or contracts for options.")
+    proceeds: Optional[float] = Field(default=None, description="Dollars, after fees.")
+    cost_basis: Optional[float] = Field(default=None, description="Dollars, including fees.")
+    realized_pnl: Optional[float] = None
+    open_date: Optional[str] = None
+    close_date: str
+    holding_days: Optional[int] = None
+    term: Optional[Literal["short_term", "long_term"]] = None
+    close_reason: Optional[
+        Literal["sale", "buy_to_close", "expired", "assigned", "exercised"]
+    ] = None
+    wash_sale: Optional[bool] = Field(
+        default=None,
+        description=(
+            "True: a loss, and the same stock was bought within 30 days before or after. "
+            "Null: possible, or not known yet; see null_reasons. The basis is not adjusted."
+        ),
+    )
+    notes: list[str] = Field(default_factory=list)
+    null_reasons: dict[str, str] = Field(
+        default_factory=dict, description="Why each null field on this object is null."
+    )
+
+
+class RealizedFigures(BaseModel):
+    proceeds: Optional[float] = None
+    cost_basis: Optional[float] = None
+    realized_pnl: Optional[float] = None
+    excluded_rows: int = Field(
+        default=0, description="Rows left out of these figures because their cost is unknown."
+    )
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedGroup(RealizedFigures):
+    rows: list[RealizedRow] = Field(default_factory=list)
+
+
+class RealizedTerm(BaseModel):
+    stock: RealizedGroup
+    options: RealizedGroup
+    total: RealizedFigures
+
+
+class RealizedTotals(RealizedFigures):
+    gains: Optional[float] = Field(default=None, description="The sum of the winning rows.")
+    losses: Optional[float] = Field(
+        default=None, description="The sum of the losing rows, as a negative number."
+    )
+
+
+class RealizedTicker(BaseModel):
+    underlying: str
+    short_term_pnl: Optional[float] = None
+    long_term_pnl: Optional[float] = None
+    total_pnl: Optional[float] = None
+    wash_sale_flags: int = Field(description="Rows whose wash_sale is true.")
+    excluded_rows: int = 0
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedDataWindow(BaseModel):
+    start: str
+    end: str
+
+
+class RealizedPnlResponse(BaseModel):
+    """Realized gains and losses for one tax year. An estimate, not a 1099-B.
+
+    Returned by both ``GET /api/pnl/realized`` and the MCP tool ``get_realized_pnl``, so
+    the two cannot differ.
+    """
+
+    year: int
+    as_of: str = Field(description="When this response was built (UTC, ISO 8601).")
+    source: str = Field(description="Where the data came from.")
+    estimated: Literal[True] = True
+    method: str
+    data_source: Literal["schwab_transactions", "synthetic"]
+    data_window: Optional[RealizedDataWindow] = Field(
+        default=None, description="The transaction dates that were read."
+    )
+    short_term: RealizedTerm
+    long_term: RealizedTerm
+    unknown_term: list[RealizedRow] = Field(
+        default_factory=list,
+        description="Closed lots with no known opening date. In no total.",
+    )
+    totals: RealizedTotals
+    by_ticker: list[RealizedTicker] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list, description="Limits to keep in mind.")
+    null_reasons: dict[str, str] = Field(
+        default_factory=dict, description="Why each null field is null, and what is incomplete."
+    )
