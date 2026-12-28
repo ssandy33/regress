@@ -80,7 +80,7 @@ const many = (() => {
     },
     {
       raw: 'return_below_target: 0.42% < 1.0%',
-      human: 'Premium is only 0.42% of capital — below your 1.0% target return.',
+      human: 'Premium is only 0.42% of capital a month — below your 1.0% target monthly return.',
     },
   ];
   const expirations = ['2026-06-18', '2026-07-16', '2026-08-20'];

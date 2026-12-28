@@ -3869,6 +3869,8 @@ export interface components {
             max_profit: number;
             /** Mid */
             mid: number;
+            /** Monthly Return Pct */
+            monthly_return_pct?: number | null;
             /** Open Interest */
             open_interest: number;
             /** Premium Per Contract */

@@ -171,7 +171,7 @@ def build_server() -> FastMCP:
         ],
         strategy: Annotated[
             data.Strategy,
-            Field(description="covered_call uses the cost basis of shares already held."),
+            Field(description="covered_call uses the broker cost basis of shares already held."),
         ] = "cash_secured_put",
         min_days_to_expiration: Annotated[Optional[int], Field(ge=0, le=1000)] = None,
         max_days_to_expiration: Annotated[Optional[int], Field(ge=0, le=1000)] = None,
@@ -181,8 +181,8 @@ def build_server() -> FastMCP:
         max_delta: Annotated[
             Optional[float], Field(ge=0, le=1, description="Absolute value, for puts too.")
         ] = None,
-        min_return_percent: Annotated[
-            Optional[float], Field(ge=0, le=100, description="Return to expiration.")
+        min_monthly_return_percent: Annotated[
+            Optional[float], Field(ge=0, le=100, description="Return on capital per 30 days.")
         ] = None,
         min_open_interest: Annotated[Optional[int], Field(ge=0)] = None,
         max_spread_percent: Annotated[
@@ -196,7 +196,7 @@ def build_server() -> FastMCP:
             max_dte=max_days_to_expiration,
             min_delta=min_delta,
             max_delta=max_delta,
-            min_return_pct=min_return_percent,
+            min_return_pct=min_monthly_return_percent,
             min_open_interest=min_open_interest,
             max_bid_ask_spread_pct=max_spread_percent,
         )
