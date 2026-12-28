@@ -116,6 +116,16 @@ def _compute_dte(opened_at: str, expiration: str) -> int:
     return (_parse_iso_date(expiration) - _parse_iso_date(opened_at)).days
 
 
+def to_monthly_return_pct(return_pct: float, dte: int) -> float:
+    """Convert a whole-percent return to expiration into a 30-day return.
+
+    The option scanner uses this too, so a strike that passes the monthly
+    return rule in a scan also passes it once the trade is logged. DTE 0 (same-day
+    expiration) is treated as 1 to avoid divide-by-zero.
+    """
+    return return_pct * (_DAYS_PER_MONTH / max(dte, 1))
+
+
 def _compute_monthly_return_pct(premium: float, strike: float, dte: int) -> float:
     """Whole-percent monthly return on capital for one short option contract.
 
@@ -123,14 +133,10 @@ def _compute_monthly_return_pct(premium: float, strike: float, dte: int) -> floa
     per-share return fraction is ``premium / strike``; we normalize to a
     30-day month and multiply by 100 to match the ``min_monthly_return_pct``
     whole-percent convention.
-
-    DTE 0 (same-day expiration) is treated as 1 to avoid divide-by-zero;
-    the caller's data is degenerate either way.
     """
     if strike <= 0:
         return 0.0
-    safe_dte = max(dte, 1)
-    return (premium / strike) * 100.0 * (_DAYS_PER_MONTH / safe_dte)
+    return to_monthly_return_pct((premium / strike) * 100.0, dte)
 
 
 def _snapshot_entry_rules(rules: RulesConfig) -> dict:

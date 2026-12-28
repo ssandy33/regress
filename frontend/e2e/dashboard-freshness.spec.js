@@ -7,6 +7,9 @@ import { test, expect } from '@playwright/test';
  * "Quotes stale (N)" when any shown quote exceeds the budget, red "very stale"
  * past the wider budget, green "Quotes fresh" otherwise), and each price cell
  * shows a per-symbol quote-age flag (muted when fresh, amber "⚠" when stale).
+ *
+ * Issue #487 — with the market closed, quotes from the last session show their real
+ * age and a neutral "Last session" pill.
  */
 
 const BASE_STATUS = {
@@ -191,6 +194,41 @@ test.describe('Dashboard quote freshness @smoke @e2e', () => {
     const pill = page.getByTestId('status-pill-cache');
     await expect(pill).toHaveAttribute('data-freshness-state', 'fresh');
     await expect(pill).toContainText('Quotes fresh');
+  });
+
+  test('last-session quotes show their real age and a neutral pill', async ({
+    page,
+  }) => {
+    const age = 3349 * 60;
+    const payload = makePayload({
+      positions: [
+        { ...FRESH_ROW, quote_age_seconds: age, price_status: 'last_session' },
+      ],
+      status: {
+        ...BASE_STATUS,
+        cache: {
+          ...BASE_STATUS.cache,
+          displayed_total: 1,
+          displayed_stale: 0,
+          displayed_last_session: 1,
+          stalest_symbol: 'NOK',
+          stalest_age_seconds: age,
+        },
+      },
+    });
+    await mockDashboard(page, payload);
+    await page.goto('/dashboard');
+    await page.waitForLoadState('networkidle');
+
+    const pill = page.getByTestId('status-pill-cache');
+    await expect(pill).toHaveAttribute('data-freshness-state', 'last_session');
+    await expect(pill).toContainText('Last session');
+    await expect(pill).toHaveAttribute('title', /NOK · 2d ago/);
+
+    const flag = page.getByTestId('dashboard-position-quote-age');
+    await expect(flag).toHaveAttribute('data-stale', 'false');
+    await expect(flag).toHaveText('2d');
+    await expect(flag).toHaveAttribute('title', /last session/);
   });
 
   test('freshness pill goes red when the stalest quote is very stale', async ({

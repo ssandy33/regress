@@ -11,6 +11,7 @@ from app.models.database import Base, Position, Trade
 from app.services.journal import (
     clear_all_journal_data,
     compute_adjusted_basis,
+    compute_current_shares_adjusted_basis,
     compute_min_cc_strike,
     compute_per_share_basis,
     compute_total_premiums,
@@ -504,3 +505,53 @@ def test_compute_dividend_income_zero_when_none():
         _equity_trade("buy_stock", quantity=100, unit_amount=10.0, opened_at="2026-01-01", id="a"),
     ]
     assert compute_dividend_income(trades) == pytest.approx(0.0)
+
+
+def _basis_trade(day, trade_type, premium=0.0, quantity=1, strike=13.0):
+    return Trade(
+        id=f"t{day:02d}", trade_type=trade_type, premium=premium, quantity=quantity,
+        strike=strike, expiration="2026-12-31", opened_at=f"2026-01-{day:02d}T15:00:00Z",
+    )
+
+
+_EARLIER_SHARES = [
+    _basis_trade(1, "buy_stock", quantity=100),
+    _basis_trade(2, "sell_call", 0.80),
+    _basis_trade(3, "called_away"),
+]
+
+
+@pytest.mark.unit
+def test_current_shares_basis_ignores_premiums_from_earlier_shares():
+    trades = [
+        *_EARLIER_SHARES,
+        _basis_trade(4, "buy_stock", quantity=100),
+        _basis_trade(5, "sell_call", 0.50),
+        _basis_trade(6, "buy_call_close", -0.10),
+    ]
+    assert compute_current_shares_adjusted_basis(trades, 100, 1300.0) == pytest.approx(1260.0)
+
+
+@pytest.mark.unit
+def test_current_shares_basis_does_not_subtract_an_assigned_put_twice():
+    trades = [
+        *_EARLIER_SHARES,
+        _basis_trade(4, "sell_put", 0.30),
+        _basis_trade(5, "assignment"),
+        _basis_trade(6, "sell_put", 0.40),
+        _basis_trade(7, "assignment"),
+        _basis_trade(8, "sell_call", 0.25, quantity=2),
+    ]
+    # Both puts are already in the broker basis, so only the calls count.
+    assert compute_current_shares_adjusted_basis(trades, 200, 2530.0) == pytest.approx(2480.0)
+
+
+@pytest.mark.unit
+def test_current_shares_basis_is_unknown_without_matching_shares():
+    assert compute_current_shares_adjusted_basis(_EARLIER_SHARES, 0, 0.0) is None
+    assert compute_current_shares_adjusted_basis([], 100, 1300.0) is None
+
+
+@pytest.mark.unit
+def test_min_cc_strike_uses_the_given_distance():
+    assert compute_min_cc_strike(1321.0, 100, 5.0) == 13.87

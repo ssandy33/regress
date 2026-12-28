@@ -1,0 +1,816 @@
+"""The MCP tools end to end: shapes, side-effect guarantees, logs (issue #480)."""
+
+import hashlib
+import logging
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from app.config import settings
+from app.mcp_server import data
+from app.models.database import AppSetting, Trade
+from app.services import alpha_vantage_client, schwab_account_value, schwab_auth, schwab_client
+from app.services.dashboard import QuoteView, _build_position_rows
+from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
+from app.services.schwab_client import SchwabClient, SchwabClientError
+
+from . import mcp_helpers as h
+
+REAL_GET_ACCOUNTS = SchwabClient.get_accounts
+
+TOOLS = {
+    "get_positions": {},
+    "get_open_options": {},
+    "get_cash": {},
+    "get_trade_history": {},
+    "scan_option_chain": {"tickers": ["F"]},
+    "get_rules": {},
+    # ``set_rules`` runs the same code path as the web Settings page PUT; the
+    # dry-run flag keeps each call read-only so this fixture row can be reused
+    # by the shape and read-only tests that iterate over every tool.
+    "set_rules": {"updates": {"entry.min_monthly_return_pct": 2.0}, "dry_run": True},
+}
+
+
+@pytest.fixture()
+def mcp(tmp_path, monkeypatch):
+    monkeypatch.setattr(SchwabClient, "get_quote", h.fake_quote)
+    monkeypatch.setattr(SchwabClient, "get_option_chain", h.fake_chain)
+    monkeypatch.setattr(SchwabClient, "get_accounts", h.fake_accounts)
+    with h.mcp_app(tmp_path, monkeypatch) as (client, sessions):
+        token = h.issue(sessions).access_token
+
+        def call(name, **arguments):
+            return h.call_tool(client, token, name, **arguments)
+
+        call.client, call.sessions, call.token = client, sessions, token
+        yield call
+
+
+def _nulls_without_reason(value, path="") -> list[str]:
+    """Find every null whose object has no matching ``null_reasons`` entry."""
+    if isinstance(value, list):
+        return [p for i, item in enumerate(value) for p in _nulls_without_reason(item, f"{path}[{i}]")]
+    if not isinstance(value, dict):
+        return []
+    reasons = value.get("null_reasons", {})
+    missing = []
+    for key, item in value.items():
+        if key == "rules":
+            continue  # covered by its own test: reasons are keyed by dotted path
+        if item is None and not reasons.get(key):
+            missing.append(f"{path}.{key}")
+        missing += _nulls_without_reason(item, f"{path}.{key}")
+    return missing
+
+
+@pytest.mark.integration
+def test_all_tools_listed_with_matching_side_effect_hints(mcp):
+    tools = h.rpc(mcp.client, "tools/list", token=mcp.token).json()["result"]["tools"]
+    assert {tool["name"] for tool in tools} == set(TOOLS)
+    for tool in tools:
+        if tool["name"] == "set_rules":
+            assert tool["annotations"]["readOnlyHint"] is False
+        else:
+            assert tool["annotations"]["readOnlyHint"] is True
+        assert tool["annotations"]["destructiveHint"] is False
+        assert tool["outputSchema"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("seeded", [True, False])
+@pytest.mark.parametrize("name", TOOLS)
+def test_each_tool_response_shape(mcp, name, seeded):
+    if seeded:
+        h.seed(mcp.sessions)
+    result = mcp(name, **TOOLS[name])
+    assert not result.get("isError"), result
+    body = result["structuredContent"]
+    assert body["as_of"]
+    assert body["source"]
+    assert _nulls_without_reason(body) == []
+
+
+@pytest.mark.integration
+def test_positions_values(mcp):
+    h.seed(mcp.sessions)
+    aapl, ford = mcp("get_positions")["structuredContent"]["positions"]
+    assert (aapl["ticker"], aapl["shares"], aapl["last_price"]) == ("AAPL", 100, 160.0)
+    assert aapl["premiums_collected"] == 300.0
+    assert aapl["adjusted_cost_basis"] == 14700.0
+    assert aapl["current_shares_adjusted_basis"] == 14700.0
+    assert ford["null_reasons"]["current_shares_adjusted_basis"].startswith("no_shares")
+    assert (ford["ticker"], ford["last_price"]) == ("F", 13.0)
+
+
+@pytest.mark.integration
+def test_open_options_values(mcp):
+    h.seed(mcp.sessions)
+    options = mcp("get_open_options")["structuredContent"]["options"]
+    put = next(option for option in options if option["ticker"] == "F")
+    assert (put["put_or_call"], put["strike"], put["contracts"]) == ("put", 12.0, 2)
+    assert put["premium_received_total"] == 100.0
+    assert put["current_price"] == 0.25
+    assert put["percent_of_max_profit_captured"] == 50.0
+
+
+def _priced_items(mcp) -> dict[str, dict]:
+    return {
+        "get_positions": mcp("get_positions")["structuredContent"]["positions"][1],
+        "get_open_options": next(
+            option
+            for option in mcp("get_open_options")["structuredContent"]["options"]
+            if option["ticker"] == "F"
+        ),
+        "scan_option_chain": mcp("scan_option_chain", tickers=["F"])["structuredContent"][
+            "results"
+        ][0],
+    }
+
+
+@pytest.mark.integration
+def test_new_quotes_carry_time_age_and_status(mcp):
+    h.seed(mcp.sessions)
+    for name, item in _priced_items(mcp).items():
+        assert item["price_status"] in ("live", "last_session"), name
+        assert 0 <= item["quote_age_minutes"] <= 3, name
+
+
+@pytest.mark.integration
+def test_old_quotes_are_returned_as_stale_and_match_the_dashboard(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    # Older than the latest session at any hour of any week.
+    old = h.ms_ago(days=10)
+    real_chain = h.fake_chain
+
+    def old_chain(*args, **kwargs):
+        chain = real_chain(*args, **kwargs)
+        chain["underlying"]["quoteTime"] = old
+        for exp_map in (chain["callExpDateMap"], chain["putExpDateMap"]):
+            for strikes in exp_map.values():
+                for contracts in strikes.values():
+                    contracts[0]["quoteTimeInLong"] = old
+        return chain
+
+    monkeypatch.setattr(
+        SchwabClient, "get_quote", lambda *_: {"lastPrice": 13.0, "quoteTime": old}
+    )
+    monkeypatch.setattr(SchwabClient, "get_option_chain", old_chain)
+    items = _priced_items(mcp)
+    assert items["get_positions"]["last_price"] == 13.0
+    assert items["get_open_options"]["current_price"] == 0.25
+    assert items["scan_option_chain"]["current_price"] == 13.0
+    for name, item in items.items():
+        assert item["price_status"] == "stale", name
+        assert item["quote_age_minutes"] == pytest.approx(10 * 24 * 60, abs=2), name
+
+    view = QuoteView(last=13.0, quote_time_ms=old)
+    position = {
+        "id": "p2", "ticker": "F", "shares": 0, "strategy": "csp",
+        "adjusted_cost_basis": 0.0, "broker_cost_basis": 0.0,
+    }
+    (row,) = _build_position_rows([position], {"F": 13.0}, [], rich_quotes={"F": view})
+    assert row["price_status"] == items["get_positions"]["price_status"]
+    assert row["quote_fetched_at"] == items["get_positions"]["last_price_as_of"]
+
+
+@pytest.mark.integration
+def test_prices_without_a_quote_time_are_kept(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    real_chain = h.fake_chain
+
+    def untimed_chain(*args, **kwargs):
+        chain = real_chain(*args, **kwargs)
+        del chain["underlying"]["quoteTime"]
+        for strikes in chain["putExpDateMap"].values():
+            for contracts in strikes.values():
+                del contracts[0]["quoteTimeInLong"]
+        return chain
+
+    monkeypatch.setattr(SchwabClient, "get_quote", lambda *_: {"lastPrice": 13.0})
+    monkeypatch.setattr(SchwabClient, "get_option_chain", untimed_chain)
+    for name, item in _priced_items(mcp).items():
+        assert item.get("last_price", item.get("current_price")) is not None, name
+        assert item["price_status"] is None, name
+        assert item["null_reasons"]["price_status"].startswith("quote_time_missing"), name
+
+
+@pytest.mark.integration
+def test_open_option_chain_failure_and_expiry(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        db.get(Trade, "t1").expiration = h.day(-3)
+        db.commit()
+
+    def fail(*_args, **_kwargs):
+        raise SchwabClientError("boom")
+
+    monkeypatch.setattr(SchwabClient, "get_option_chain", fail)
+    options = mcp("get_open_options")["structuredContent"]["options"]
+    reasons = {o["ticker"]: o["null_reasons"]["current_price"].split(":")[0] for o in options}
+    assert reasons == {"AAPL": "expired", "F": "chain_unavailable"}
+
+
+@pytest.mark.integration
+def test_cash_values(mcp):
+    h.seed(mcp.sessions)
+    cash = mcp("get_cash")["structuredContent"]
+    assert cash["total_cash_balance"] == 10000.0
+    assert cash["total_cash_securing_puts"] == 2400.0
+    assert cash["total_free_cash"] == 7600.0
+    (account,) = cash["accounts"]
+    assert (account["account"], account["cash_balance"]) == ("Account 1", 10000.0)
+    assert account["cash_securing_puts"] is None
+
+
+@pytest.mark.integration
+def test_cash_is_read_live_and_not_saved(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    calls = []
+
+    def accounts(client):
+        calls.append(1)
+        return h.fake_accounts(client)
+
+    monkeypatch.setattr(SchwabClient, "get_accounts", accounts)
+    mcp("get_cash")
+    mcp("get_cash")
+    assert len(calls) == 2
+    assert schwab_account_value._cache == {}
+    with mcp.sessions() as db:
+        rows = db.query(AppSetting).filter(AppSetting.key.like("schwab_account_value%"))
+        assert rows.count() == 0
+
+
+@pytest.mark.integration
+def test_cash_missing_for_one_account_makes_totals_null(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    extra = {"securitiesAccount": {"accountNumber": "1", "type": "CASH"}}
+    monkeypatch.setattr(SchwabClient, "get_accounts", lambda c: [*h.fake_accounts(c), extra])
+    cash = mcp("get_cash")["structuredContent"]
+    assert [a["cash_balance"] for a in cash["accounts"]] == [10000.0, None]
+    assert cash["total_cash_balance"] is None
+    assert cash["total_free_cash"] is None
+
+
+@pytest.mark.integration
+def test_cash_failure_is_null_and_logs_no_response_body(mcp, monkeypatch, caplog):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(SchwabClient, "get_accounts", REAL_GET_ACCOUNTS)
+
+    def bad_request(url, **_kwargs):
+        body = {"accountNumber": h.ACCOUNT_NUMBER}
+        return httpx.Response(400, json=body, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(schwab_client.httpx, "get", bad_request)
+    cash = mcp("get_cash")["structuredContent"]
+    assert cash["total_free_cash"] is None
+    assert cash["null_reasons"]["total_free_cash"].startswith("balances_unavailable")
+    assert cash["total_cash_securing_puts"] == 2400.0
+    assert h.ACCOUNT_NUMBER not in caplog.text
+
+
+@pytest.mark.integration
+def test_trade_history_filters(mcp):
+    h.seed(mcp.sessions)
+
+    def types(**arguments):
+        trades = mcp("get_trade_history", **arguments)["structuredContent"]["trades"]
+        return [(t["ticker"], t["trade_type"], t["status"]) for t in trades]
+
+    assert len(types()) == 4
+    # t3 opened before this range but was rolled inside it.
+    assert types(start_date=h.day(-35), end_date=h.day(-25)) == [("AAPL", "sell_call", "rolled")]
+    assert types(status="rolled") == [("AAPL", "sell_call", "rolled")]
+    backwards = mcp("get_trade_history", start_date=h.day(0), end_date=h.day(-5))
+    assert backwards["isError"]
+
+
+@pytest.mark.integration
+def test_scan_values(mcp):
+    h.seed(mcp.sessions)
+    body = mcp(
+        "scan_option_chain", tickers=["f", "TSLA"], min_monthly_return_percent=1, max_delta=0.4
+    )["structuredContent"]
+    ford, tesla = body["results"]
+    assert ford["status"] == "scanned"
+    assert ford["candidates"][0]["strike"] == 12.0
+    assert ford["candidates"][0]["return_percent"] == pytest.approx(2.0833)
+    assert body["filters"]["entry.delta_range_csp.max"] == 0.4
+    assert tesla["status"] == "not_scanned"
+    assert tesla["null_reasons"]["current_price"].startswith("not_on_watchlist")
+
+    strict = mcp("scan_option_chain", tickers=["F"], min_open_interest=9999)
+    (ford,) = strict["structuredContent"]["results"]
+    assert ford["candidates"] == []
+    assert ford["rejection_counts"] == {"low_open_interest": 1}
+
+
+@pytest.mark.integration
+def test_scan_covered_call_uses_held_basis(mcp):
+    h.seed(mcp.sessions)
+    body = mcp(
+        "scan_option_chain", tickers=["AAPL", "F"], strategy="covered_call", min_monthly_return_percent=0
+    )["structuredContent"]
+    apple, ford = body["results"]
+    assert apple["candidates"][0]["strike"] == 170.0
+    assert ford["null_reasons"]["current_price"].startswith("no_cost_basis")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"tickers": []},
+        {"tickers": ["F"] * 21},
+        {"tickers": ["../etc"]},
+        {"tickers": ["F"], "min_delta": 0.9, "max_delta": 0.1},
+    ],
+)
+def test_scan_rejects_bad_input(mcp, arguments):
+    assert mcp("scan_option_chain", **arguments)["isError"]
+
+
+@pytest.mark.integration
+def test_scanner_rate_limited(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(settings, "mcp_scan_calls_per_minute", 2)
+    for _ in range(2):
+        assert not mcp("scan_option_chain", tickers=["F"]).get("isError")
+    blocked = mcp("scan_option_chain", tickers=["F"])
+    assert blocked["isError"]
+    assert "Scan limit reached" in blocked["content"][0]["text"]
+    assert not mcp("get_rules").get("isError")
+
+
+@pytest.mark.integration
+def test_rules_are_current(mcp):
+    before = mcp("get_rules")["structuredContent"]
+    with mcp.sessions() as db:
+        db.add(AppSetting(key="rules_config", value='{"entry": {"earnings_buffer_days": 9}}'))
+        db.commit()
+    after = mcp("get_rules")["structuredContent"]
+    assert before["rules"]["entry"]["earnings_buffer_days"] != 9
+    assert after["rules"]["entry"]["earnings_buffer_days"] == 9
+    for group, fields in after["rules"].items():
+        for name, value in fields.items() if isinstance(fields, dict) else ():
+            assert value is not None or f"rules.{group}.{name}" in after["null_reasons"]
+
+
+# --- Read-only guarantees ---
+
+
+@pytest.mark.integration
+def test_read_only_tools_make_no_db_writes(mcp):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        # An old rules row, which the app would normally migrate and save on read.
+        db.add(
+            AppSetting(key="rules_config", value='{"position": {"sizing_cap_dollars": 5000}}')
+        )
+        db.commit()
+
+    def snapshot():
+        with mcp.sessions() as db:
+            dump = "\n".join(db.connection().connection.driver_connection.iterdump())
+        return hashlib.sha256(dump.encode()).hexdigest()
+
+    before = snapshot()
+    # set_rules is excluded here — it is the one tool that writes, and has its
+    # own dedicated tests below.
+    for name, arguments in TOOLS.items():
+        if name == "set_rules":
+            continue
+        assert not mcp(name, **arguments).get("isError"), name
+    assert snapshot() == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "name", ["get_positions", "get_open_options", "get_cash", "scan_option_chain"]
+)
+def test_expired_schwab_token_is_refreshed_and_nothing_else_changes(mcp, monkeypatch, name):
+    h.seed(mcp.sessions, token_minutes=-1)
+    monkeypatch.setattr(settings, "schwab_app_key", "key")
+    monkeypatch.setattr(settings, "schwab_app_secret", "secret")
+    posts = []
+
+    def refresh(url, **kwargs):
+        posts.append(url)
+        body = {"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 1800}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(schwab_auth.httpx, "post", refresh)
+
+    def snapshot():
+        with mcp.sessions() as db:
+            dump = list(db.connection().connection.driver_connection.iterdump())
+            saved = {row.key: row.value for row in db.query(AppSetting)}
+        return [line for line in dump if "'schwab_access_" not in line
+                and "'schwab_refresh_" not in line], saved
+
+    before, _ = snapshot()
+    result = mcp(name, **TOOLS[name])
+    after, saved = snapshot()
+
+    assert "schwab_" not in str(result["structuredContent"])  # no failure reason
+    assert "new-access" not in str(result)
+    assert posts == [schwab_auth.SCHWAB_TOKEN_URL]
+    assert saved["schwab_access_token"] == "new-access"
+    assert after == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "code, reason",
+    [
+        (SchwabAuthCode.TOKEN_MISSING, "schwab_not_connected"),
+        (SchwabAuthCode.TOKEN_EXPIRED, "schwab_sign_in_expired"),
+        (SchwabAuthCode.REFRESH_FAILED_401, "schwab_sign_in_expired"),
+        (SchwabAuthCode.NETWORK_ERROR, "schwab_refresh_failed"),
+    ],
+)
+def test_failed_schwab_refresh_gives_null_with_reason(mcp, monkeypatch, code, reason):
+    h.seed(mcp.sessions, token_minutes=-1)
+
+    def fail(_self, _db):
+        raise SchwabAuthError("detail", code=code)
+
+    monkeypatch.setattr(schwab_auth.SchwabTokenManager, "_refresh_tokens", fail)
+    position = mcp("get_positions")["structuredContent"]["positions"][0]
+    option = mcp("get_open_options")["structuredContent"]["options"][0]
+    scan = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"][0]
+    for item, field in ((position, "last_price"), (option, "current_price"), (scan, "current_price")):
+        assert item[field] is None
+        assert item["null_reasons"][field].startswith(reason)
+
+
+@pytest.mark.integration
+def test_no_account_numbers_or_tokens_returned_or_logged(mcp, caplog):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        # The one rule that can name an account.
+        rule = f'{{"position": {{"sizing_cap_account": "****{h.ACCOUNT_NUMBER[-4:]}"}}}}'
+        db.add(AppSetting(key="rules_config", value=rule))
+        db.commit()
+    hidden = mcp("get_rules")["structuredContent"]["null_reasons"]
+    assert hidden["rules.position.sizing_cap_account"].startswith("hidden")
+    caplog.set_level(logging.DEBUG)
+    output = "".join(str(mcp(name, **arguments)) for name, arguments in TOOLS.items())
+    logged = "\n".join(str(vars(record)) for record in caplog.records)
+    for secret in (h.ACCOUNT_NUMBER[-4:], h.SCHWAB_TOKEN, "schwab-secret-refresh", "gh-secret"):
+        assert secret not in output
+    for secret in (h.ACCOUNT_NUMBER[-4:], h.SCHWAB_TOKEN, "schwab-secret-refresh", mcp.token):
+        assert secret not in logged
+
+
+@pytest.mark.integration
+def test_tool_log_has_name_and_time_only(mcp, caplog):
+    h.seed(mcp.sessions)
+    caplog.set_level(logging.INFO)
+    mcp("scan_option_chain", tickers=["F"])
+    (record,) = [r for r in caplog.records if getattr(r, "event", "") == "mcp.tool_call"]
+    standard = set(vars(logging.makeLogRecord({}))) | {"message", "asctime", "request_id"}
+    assert set(vars(record)) - standard == {"event", "tool"}
+    assert record.tool == "scan_option_chain"
+    assert record.getMessage() == "mcp.tool_call"
+
+
+@pytest.mark.integration
+def test_internal_errors_are_generic(mcp, monkeypatch):
+    def boom(_db):
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(data, "get_rules", boom)
+    result = mcp("get_rules")
+    assert result["isError"]
+    assert "secret detail" not in str(result)
+
+
+def _save_rules(mcp, value):
+    with mcp.sessions() as db:
+        db.add(AppSetting(key="rules_config", value=value))
+        db.commit()
+
+
+@pytest.mark.integration
+def test_covered_call_scan_uses_the_saved_call_distance(mcp):
+    h.seed(mcp.sessions)
+
+    def scan():
+        body = mcp(
+            "scan_option_chain", tickers=["AAPL"], strategy="covered_call",
+            min_monthly_return_percent=0,
+        )["structuredContent"]
+        return body["filters"]["entry.min_call_distance_pct"], body["results"][0]
+
+    # AAPL's one call is at $170, 13.3% above its $150 broker basis.
+    distance, result = scan()
+    assert (distance, len(result["candidates"])) == (10.0, 1)
+    assert result["cost_basis_per_share"] == 150.0
+
+    _save_rules(mcp, '{"entry": {"min_call_distance_pct": 15}}')
+    distance, result = scan()
+    assert (distance, result["candidates"]) == (15.0, [])
+    assert result["rejection_counts"] == {"below_min_call_distance": 1}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("strategy", ["cash_secured_put", "covered_call"])
+def test_get_rules_lists_every_rule_a_scan_applies(mcp, strategy):
+    h.seed(mcp.sessions)
+    scan = mcp("scan_option_chain", tickers=["F"], strategy=strategy)["structuredContent"]
+    rules = mcp("get_rules")["structuredContent"]
+    for name, applied in scan["filters"].items():
+        saved = rules["rules"]
+        for part in name.split("."):
+            saved = saved[part]
+        assert saved == applied, name
+    assert {check.split(":")[0] for check in rules["built_in_scan_checks"]} == {
+        "watchlist", "itm_put", "zero_bid",
+    }
+
+
+@pytest.mark.integration
+def test_iv_rank_is_reported_as_not_applied(mcp):
+    h.seed(mcp.sessions)
+    scan = mcp("scan_option_chain", tickers=["F"])["structuredContent"]
+    rules = mcp("get_rules")["structuredContent"]
+    assert "no source for IV rank" in scan["rules_not_applied"]["universe.min_iv_rank"]
+    assert rules["rules_not_applied"] == scan["rules_not_applied"]
+    assert "universe.min_iv_rank" not in scan["filters"]
+
+
+@pytest.mark.integration
+def test_scan_fetches_a_missing_earnings_date_without_saving_it(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
+    csv = f"symbol,reportDate\nF,{h.day(25)}"
+    response = Mock(status_code=200, text=csv, headers={"content-type": "text/csv"})
+    fetch = Mock(return_value=response)
+    monkeypatch.setattr(alpha_vantage_client.requests, "get", fetch)
+
+    for _ in range(2):
+        body = mcp("scan_option_chain", tickers=["F"])["structuredContent"]
+        assert body["results"][0]["next_earnings_date"] == h.day(25)
+    fetch.assert_called_once()
+    with mcp.sessions() as db:
+        saved = [key for (key,) in db.query(AppSetting.key)]
+    assert not [key for key in saved if key.startswith(alpha_vantage_client._DB_KEY_PREFIX)]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "key,fetch,reason",
+    [
+        ("", {}, "no_api_key"),
+        ("key", {"side_effect": httpx.ConnectError("down")}, "earnings_unavailable"),
+        (
+            "key",
+            {"return_value": Mock(text="symbol,reportDate", headers={"content-type": "text/csv"})},
+            "none_scheduled",
+        ),
+    ],
+)
+def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, reason):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: key)
+    monkeypatch.setattr(alpha_vantage_client.requests, "get", Mock(**fetch))
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["status"] == "scanned"
+    assert ford["null_reasons"]["next_earnings_date"].startswith(reason)
+
+
+# --- set_rules ---
+
+
+def _read_rules_row(mcp):
+    """Read the raw rules_config value off the test DB."""
+    with mcp.sessions() as db:
+        row = db.query(AppSetting).filter(AppSetting.key == "rules_config").first()
+        return row.value if row else None
+
+
+@pytest.mark.integration
+def test_set_rules_saves_a_partial_update_and_leaves_everything_else(mcp):
+    before = mcp("get_rules")["structuredContent"]["rules"]
+    result = mcp(
+        "set_rules",
+        updates={
+            "entry.min_monthly_return_pct": 2.5,
+            "universe.min_open_interest": 750,
+        },
+    )
+    body = result["structuredContent"]
+    assert body["saved"] is True
+    assert body["dry_run"] is False
+    changes = {change["path"]: (change["old_value"], change["new_value"]) for change in body["changes"]}
+    assert changes == {
+        "entry.min_monthly_return_pct": (before["entry"]["min_monthly_return_pct"], 2.5),
+        "universe.min_open_interest": (before["universe"]["min_open_interest"], 750),
+    }
+    rules = body["rules"]
+    assert rules["entry"]["min_monthly_return_pct"] == 2.5
+    assert rules["universe"]["min_open_interest"] == 750
+    # Nothing else moved.
+    assert rules["entry"]["dte_range"] == before["entry"]["dte_range"]
+    assert rules["management"] == before["management"]
+    assert rules["risk"] == before["risk"]
+
+    # And the next get_rules reflects the write.
+    after = mcp("get_rules")["structuredContent"]["rules"]
+    assert after == rules
+
+
+@pytest.mark.integration
+def test_set_rules_dry_run_validates_without_saving(mcp):
+    before = _read_rules_row(mcp)
+    result = mcp(
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": 4.0},
+        dry_run=True,
+    )
+    body = result["structuredContent"]
+    assert body["dry_run"] is True
+    assert body["saved"] is False
+    assert any(note.startswith("dry_run") for note in body["notes"])
+    assert body["rules"]["entry"]["min_monthly_return_pct"] == 4.0
+    assert body["changes"][0]["new_value"] == 4.0
+    # The DB row was not written.
+    assert _read_rules_row(mcp) == before
+    saved_rules = mcp("get_rules")["structuredContent"]["rules"]
+    assert saved_rules["entry"]["min_monthly_return_pct"] != 4.0
+
+
+@pytest.mark.integration
+def test_set_rules_accepts_nested_range_fields(mcp):
+    result = mcp("set_rules", updates={"entry.dte_range.min": 28})
+    body = result["structuredContent"]
+    assert body["saved"] is True
+    assert body["rules"]["entry"]["dte_range"]["min"] == 28
+    assert body["rules"]["entry"]["dte_range"]["max"] == 45
+    assert body["changes"] == [
+        {"path": "entry.dte_range.min", "old_value": 21, "new_value": 28}
+    ]
+
+
+@pytest.mark.integration
+def test_set_rules_turns_off_an_optional_limit_with_null(mcp):
+    _save_rules(mcp, '{"risk": {"hard_max_loss_pct": -40.0}}')
+    result = mcp("set_rules", updates={"risk.hard_max_loss_pct": None})
+    body = result["structuredContent"]
+    assert body["saved"] is True
+    assert body["rules"]["risk"]["hard_max_loss_pct"] is None
+    assert body["null_reasons"]["rules.risk.hard_max_loss_pct"].startswith("not_set")
+    assert body["changes"] == [
+        {"path": "risk.hard_max_loss_pct", "old_value": -40.0, "new_value": None}
+    ]
+
+
+@pytest.mark.integration
+def test_set_rules_no_change_returns_empty_diff_and_writes_nothing(mcp):
+    current = mcp("get_rules")["structuredContent"]["rules"]
+    before = _read_rules_row(mcp)
+    result = mcp(
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": current["entry"]["min_monthly_return_pct"]},
+    )
+    body = result["structuredContent"]
+    assert body["saved"] is False
+    assert body["changes"] == []
+    assert any(note.startswith("no_change") for note in body["notes"])
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "updates",
+    [
+        # Required field cannot be nulled.
+        {"universe.min_open_interest": None},
+        # Delta outside the unit interval.
+        {"entry.delta_range_cc.max": 1.5},
+        # Inverted range.
+        {"entry.dte_range.min": 60, "entry.dte_range.max": 30},
+        # Negative loss threshold constraint (positive value is rejected).
+        {"risk.loss_review_threshold_pct": 15.0},
+        # Open-interest floor cannot be negative.
+        {"universe.min_open_interest": -1},
+    ],
+)
+def test_set_rules_rejects_invalid_values_and_writes_nothing(mcp, updates):
+    before = _read_rules_row(mcp)
+    result = mcp("set_rules", updates=updates)
+    assert result["isError"], result
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {},
+        {"schema_version": 999},
+        {"nonsense.min_open_interest": 100},
+        {"entry.unknown_field": 5},
+        {"": 1},
+    ],
+)
+def test_set_rules_rejects_bad_input_shape(mcp, updates):
+    before = _read_rules_row(mcp)
+    result = mcp("set_rules", updates=updates)
+    assert result["isError"]
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+def test_set_rules_restamps_schema_version_from_old_row(mcp):
+    # An old v1 row that the reader has to migrate first.
+    _save_rules(mcp, '{"position": {"sizing_cap_dollars": 5000}}')
+    result = mcp("set_rules", updates={"entry.earnings_buffer_days": 9})
+    body = result["structuredContent"]
+    assert body["saved"] is True
+    raw = _read_rules_row(mcp)
+    import json as _json
+    parsed = _json.loads(raw)
+    assert parsed["schema_version"] == 2
+    assert parsed["entry"]["earnings_buffer_days"] == 9
+
+
+@pytest.mark.integration
+def test_set_rules_masks_sizing_cap_account_in_response(mcp):
+    _save_rules(mcp, f'{{"position": {{"sizing_cap_account": "****{h.ACCOUNT_NUMBER[-4:]}"}}}}')
+    result = mcp("set_rules", updates={"entry.earnings_buffer_days": 11})
+    body = result["structuredContent"]
+    assert body["rules"]["position"]["sizing_cap_account"] is None
+    assert body["null_reasons"]["rules.position.sizing_cap_account"].startswith("hidden")
+    # The account tail is not leaked in the body text either.
+    assert h.ACCOUNT_NUMBER[-4:] not in str(body)
+
+
+@pytest.mark.integration
+def test_set_rules_persistence_matches_web_settings_put(mcp):
+    """The MCP tool writes the same JSON payload the web Settings PUT would."""
+    mcp("set_rules", updates={"entry.min_monthly_return_pct": 3.25})
+    # The row is one RulesConfig JSON document, same as PUT /api/settings/rules writes.
+    import json as _json
+    parsed = _json.loads(_read_rules_row(mcp))
+    assert set(parsed) == {
+        "schema_version", "universe", "entry", "position", "risk", "management",
+    }
+    assert parsed["entry"]["min_monthly_return_pct"] == 3.25
+
+
+@pytest.mark.integration
+def test_set_rules_logs_an_audit_event_with_only_paths(mcp, caplog):
+    caplog.set_level(logging.INFO)
+    mcp(
+        "set_rules",
+        updates={
+            "entry.min_monthly_return_pct": 2.5,
+            "risk.max_consecutive_rolls": 3,
+        },
+    )
+    audit = [r for r in caplog.records if getattr(r, "event", "") == "mcp.rules_updated"]
+    assert len(audit) == 1
+    record = audit[0]
+    assert record.tool == "set_rules"
+    assert sorted(record.changed_paths) == [
+        "entry.min_monthly_return_pct",
+        "risk.max_consecutive_rolls",
+    ]
+    # The audit line never carries the actual values.
+    text = str(vars(record))
+    assert "2.5" not in text
+    assert ": 3" not in text
+
+
+@pytest.mark.integration
+def test_set_rules_does_not_log_an_audit_event_on_dry_run(mcp, caplog):
+    caplog.set_level(logging.INFO)
+    mcp("set_rules", updates={"entry.min_monthly_return_pct": 2.5}, dry_run=True)
+    audit = [r for r in caplog.records if getattr(r, "event", "") == "mcp.rules_updated"]
+    assert audit == []
+
+
+@pytest.mark.integration
+def test_set_rules_touches_only_rules_config_row(mcp):
+    h.seed(mcp.sessions)
+
+    def snapshot(exclude):
+        with mcp.sessions() as db:
+            return {
+                row.key: row.value
+                for row in db.query(AppSetting).all()
+                if row.key not in exclude
+            }
+
+    before = snapshot({"rules_config"})
+    mcp("set_rules", updates={"entry.min_monthly_return_pct": 2.75})
+    # Every other app_settings row (Schwab tokens, etc.) is unchanged.
+    assert snapshot({"rules_config"}) == before
+    # No trade/position row changed either.
+    with mcp.sessions() as db:
+        trade_count = db.query(Trade).count()
+        assert trade_count == 4

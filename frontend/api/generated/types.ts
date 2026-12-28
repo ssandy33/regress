@@ -1625,7 +1625,9 @@ export interface components {
         /** CacheStatsResponse */
         CacheStatsResponse: {
             /** Entries */
-            entries: Record<string, never>[];
+            entries: {
+                [key: string]: unknown;
+            }[];
             /** Entry Count */
             entry_count: number;
             /** Total Size Bytes */
@@ -1877,6 +1879,11 @@ export interface components {
         };
         /** DashboardCacheStatus */
         DashboardCacheStatus: {
+            /**
+             * Displayed Last Session
+             * @default 0
+             */
+            displayed_last_session: number;
             /**
              * Displayed Stale
              * @default 0
@@ -2212,6 +2219,8 @@ export interface components {
             open_legs_count: number;
             /** Pl Pct */
             pl_pct?: number | null;
+            /** Price Status */
+            price_status?: ("live" | "last_session" | "stale") | null;
             /** Quote Age Seconds */
             quote_age_seconds?: number | null;
             /** Quote Fetched At */
@@ -2423,7 +2432,9 @@ export interface components {
             /** Earnings Buffer Days */
             earnings_buffer_days: number | null;
             /** Entry Rules Snapshot */
-            entry_rules_snapshot: Record<string, never>;
+            entry_rules_snapshot: {
+                [key: string]: unknown;
+            };
             /** Evaluated At */
             evaluated_at: string;
             /** Failed Rules */
@@ -3733,7 +3744,9 @@ export interface components {
         /** SessionCreate */
         SessionCreate: {
             /** Config */
-            config: Record<string, never>;
+            config: {
+                [key: string]: unknown;
+            };
             /** Name */
             name: string;
         };
@@ -3745,7 +3758,9 @@ export interface components {
         /** SessionResponse */
         SessionResponse: {
             /** Config */
-            config: Record<string, never>;
+            config: {
+                [key: string]: unknown;
+            };
             /** Created At */
             created_at: string;
             /** Id */
@@ -3753,7 +3768,9 @@ export interface components {
             /** Name */
             name: string;
             /** Results */
-            results?: Record<string, never> | null;
+            results?: {
+                [key: string]: unknown;
+            } | null;
             /** Updated At */
             updated_at: string;
         };
@@ -3852,6 +3869,8 @@ export interface components {
             max_profit: number;
             /** Mid */
             mid: number;
+            /** Monthly Return Pct */
+            monthly_return_pct?: number | null;
             /** Open Interest */
             open_interest: number;
             /** Premium Per Contract */
@@ -4298,7 +4317,9 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };

@@ -288,7 +288,8 @@ class SchwabClient:
             if e.response.status_code == 401:
                 SchwabTokenManager().invalidate_token()
                 raise SchwabAuthError("Schwab API returned 401 — token may be invalid", code=SchwabAuthCode.API_401) from e
-            logger.error("Schwab accounts API error: %s — response body: %s", e, e.response.text)
+            # No response body here: it could carry account numbers.
+            logger.error("Schwab accounts API error: %s", e)
             raise SchwabClientError("Schwab accounts API error", status_code=e.response.status_code) from e
         except httpx.RequestError as e:
             logger.error("Schwab accounts request error: %s", e)

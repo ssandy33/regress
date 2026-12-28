@@ -11,8 +11,8 @@
 #     docker compose -p regress-qa -f docker-compose.qa.yml up -d
 # (deploy/qa-deploy.sh wraps this; images come from GHCR by digest, #341.)
 #
-# Observability: Axiom only, routed to the dedicated dataset
-# AXIOM_DATASET=regression-tool-qa (zero backend code change). Container stdout
+# Observability: Axiom only. QA shares prod's regression-tool dataset and its
+# events carry env=qa. Container stdout
 # uses Docker's default json-file driver (`docker logs qa-backend`), NOT the
 # loki driver — QA has no Loki/Grafana, and the loki driver is a host-wide
 # plugin that would error on push without a Loki endpoint.
@@ -48,7 +48,8 @@ services:
       - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
       # No SCHWAB_ENCRYPTION_KEY in QA — QA runs in degraded (no-Schwab) mode.
       - AXIOM_API_TOKEN=${AXIOM_API_TOKEN:-}
-      - AXIOM_DATASET=${AXIOM_DATASET:-regression-tool-qa}
+      # Fixed, not read from .env: the old regression-tool-qa dataset is gone.
+      - AXIOM_DATASET=regression-tool
     volumes:
       - qa_sqlite_data:/app/data
     networks:
