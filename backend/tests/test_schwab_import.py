@@ -836,11 +836,11 @@ class TestDedupDiscriminatorComposition:
         assert "assignment" not in _EQUITY_TRADE_TYPES
 
 
-@pytest.mark.integration
 class TestPreviewFlagsUnmatchedSells:
     """The preview must flag unmatched equity sells (AC3c / PRD #384 Q2) and the
     flag must agree with what execute_mapped_import actually skips."""
 
+    @pytest.mark.integration
     def test_preview_flags_unmatched_sell_and_excludes_from_new_count(self, db_session):
         from app.services.schwab_import import build_preview
 
@@ -862,6 +862,7 @@ class TestPreviewFlagsUnmatchedSells:
         assert by_ticker[("F", "sell_stock")]["is_unmatched"] is False
         assert by_ticker[("F", "buy_stock")]["is_unmatched"] is False
 
+    @pytest.mark.integration
     def test_preview_flag_agrees_with_execute_skip(self, db_session):
         from app.services.schwab_import import build_preview
 
@@ -877,6 +878,7 @@ class TestPreviewFlagsUnmatchedSells:
         assert result["skipped_unmatched"][0]["ticker"] == "T"
         assert result["imported"] == 1  # only the F buy
 
+    @pytest.mark.integration
     def test_preview_no_unmatched_when_all_sells_covered(self, db_session):
         from app.services.schwab_import import build_preview
 
@@ -888,6 +890,7 @@ class TestPreviewFlagsUnmatchedSells:
         assert preview["unmatched"] == 0
         assert all(t["is_unmatched"] is False for t in preview["trades"])
 
+    @pytest.mark.integration
     def test_buy_listed_after_sell_but_earlier_in_time_is_matched(self, db_session):
         # CodeRabbit #397: Schwab exports are often newest-first, so the sell can
         # be listed ABOVE the buy that covers it. Chronological simulation must
@@ -906,6 +909,7 @@ class TestPreviewFlagsUnmatchedSells:
         assert result["skipped_unmatched"] == []
         assert result["imported"] == 2
 
+    @pytest.mark.integration
     def test_sell_chronologically_before_any_buy_is_unmatched(self, db_session):
         # The sell (01-01) genuinely precedes the buy (02-01) in time, even though
         # the buy is listed first -> correctly flagged unmatched.

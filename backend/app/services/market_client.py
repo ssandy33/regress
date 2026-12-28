@@ -34,6 +34,7 @@ from sqlalchemy.orm import Session as DBSession
 
 from app.config import settings
 from app.models.database import OptionMarkStub, QuoteStub
+from app.services import realized_pnl_demo
 from app.services.schwab_client import SchwabClient, SchwabClientError
 
 logger = logging.getLogger(__name__)
@@ -193,6 +194,17 @@ class StubSchwabClient:
             "callExpDateMap": call_map,
             "putExpDateMap": put_map,
         }
+
+    # Synthetic transactions, so the Realized P&L card can be tried in QA.
+
+    def get_account_hashes(self) -> list[str]:
+        return ["demo"]
+
+    def get_transactions(self, _account_hash: str, start: str, end: str) -> list[dict]:
+        return [t for t in realized_pnl_demo.transactions() if start <= t["tradeDate"] <= end]
+
+    def get_share_counts(self, _account_hash: str) -> dict[str, float]:
+        return realized_pnl_demo.SHARES_HELD
 
 
 def get_market_client(db: DBSession) -> SchwabClient | StubSchwabClient:

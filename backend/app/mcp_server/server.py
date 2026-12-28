@@ -46,13 +46,13 @@ from app.mcp_server.schemas import (
     WatchlistResponse,
 )
 from app.models import database
-from app.models.schemas import TradingReadinessResponse
+from app.models.schemas import RealizedPnlResponse, TradingReadinessResponse
 
 logger = logging.getLogger(__name__)
 
 _INSTRUCTIONS = (
-    "Access to one trader's wheel-strategy data in Regress. Nine tools read live and journal "
-    "data (positions, open options, cash, trade history, option scans, saved trading rules, "
+    "Access to one trader's wheel-strategy data in Regress. Ten tools read live and journal "
+    "data (positions, open options, cash, trade history, realized gains by tax year, option scans, saved trading rules, "
     "watchlist, Schwab connection status, trading health); three tools, set_rules, add_to_watchlist and remove_from_watchlist, edit the "
     "saved trading rules or the watchlist only. Nothing here can place, change or cancel an "
     "order, touch Schwab beyond quotes and chain lookups, or change journal or trade data. A "
@@ -219,7 +219,7 @@ async def _dispatch(name: str, work: Callable):
 
 
 def build_server() -> FastMCP:
-    """Create the server with its nine read-only tools and three write tools."""
+    """Create the server with its ten read-only tools and three write tools."""
     server = FastMCP("regress", instructions=_INSTRUCTIONS)
 
     def read_only(title: str, live: bool = False):
@@ -281,6 +281,27 @@ def build_server() -> FastMCP:
             "get_trade_history",
             lambda db: data.get_trade_history(db, start_date, end_date, status),
         )
+
+    @read_only("Get realized gains and losses", live=True)
+    async def get_realized_pnl(
+        year: Annotated[
+            Optional[int],
+            Field(description="Tax year, e.g. 2026. Defaults to the current year (Arizona time)."),
+        ] = None,
+    ) -> RealizedPnlResponse:
+        """Get estimated realized gains and losses for a tax year, computed from Schwab transactions.
+
+        Split into short-term and long-term, and within each into stock and options, with
+        one row per closed lot, plus totals and a per-ticker summary. This is an estimate
+        (first in, first out), not Schwab's 1099-B: say so when reporting it, and read notes.
+
+        - Rows with an unknown cost have a null realized_pnl, are left out of the totals and
+          are counted in excluded_rows. Mention them whenever excluded_rows is not 0.
+        - wash_sale true means the same stock was bought within 30 days of a loss. Null means
+          possible or not yet known: its null_reasons entry says which. Basis is never adjusted.
+        - Open positions and unrealized gains are not included.
+        """
+        return await _run("get_realized_pnl", lambda db: data.get_realized_pnl(db, year))
 
     @read_only("Scan option chains", live=True)
     async def scan_option_chain(

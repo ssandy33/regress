@@ -7,6 +7,7 @@ import NextActionsSection from './NextActionsSection';
 import KpiRow from './KpiRow';
 import OpenLegsCard from './OpenLegsCard';
 import DashboardPositionsCard from './DashboardPositionsCard';
+import RealizedPnlCard from './RealizedPnlCard';
 import RecentActivityCard from './RecentActivityCard';
 import DataReadinessDetail from './DataReadinessDetail';
 import OnboardingPanel from './OnboardingPanel';
@@ -91,6 +92,8 @@ export default function DashboardPage() {
                   positions={data?.positions}
                   loading={loading}
                 />
+
+                <RealizedPnlCard />
               </>
             )}
 
