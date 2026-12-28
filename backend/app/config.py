@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     schwab_encryption_key: str = ""
     nextauth_secret: Optional[str] = None
     allowed_users: str = ""
+    # Comma-separated GitHub logins that may sign in but never change anything
+    # (issue #510). Read-only wins when a login is also in ``allowed_users``.
+    readonly_users: str = ""
     database_url: str = "sqlite:///./regression_tool.db"
     cache_ttl_daily_hours: int = 24
     cache_ttl_monthly_days: int = 7

@@ -1,12 +1,18 @@
 import NextAuth from "next-auth";
 import GitHub from "next-auth/providers/github";
 import { SignJWT } from "jose";
+import {
+  accessTokenExpiry,
+  createAccessPolicy,
+  isPastHardExpiry,
+} from "@/utils/accessPolicy";
 
-const allowedUsers = process.env.ALLOWED_USERS
-  ? process.env.ALLOWED_USERS.split(",")
-      .map((u) => u.trim().toLowerCase())
-      .filter(Boolean)
-  : [];
+const accessPolicy = createAccessPolicy({
+  ALLOWED_USERS: process.env.ALLOWED_USERS,
+  READONLY_USERS: process.env.READONLY_USERS,
+});
+
+const nowInSeconds = () => Math.floor(Date.now() / 1000);
 
 // Operator-facing startup warning (issue #335): NEXTAUTH_SECRET alone enables
 // the middleware auth gate, so the sign-in page renders — but without GITHUB_ID
@@ -42,19 +48,21 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
       return !!auth?.user;
     },
     async signIn({ profile }) {
-      if (allowedUsers.length === 0) return true;
-      return allowedUsers.includes(profile?.login?.toLowerCase());
+      return accessPolicy.isAllowed(profile?.login);
     },
     async jwt({ token, profile }) {
       if (profile) {
         token.username = profile.login;
         token.avatar = profile.avatar_url;
       }
+      // Returning null ends the session and clears its cookie.
+      if (isPastHardExpiry(token, nowInSeconds())) return null;
       return token;
     },
     async session({ session, token }) {
       session.user.username = token.username;
       session.user.image = token.avatar;
+      session.user.isReadOnly = accessPolicy.isReadOnly(token.username);
 
       // Create a simple HS256 JWT the FastAPI backend can verify
       const secret = new TextEncoder().encode(process.env.NEXTAUTH_SECRET);
@@ -64,7 +72,7 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
       })
         .setProtectedHeader({ alg: "HS256" })
         .setIssuedAt()
-        .setExpirationTime("1h")
+        .setExpirationTime(accessTokenExpiry(token, nowInSeconds()))
         .sign(secret);
 
       return session;

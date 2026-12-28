@@ -2736,6 +2736,35 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "HealthReason": {
+        "description": "Why one check is not green.",
+        "properties": {
+          "code": {
+            "description": "Stable identifier, e.g. 'quotes_stale'.",
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "red",
+              "yellow"
+            ],
+            "title": "Severity",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "severity",
+          "message"
+        ],
+        "title": "HealthReason",
+        "type": "object"
+      },
       "HistoricalDataResponse": {
         "properties": {
           "data": {
@@ -4026,6 +4055,159 @@
           "earnings_events"
         ],
         "title": "PriceHistoryResponse",
+        "type": "object"
+      },
+      "ProviderHealth": {
+        "properties": {
+          "last_failure_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Failure At"
+          },
+          "last_success_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Success At"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "state": {
+            "description": "outage: at least 2 calls in a row could not reach the provider, the latest within the last hour. degraded: the latest call failed in any other way. no_record: nothing has called it since Regress last started.",
+            "enum": [
+              "ok",
+              "degraded",
+              "outage",
+              "not_configured",
+              "no_record"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status",
+          "state"
+        ],
+        "title": "ProviderHealth",
+        "type": "object"
+      },
+      "ProvidersHealthCheck": {
+        "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderHealth"
+            },
+            "title": "Providers",
+            "type": "array"
+          },
+          "status": {
+            "description": "The worst status among providers.",
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "providers"
+        ],
+        "title": "ProvidersHealthCheck",
+        "type": "object"
+      },
+      "QuotesHealthCheck": {
+        "properties": {
+          "last_session": {
+            "title": "Last Session",
+            "type": "integer"
+          },
+          "live": {
+            "title": "Live",
+            "type": "integer"
+          },
+          "stale_tickers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Stale Tickers",
+            "type": "array"
+          },
+          "status": {
+            "description": "red: any open position's stock quote is stale, missing or has no quote time. green: all are live or last_session, or there are no open positions.",
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tickers_checked": {
+            "description": "Distinct tickers with an open position.",
+            "title": "Tickers Checked",
+            "type": "integer"
+          },
+          "unavailable_tickers": {
+            "description": "No price was returned.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Unavailable Tickers",
+            "type": "array"
+          },
+          "unknown_age_tickers": {
+            "description": "A price with no quote time.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Unknown Age Tickers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "tickers_checked",
+          "live",
+          "last_session",
+          "stale_tickers",
+          "unavailable_tickers",
+          "unknown_age_tickers"
+        ],
+        "title": "QuotesHealthCheck",
         "type": "object"
       },
       "RangeRule": {
@@ -5366,6 +5548,67 @@
         "title": "SchwabCallbackRequest",
         "type": "object"
       },
+      "SchwabHealthCheck": {
+        "properties": {
+          "connection": {
+            "enum": [
+              "connected",
+              "expired",
+              "refresh_failed",
+              "not_connected"
+            ],
+            "title": "Connection",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recorded sign-in expiry (UTC, ISO 8601).",
+            "title": "Expires At"
+          },
+          "hours_remaining": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hours until expires_at; negative when already expired.",
+            "title": "Hours Remaining"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "status": {
+            "description": "red: not connected, expired, failing to refresh, or 6 hours or less left. yellow: 48 hours or less left, or expiry unknown. green: more than 48 hours left.",
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "connection"
+        ],
+        "title": "SchwabHealthCheck",
+        "type": "object"
+      },
       "SessionCreate": {
         "properties": {
           "config": {
@@ -6232,6 +6475,99 @@
         "title": "TradeUpdate",
         "type": "object"
       },
+      "TradingHealthChecks": {
+        "properties": {
+          "providers": {
+            "$ref": "#/components/schemas/ProvidersHealthCheck"
+          },
+          "quotes": {
+            "$ref": "#/components/schemas/QuotesHealthCheck"
+          },
+          "schwab": {
+            "$ref": "#/components/schemas/SchwabHealthCheck"
+          }
+        },
+        "required": [
+          "schwab",
+          "quotes",
+          "providers"
+        ],
+        "title": "TradingHealthChecks",
+        "type": "object"
+      },
+      "TradingReadinessResponse": {
+        "description": "The red-light signal to check before issuing a trade ticket.\n\nReturned by both ``GET /api/health/trading-readiness`` and the MCP tool\n``get_health_status``, so the two cannot differ.",
+        "properties": {
+          "as_of": {
+            "description": "When this response was built (UTC, ISO 8601).",
+            "title": "As Of",
+            "type": "string"
+          },
+          "checks": {
+            "$ref": "#/components/schemas/TradingHealthChecks"
+          },
+          "market_open": {
+            "description": "Whether the NYSE regular session is open now.",
+            "title": "Market Open",
+            "type": "boolean"
+          },
+          "notes": {
+            "description": "Limits to keep in mind.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Why each null field on this object is null.",
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "reasons": {
+            "description": "At least one entry for every check that is not green, red ones first.",
+            "items": {
+              "$ref": "#/components/schemas/HealthReason"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "safe_to_issue_tickets": {
+            "description": "False when status is red: issue no trade ticket. True on yellow or green.",
+            "title": "Safe To Issue Tickets",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "Where the data came from.",
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "description": "The worst status among the checks.",
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "as_of",
+          "source",
+          "status",
+          "safe_to_issue_tickets",
+          "market_open",
+          "reasons",
+          "checks"
+        ],
+        "title": "TradingReadinessResponse",
+        "type": "object"
+      },
       "UniverseRules": {
         "additionalProperties": false,
         "description": "Universe rules — what is even tradeable (PRD #209 §R2).\n\nThese gate a strike on liquidity and volatility quality before any\nentry-quality rule is considered.",
@@ -6678,6 +7014,33 @@
           }
         },
         "summary": "Check Sources",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/api/health/trading-readiness": {
+      "get": {
+        "description": "Say whether it is safe to issue trade tickets now (issue #507).\n\nSame payload as the MCP tool ``get_health_status``. A client should treat a\nfailed request as red.",
+        "operationId": "trading_readiness_api_health_trading_readiness_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TradingReadinessResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Trading Readiness",
         "tags": [
           "health"
         ]

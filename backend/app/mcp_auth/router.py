@@ -2,7 +2,7 @@
 
 Flow: Claude registers itself (RFC 7591), then opens ``/oauth/authorize`` in the
 browser with a PKCE S256 challenge. We send the browser to GitHub to find out who
-it is, check the login against ``ALLOWED_USERS``, ask for approval, and return a
+it is, check the login against ``ALLOWED_USERS`` and ``READONLY_USERS``, ask for approval, and return a
 one-time code that Claude swaps for tokens at ``/oauth/token``.
 
 Sign-ins in progress live in memory: they last minutes, and the backend runs a
@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 
+from app.auth import is_readonly_user
 from app.config import settings
 from app.mcp_auth import store
 from app.mcp_auth.config import (
@@ -444,6 +445,9 @@ async def github_callback(request: Request) -> Response:
         return _error_page("This GitHub account does not have access.", 403)
 
     sign_in.username = login
+    if is_readonly_user(login):
+        # Never offer or grant a write scope that every write tool would refuse.
+        sign_in.requested_scope = _resolve_granted_scope(sign_in.requested_scope, set())
     form_token = secrets.token_urlsafe(32)
     _awaiting_approval.put(form_token, sign_in)
     target = urlsplit(sign_in.redirect_uri)

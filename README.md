@@ -449,17 +449,17 @@ Basic auth covers the whole site, so it also blocks the Claude connector below.
 ### Connect Claude
 
 Regress can act as a custom connector, so you can ask Claude about your positions,
-open options, cash, trade history, option scans, trading rules, watchlist and the
-Schwab sign-in status. If you allow it, it can also edit your saved trading rules — the
+open options, cash, trade history, option scans, trading rules, watchlist, the
+Schwab sign-in status and whether it is safe to issue trade tickets. If you allow it, it can also edit your saved trading rules — the
 same set the web **Settings → Trading Rules** page edits, through the same validation —
 and add tickers to or remove them from your watchlist. It cannot place, change or cancel
 an order, change anything at Schwab, or change your journal or trade data. The one thing
 it saves outside the trading rules and the watchlist is a refreshed Schwab token, the
 same way the app does.
 
-The eleven tools are `get_positions`, `get_open_options`, `get_cash`,
+The twelve tools are `get_positions`, `get_open_options`, `get_cash`,
 `get_trade_history`, `scan_option_chain`, `get_rules`, `get_watchlist`,
-`get_connection_status` (all read-only), `set_rules` (edits the saved trading rules
+`get_connection_status`, `get_health_status` (all read-only), `set_rules` (edits the saved trading rules
 only, supports `dry_run` for a validate-only preview), and `add_to_watchlist` /
 `remove_from_watchlist` (edit the watchlist only; `add_to_watchlist` checks the ticker
 with Schwab first).
@@ -478,7 +478,7 @@ Scopes the server advertises in its OAuth metadata:
 
 | Scope | What it allows | Default on the approval screen |
 |-------|----------------|--------------------------------|
-| `regress:read` | The eight read tools (positions, options, cash, trades, scans, rules, watchlist, connection status). | Always granted on a successful sign-in. |
+| `regress:read` | The nine read tools (positions, options, cash, trades, scans, rules, watchlist, connection status, health status). | Always granted on a successful sign-in. |
 | `rules:write` | `set_rules` (edits your saved trading rules). | **Unchecked** — you tick it to grant. |
 | `watchlist:write` | `add_to_watchlist` and `remove_from_watchlist` (edit your Regress watchlist). | **Unchecked** — you tick it to grant. |
 | `offline_access` | Standard refresh-token hint. | Passed through unchanged. |
@@ -545,6 +545,22 @@ at Regress settings. The same `schwab_connection` block (status and expiry) is a
 embedded in `get_cash` and `get_positions`, so a caller sees expiry without an extra
 call. No tokens are ever returned or logged.
 
+**Checking before a trade ticket**
+
+`get_health_status` is a red light for anything that issues trade tickets. Issue none
+unless `safe_to_issue_tickets` is `true`, and treat a failed call as red. `status` is the
+worst of three checks, and `reasons` explains every check that is not green:
+
+| Check | Red | Yellow |
+|-------|-----|--------|
+| `schwab` | Not connected, expired, failing to refresh, or 6 hours or less left | 48 hours or less left, or expiry unknown |
+| `quotes` | Any open position's stock quote is stale, missing or has no quote time | – |
+| `providers` | Alpha Vantage unreachable twice in a row, the latest within the last hour | Its latest call failed in any other way (such as quota used up), or it has no API key |
+
+Yellow still allows tickets. Alpha Vantage is never called by this check: its state comes
+from calls Regress already made, and is forgotten when the backend restarts. Signed-in
+users get the same answer from `GET /api/health/trading-readiness`.
+
 Scans look up a missing earnings date from Alpha Vantage, which counts toward its daily
 limit. The connector keeps the date in memory and does not save it.
 
@@ -552,7 +568,7 @@ limit. The connector keeps the date in memory and does not save it.
 
 - Everything at once, on the server:
   `docker compose -f docker-compose.prod.yml exec backend python -m app.cli mcp-revoke`
-- One person: remove them from `ALLOWED_USERS` and redeploy. Their tokens stop
+- One person: remove them from `ALLOWED_USERS` and `READONLY_USERS`, then redeploy. Their tokens stop
   working right away.
 - Turn the connector off: delete both GitHub Actions secrets, clear
   `MCP_GITHUB_CLIENT_ID` in the server's `.env`, and redeploy.
