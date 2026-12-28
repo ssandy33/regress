@@ -136,3 +136,144 @@ It uses the `production` secrets above, so the one-hour life of
   `skipped`, with no alert.
 - **Set but expired:** every run fails and alerts until the token is replaced or
   deleted.
+
+## Live Post-Deploy Test Account & Secrets
+
+Live checks sign in as a dedicated GitHub account listed in `READONLY_USERS`, never as
+Shawn (#510). Shawn creates the account and sets every secret by hand. No script,
+workflow or agent does it.
+
+What the account can do:
+
+- Every `GET`, plus the `POST` endpoints that only compute: option scan and relax,
+  regression, recovery plan, and CSV import preview.
+- Any other request gets `403 {"detail": "Read-only account cannot modify data"}`.
+- Every MCP write tool refuses it, even if its token has a write scope.
+- Some reads still save data the app derives itself, such as cached prices.
+
+It sees the same real balances and positions as the owner, so protect it like a real
+login.
+
+### 1. Create the GitHub account
+
+1. Sign out of GitHub, or use a private window, and create a new account with its own
+   email address. GitHub allows one free machine account per person.
+2. Turn on two-factor authentication. Keep the password and recovery codes in the
+   password manager, not in GitHub Actions.
+3. Do not add it to any repository or organization. It only proves who is signing in.
+
+### 2. Add it to `READONLY_USERS`
+
+Do QA first (`~/regress-qa`), then production (`~/regress`). The release containing #510
+must be deployed there.
+
+1. On the server, edit the `.env` file in that directory:
+
+   ```bash
+   ALLOWED_USERS=<shawn's GitHub username>
+   READONLY_USERS=<test account username>
+   ```
+
+   - **`ALLOWED_USERS` must not be empty.** Once either list has a name, only listed
+     users can sign in, so setting `READONLY_USERS` alone locks Shawn out.
+   - If a name is in both lists, read-only wins. Never put Shawn's own name in
+     `READONLY_USERS`.
+2. Redeploy so the containers pick up the change. A plain restart does not re-read
+   `.env`.
+
+   ```bash
+   gh workflow run deploy.yml -f environment=qa
+   gh workflow run deploy.yml -f environment=production -f ref=<current release tag>
+   ```
+
+3. Check that both backends see the name:
+
+   ```bash
+   docker exec qa-backend printenv READONLY_USERS
+   cd ~/regress && docker compose -f docker-compose.prod.yml exec -T backend printenv READONLY_USERS
+   ```
+
+### 3. Mint a token
+
+Run this on the server. The script reads `NEXTAUTH_SECRET` inside the container, so the
+secret never leaves the box. **Never put `NEXTAUTH_SECRET` in GitHub Actions**: anyone
+holding it can sign in as any user.
+
+```bash
+# QA
+docker exec qa-backend python -m scripts.mint_readonly_test_tokens \
+  --username <test account username> --type session
+
+# Production
+cd ~/regress && docker compose -f docker-compose.prod.yml exec -T backend \
+  python -m scripts.mint_readonly_test_tokens --username <test account username> --type session
+```
+
+| `--type` | What it is | Used by |
+|---|---|---|
+| `session` | Web sign-in cookie | `LIVE_SESSION_COOKIE` (`npm run test:e2e:live`) |
+| `mcp` | `regress:read` MCP token (production only; QA has no MCP) | `MCP_LIVE_ACCESS_TOKEN` (`scripts.mcp_live_smoke`) |
+| `api` | Bearer token for `/api/*` | `curl` checks |
+
+- Tokens last 15 minutes. `--ttl-minutes` accepts 1 to 60. They cannot be renewed.
+- The script refuses any name that is not in `READONLY_USERS`.
+- Only the token goes to stdout, so it can be piped. Do not paste it into chat, an issue
+  or a log.
+
+### 4. Check that it is read-only
+
+Mint an `api` token into `TOKEN`, then:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
+  https://<host>/api/settings                              # expect 200
+curl -s -w '\n%{http_code}\n' -X DELETE -H "Authorization: Bearer $TOKEN" \
+  https://<host>/api/journal/trades/does-not-exist         # expect 403
+```
+
+The second call is safe even if the setup is wrong: that trade does not exist, so a
+writable account gets 404. If you see 404, stop and fix `READONLY_USERS`.
+
+### 5. Configure GitHub Actions
+
+`_post-deploy-verify.yml` runs the live checks (see "Post-deploy verification and
+rollback" above). It reads the secrets from the GitHub Environment it runs against.
+
+1. In the repository, open **Settings → Environments** and use `qa` and `production`,
+   so each has its own values.
+2. The site addresses need no setup: the workflow passes them in. Set them yourself only
+   when running a suite by hand:
+
+   | Variable | `qa` | `production` |
+   |---|---|---|
+   | `LIVE_BASE_URL` | `https://qa.<domain>` | `https://<domain>` |
+   | `MCP_LIVE_BASE_URL` | not used | `https://<domain>` |
+
+3. Just before a run, mint a token and pipe it straight into its secret. Run this on a
+   computer with `gh` signed in and SSH access to the server:
+
+   ```bash
+   set -o pipefail
+   ssh <user>@<server> "docker exec qa-backend python -m scripts.mint_readonly_test_tokens \
+     --username <test account username> --type session --ttl-minutes 30" \
+     | gh secret set LIVE_SESSION_COOKIE --env qa
+   ```
+
+   For production, run the production command from step 3 over SSH with
+   `--env production`. Do the same with `--type mcp` for `MCP_LIVE_ACCESS_TOKEN`.
+4. Start the workflow before the token expires, and delete the secret afterwards. **An
+   expired secret fails the checks**: in `production` that rolls prod back, and in `qa` it
+   blocks promotion.
+
+To automate this later, have the job mint its own token over SSH with the existing
+`DEPLOY_*` secrets and hide it with `::add-mask::` before using it. No stored token is
+needed then.
+
+### Turn it off
+
+- Remove the name from `READONLY_USERS`, check it is not in `ALLOWED_USERS`, and redeploy.
+  Its API and MCP tokens stop working at once. Keep `ALLOWED_USERS` set: with both lists
+  empty, any GitHub account can sign in.
+- To cancel every MCP token right away, including Shawn's:
+  `docker compose -f docker-compose.prod.yml exec backend python -m app.cli mcp-revoke`
+- Delete `LIVE_SESSION_COOKIE` and `MCP_LIVE_ACCESS_TOKEN` from GitHub Actions.

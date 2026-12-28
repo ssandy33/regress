@@ -103,6 +103,26 @@ def issue_tokens(
     return pair
 
 
+def issue_access_token(
+    db: Session, *, client_id: str, username: str, scope: str, ttl_seconds: int
+) -> str:
+    """Create a lone access token that cannot be refreshed (issue #510)."""
+    token = secrets.token_urlsafe(32)
+    db.add(
+        McpOAuthToken(
+            token_hash=hash_token(token),
+            kind="access",
+            family_id=secrets.token_hex(16),
+            client_id=client_id,
+            username=username,
+            scope=scope,
+            expires_at=int(time.time()) + ttl_seconds,
+        )
+    )
+    db.commit()
+    return token
+
+
 def rotate_refresh_token(db: Session, *, refresh_token: str, client_id: str) -> TokenPair:
     """Spend ``refresh_token`` and return a new pair.
 
@@ -147,8 +167,8 @@ def rotate_refresh_token(db: Session, *, refresh_token: str, client_id: str) -> 
 def verify_access_token(db: Session, token: str) -> tuple[str, str] | None:
     """Return ``(login, scope)`` for a valid access token, else ``None``.
 
-    The allow-list is checked on every call, so removing a login from
-    ``ALLOWED_USERS`` cuts off tokens that were already issued. ``scope`` is
+    The allow-lists are checked on every call, so removing a login from
+    ``ALLOWED_USERS`` and ``READONLY_USERS`` cuts off tokens that were already issued. ``scope`` is
     the exact string stored when the token was issued, so the MCP server can
     gate each tool on whichever scope that tool requires — and so a token
     issued before a write scope existed can never satisfy that scope.

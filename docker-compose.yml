@@ -3,6 +3,9 @@ services:
     build: ./backend
     ports:
       - "8000:8000"
+    # ALLOWED_USERS and READONLY_USERS (#510) come from backend/.env. Do not repeat
+    # READONLY_USERS under `environment:`: an unset shell value would blank it and
+    # give a read-only account write access.
     env_file:
       - ./backend/.env
     volumes:
@@ -17,6 +20,9 @@ services:
     build: ./frontend
     ports:
       - "3000:8080"
+    environment:
+      - ALLOWED_USERS=${ALLOWED_USERS:-}
+      - READONLY_USERS=${READONLY_USERS:-}
     depends_on:
       backend:
         condition: service_healthy

@@ -21,6 +21,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
 
+from app.auth import READONLY_DETAIL, is_readonly_user
 from app.config import settings
 from app.mcp_auth import store
 from app.mcp_auth.config import (
@@ -113,9 +114,11 @@ async def _run(name: str, build: Callable):
 
 
 def require_write_scope(tool: str, required_scope: str) -> None:
-    """Refuse the call when the token or settings do not permit the write.
+    """Refuse the call when the user, token or settings do not permit the write.
 
-    Raises :class:`ToolError` with a client-friendly message. Two gates run in
+    Raises :class:`ToolError` with a client-friendly message. A login in
+    ``READONLY_USERS`` is refused first, whatever scope its token carries
+    (issue #510). Two more gates run in
     order so the owner-level kill switch cannot be mistaken for a missing
     scope: the token scope is checked first (so a client that was never
     approved for writing sees the re-authorization message), and the kill
@@ -125,6 +128,18 @@ def require_write_scope(tool: str, required_scope: str) -> None:
     Each write tool calls this helper with its own ``required_scope`` value
     (``rules:write`` or ``watchlist:write``), so one grant never implies another.
     """
+    if is_readonly_user(_username.get()):
+        logger.warning(
+            "mcp.write_scope_denied",
+            extra={
+                "event": "mcp.write_scope_denied",
+                "tool": tool,
+                "outcome": "failed",
+                "reason": "readonly_user",
+                "required_scope": required_scope,
+            },
+        )
+        raise ToolError(f"{READONLY_DETAIL}. '{tool}' is not available to it.")
     present = set(_token_scope.get().split())
     if required_scope not in present:
         logger.warning(
