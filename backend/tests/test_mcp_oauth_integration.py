@@ -19,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from app.config import settings
 from app.mcp_auth import router as oauth
 from app.mcp_auth import store
+from app.mcp_auth.config import SUPPORTED_SCOPES, WRITE_SCOPES
 from app.models.database import McpOAuthClient, McpOAuthPending, McpOAuthToken, get_db
 
 from . import mcp_helpers as h
@@ -36,6 +37,9 @@ def _assert_challenge(response):
     assert challenge.startswith("Bearer ")
     expected = f'{h.BASE_URL}/.well-known/oauth-protected-resource/mcp'
     assert f'resource_metadata="{expected}"' in challenge
+    # Clients request exactly what this names, so it must list every scope.
+    assert 'scope="regress:read rules:write watchlist:write offline_access"' in challenge
+    assert f'scope="{" ".join(SUPPORTED_SCOPES)}"' in challenge
 
 
 # --- /mcp access ---
@@ -563,6 +567,14 @@ def _tokens_for(client, sessions, scope):
     return client_id, h.exchange(client, client_id, code).json()
 
 
+def _granted(client, scope, ticked) -> str:
+    """Sign in asking for ``scope``, submit ``ticked``, return the token's scope."""
+    client_id = h.register(client).json()["client_id"]
+    page = h.github_callback(client, h.authorize(client, client_id, scope=scope))
+    code = h.query_of(h.approve(client, page, grant_scope=ticked))["code"]
+    return h.exchange(client, client_id, code).json()["scope"]
+
+
 @pytest.mark.integration
 def test_metadata_advertises_every_supported_scope(mcp):
     client, _ = mcp
@@ -591,31 +603,34 @@ def test_consent_shows_write_scope_as_unchecked_checkbox(mcp):
 
 
 @pytest.mark.integration
-def test_read_only_sign_in_has_no_write_checkbox(mcp):
-    """When a client asks for reading only, the approval page offers no writes."""
+@pytest.mark.parametrize(
+    "scope", [None, "", "regress:read", "regress:read offline_access", "rules:write"]
+)
+def test_consent_offers_every_write_scope_whatever_was_requested(mcp, scope):
+    """The owner can always opt in, even when the client asked only to read."""
     client, _ = mcp
     client_id = h.register(client).json()["client_id"]
-    page = h.github_callback(
-        client, h.authorize(client, client_id, scope="regress:read offline_access")
-    )
-    assert "grant_scope" not in page.text
-    assert "Change your saved trading rules" not in page.text
+    page = h.github_callback(client, h.authorize(client, client_id, scope=scope))
+    assert page.status_code == 200
+    boxes = re.findall(r'<input type="checkbox"[^>]*>', page.text)
+    values = [re.search(r'value="([^"]+)"', box).group(1) for box in boxes]
+    assert values == list(WRITE_SCOPES)
+    assert not any("checked" in box for box in boxes)
 
 
 @pytest.mark.integration
-def test_default_approval_grants_read_only_even_when_write_requested(mcp):
-    """Approving without ticking the box issues a read-only token."""
-    client, sessions = mcp
-    client_id = h.register(client).json()["client_id"]
-    page = h.github_callback(
-        client, h.authorize(client, client_id, scope="regress:read rules:write")
-    )
-    # Approve, but do not tick the write box.
-    approved = h.approve(client, page)
-    code = h.query_of(approved)["code"]
-    tokens = h.exchange(client, client_id, code).json()
-    assert "rules:write" not in tokens["scope"].split()
-    assert "regress:read" in tokens["scope"].split()
+@pytest.mark.parametrize(
+    "scope, expected",
+    [
+        (None, "regress:read offline_access"),
+        ("regress:read", "regress:read"),
+        (" ".join(SUPPORTED_SCOPES), "regress:read offline_access"),
+    ],
+)
+def test_approval_without_ticking_grants_read_only(mcp, scope, expected):
+    """Whatever the client asked for, no tick means no write scope."""
+    client, _ = mcp
+    assert _granted(client, scope, []) == expected
 
 
 @pytest.mark.integration
@@ -630,28 +645,28 @@ def test_ticking_write_box_grants_write_scope(mcp):
 
 
 @pytest.mark.integration
-def test_approve_cannot_grant_a_scope_the_client_did_not_request(mcp):
-    """A smuggled grant_scope field for an un-requested write is ignored."""
+@pytest.mark.parametrize(
+    "ticked, expected",
+    [
+        (["rules:write"], "regress:read rules:write"),
+        (["watchlist:write", "rules:write"], "regress:read rules:write watchlist:write"),
+    ],
+)
+def test_ticked_write_is_granted_when_client_asked_only_to_read(mcp, ticked, expected):
     client, _ = mcp
-    client_id = h.register(client).json()["client_id"]
-    page = h.github_callback(
-        client, h.authorize(client, client_id, scope="regress:read")
-    )
-    import re as _re
+    assert _granted(client, "regress:read", ticked) == expected
 
-    form_token = _re.search(r'name="token" value="([^"]+)"', page.text).group(1)
-    approved = client.post(
-        "/oauth/approve",
-        data={
-            "token": form_token,
-            "decision": "approve",
-            "grant_scope": ["rules:write", "watchlist:write"],
-        },
+
+@pytest.mark.integration
+def test_smuggled_grant_scope_values_are_ignored(mcp):
+    """Only known write scopes can be granted through the form."""
+    client, _ = mcp
+    smuggled = ["admin:write", "offline_access", "rules:write watchlist:write", ""]
+    assert _granted(client, "regress:read", smuggled) == "regress:read"
+    assert (
+        _granted(client, "regress:read", [*smuggled, "rules:write"])
+        == "regress:read rules:write"
     )
-    code = h.query_of(approved)["code"]
-    tokens = h.exchange(client, client_id, code).json()
-    assert "rules:write" not in tokens["scope"].split()
-    assert "watchlist:write" not in tokens["scope"].split()
 
 
 @pytest.mark.integration
