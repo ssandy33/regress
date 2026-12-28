@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from datetime import date
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 from urllib.parse import parse_qsl, urlsplit
 
 import anyio
@@ -37,19 +37,23 @@ from app.mcp_server.schemas import (
     PositionsResponse,
     RulesResponse,
     ScanResponse,
+    SetRulesResponse,
     TradeHistoryResponse,
     TradeStatus,
 )
+from app.models import database
 
 logger = logging.getLogger(__name__)
 
 _INSTRUCTIONS = (
-    "Read-only access to one trader's wheel-strategy data in Regress. Nothing here can place, "
-    "change or cancel an order, or change saved data. A null value means the data is missing: "
-    "report the matching null_reasons entry and never estimate it. Prices are returned even when "
-    "they are old, so check price_status: live, last_session (the market is closed and the price "
-    "is from the most recent session) or stale (older). Give the quote time with any price that "
-    "is not live."
+    "Access to one trader's wheel-strategy data in Regress. Seven tools read live and journal "
+    "data (positions, open options, cash, trade history, option scans, saved trading rules, "
+    "Schwab connection status); an eighth tool, set_rules, edits the saved trading rules "
+    "only. Nothing here can place, change or cancel an order, touch Schwab or change journal "
+    "or trade data. A null value means the data is missing: report the matching null_reasons "
+    "entry and never estimate it. Prices are returned even when they are old, so check "
+    "price_status: live, last_session (the market is closed and the price is from the most "
+    "recent session) or stale (older). Give the quote time with any price that is not live."
 )
 _TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
 
@@ -95,6 +99,35 @@ async def _run(name: str, build: Callable):
         with readonly.ReadOnlySession() as db:
             return build(db)
 
+    return await _dispatch(name, work)
+
+
+async def _write(name: str, build: Callable):
+    """Log the call, then run a writable build in a worker thread.
+
+    Used only by tools that persist a change (currently ``set_rules``). The
+    session is rolled back on any error so a partial edit cannot leak into the
+    database.
+    """
+    logger.info("mcp.tool_call", extra={"event": "mcp.tool_call", "tool": name})
+
+    def work():
+        # Looked up dynamically so test monkeypatches of ``SessionLocal``
+        # (see ``tests/mcp_helpers.py``) are picked up.
+        db = database.SessionLocal()
+        try:
+            return build(db)
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    return await _dispatch(name, work)
+
+
+async def _dispatch(name: str, work: Callable):
+    """Run ``work`` in a worker thread and map exceptions to MCP errors."""
     try:
         return await anyio.to_thread.run_sync(work)
     except data.InvalidInputError as exc:
@@ -112,7 +145,7 @@ async def _run(name: str, build: Callable):
 
 
 def build_server() -> FastMCP:
-    """Create the server with its six read-only tools."""
+    """Create the server with its seven read-only tools and one rules editor."""
     server = FastMCP("regress", instructions=_INSTRUCTIONS)
 
     def read_only(title: str, live: bool = False):
@@ -124,6 +157,21 @@ def build_server() -> FastMCP:
                 destructiveHint=False,
                 idempotentHint=True,
                 openWorldHint=live,
+            ),
+        )
+
+    def writer(title: str):
+        return server.tool(
+            title=title,
+            annotations=ToolAnnotations(
+                title=title,
+                readOnlyHint=False,
+                # The write touches saved settings only; it can be reversed by
+                # applying the opposite update, so it is not "destructive" in
+                # the MCP sense (which marks irreversible side effects).
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
             ),
         )
 
@@ -216,6 +264,48 @@ def build_server() -> FastMCP:
     async def get_rules() -> RulesResponse:
         """Get the wheel rules currently saved in Regress."""
         return await _run("get_rules", data.get_rules)
+
+    @writer("Set trading rules")
+    async def set_rules(
+        updates: Annotated[
+            dict[str, Any],
+            Field(
+                min_length=1,
+                description=(
+                    "Partial update as dotted-path keys, e.g. "
+                    "{'entry.min_monthly_return_pct': 2.5, 'risk.hard_max_loss_pct': -25}. "
+                    "Paths start with one of: universe, entry, position, risk, management. "
+                    "Set an optional limit to null to turn it off "
+                    "(universe.min_iv_percentile, position.max_open_positions, "
+                    "risk.hard_max_loss_pct, risk.max_consecutive_rolls). Every other "
+                    "field is required and null is rejected. Values are validated by "
+                    "the same rules the web settings page uses, so nothing is saved "
+                    "that the UI would reject."
+                ),
+            ),
+        ],
+        dry_run: Annotated[
+            bool,
+            Field(
+                description=(
+                    "If true, validate and return the diff without saving. "
+                    "Defaults to false."
+                ),
+            ),
+        ] = False,
+    ) -> SetRulesResponse:
+        """Edit the wheel rules saved in Regress.
+
+        Accepts only the fields to change. Leaves everything else untouched.
+        Returns the old and new value of each change, plus the full resulting
+        rules in the same shape as get_rules. On invalid input, nothing is
+        saved and a field-level error is returned. Does not touch Schwab,
+        trades, positions or the journal.
+        """
+        return await _write(
+            "set_rules",
+            lambda db: data.set_rules(db, dict(updates), dry_run=bool(dry_run)),
+        )
 
     @read_only("Get connection status")
     async def get_connection_status() -> ConnectionStatusResponse:
