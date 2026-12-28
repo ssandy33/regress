@@ -26,6 +26,7 @@ TOOLS = {
     "get_trade_history": {},
     "scan_option_chain": {"tickers": ["F"]},
     "get_rules": {},
+    "get_connection_status": {},
     # ``set_rules`` runs the same code path as the web Settings page PUT; the
     # dry-run flag keeps each call read-only so this fixture row can be reused
     # by the shape and read-only tests that iterate over every tool.
@@ -418,7 +419,11 @@ def test_expired_schwab_token_is_refreshed_and_nothing_else_changes(mcp, monkeyp
     result = mcp(name, **TOOLS[name])
     after, saved = snapshot()
 
-    assert "schwab_" not in str(result["structuredContent"])  # no failure reason
+    # No null_reason naming a schwab failure mode; the schwab_connection block
+    # is an expected successful-response field and is excluded.
+    rendered = str(result["structuredContent"])
+    for failure in ("schwab_not_connected", "schwab_sign_in_expired", "schwab_refresh_failed"):
+        assert failure not in rendered
     assert "new-access" not in str(result)
     assert posts == [schwab_auth.SCHWAB_TOKEN_URL]
     assert saved["schwab_access_token"] == "new-access"
@@ -925,3 +930,89 @@ def test_tools_list_works_with_a_read_only_token(mcp):
     assert response.status_code == 200
     names = {tool["name"] for tool in response.json()["result"]["tools"]}
     assert "set_rules" in names
+
+
+# --- get_connection_status + embedded schwab_connection block ---
+
+
+@pytest.mark.integration
+def test_connection_status_ok_with_time_left(mcp):
+    h.seed(mcp.sessions)  # default: ~6 days left
+    body = mcp("get_connection_status")["structuredContent"]
+    (schwab,) = body["connections"]
+    assert (schwab["name"], schwab["connected"], schwab["status"]) == (
+        "Schwab", True, "ok",
+    )
+    assert schwab["issued_at"] and schwab["expires_at"]
+    assert schwab["hours_remaining"] == pytest.approx(6 * 24, abs=1)
+    assert schwab["reconnect_url"] == f"{h.BASE_URL}/settings"
+    assert schwab["null_reasons"] == {}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "hours_left, expected",
+    [(36.0, "expiring_soon"), (-5.0, "expired")],
+)
+def test_connection_status_warns_and_expires(mcp, hours_left, expected):
+    h.seed(mcp.sessions, refresh_hours_remaining=hours_left)
+    (schwab,) = mcp("get_connection_status")["structuredContent"]["connections"]
+    assert schwab["status"] == expected
+    assert schwab["connected"] is True
+    assert schwab["hours_remaining"] == pytest.approx(hours_left, abs=1)
+
+
+@pytest.mark.integration
+def test_connection_status_not_connected(mcp):
+    (schwab,) = mcp("get_connection_status")["structuredContent"]["connections"]
+    assert (schwab["connected"], schwab["status"]) == (False, "not_connected")
+    assert schwab["issued_at"] is None
+    assert schwab["expires_at"] is None
+    assert schwab["hours_remaining"] is None
+    for field in ("issued_at", "expires_at", "hours_remaining"):
+        assert schwab["null_reasons"][field].startswith("not_connected")
+    assert schwab["reconnect_url"].endswith("/settings")
+
+
+@pytest.mark.integration
+def test_connection_status_issued_at_missing_on_legacy_db(mcp):
+    """A DB that predates issued_at persistence: connected but expiry unknown."""
+    h.seed(mcp.sessions, refresh_hours_remaining=None)
+    (schwab,) = mcp("get_connection_status")["structuredContent"]["connections"]
+    assert (schwab["connected"], schwab["status"]) == (True, "ok")
+    assert schwab["issued_at"] is None
+    assert schwab["expires_at"] is None
+    assert schwab["hours_remaining"] is None
+    assert schwab["null_reasons"]["issued_at"].startswith("not_recorded")
+
+
+@pytest.mark.integration
+def test_connection_status_never_exposes_tokens(mcp, caplog):
+    h.seed(mcp.sessions)
+    caplog.set_level(logging.DEBUG)
+    result = mcp("get_connection_status")
+    serialized = str(result)
+    for secret in (h.SCHWAB_TOKEN, "schwab-secret-refresh"):
+        assert secret not in serialized
+    logged = "\n".join(str(vars(record)) for record in caplog.records)
+    for secret in (h.SCHWAB_TOKEN, "schwab-secret-refresh"):
+        assert secret not in logged
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("tool", ["get_positions", "get_cash"])
+def test_schwab_connection_block_on_cash_and_positions(mcp, tool):
+    h.seed(mcp.sessions, refresh_hours_remaining=12.0)
+    body = mcp(tool)["structuredContent"]
+    assert body["schwab_connection"]["status"] == "expiring_soon"
+    assert body["schwab_connection"]["expires_at"]
+
+
+@pytest.mark.integration
+def test_schwab_connection_block_signals_not_connected(mcp):
+    body = mcp("get_cash")["structuredContent"]
+    assert body["schwab_connection"]["status"] == "not_connected"
+    assert body["schwab_connection"]["expires_at"] is None
+    assert (
+        body["schwab_connection"]["null_reasons"]["expires_at"].startswith("not_connected")
+    )

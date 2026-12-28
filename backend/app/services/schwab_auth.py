@@ -85,13 +85,23 @@ class SchwabTokenManager:
 
     def get_refresh_token_expiry(self) -> str | None:
         """Return the refresh token expiry as ISO string, or None."""
+        return self._read_timestamp_setting("schwab_refresh_token_expires")
+
+    def get_refresh_token_issued_at(self) -> str | None:
+        """Return when the refresh token was last issued as ISO string, or None.
+
+        Persisted on every successful OAuth exchange (new auth or refresh); until
+        a fresh auth happens on a DB that predates this field it is None.
+        """
+        return self._read_timestamp_setting("schwab_refresh_token_issued_at")
+
+    @staticmethod
+    def _read_timestamp_setting(key: str) -> str | None:
         try:
             from app.models.database import SessionLocal, AppSetting
             db = SessionLocal()
             try:
-                entry = db.query(AppSetting).filter(
-                    AppSetting.key == "schwab_refresh_token_expires"
-                ).first()
+                entry = db.query(AppSetting).filter(AppSetting.key == key).first()
                 return entry.value if entry else None
             finally:
                 db.close()
@@ -228,6 +238,7 @@ class SchwabTokenManager:
         _upsert_setting(db, "schwab_refresh_token", token_data["refresh_token"])
         _upsert_setting(db, "schwab_access_token_expires", access_expires.isoformat())
         _upsert_setting(db, "schwab_refresh_token_expires", refresh_expires.isoformat())
+        _upsert_setting(db, "schwab_refresh_token_issued_at", now.replace(microsecond=0).isoformat())
         db.commit()
 
         # Update in-memory cache
@@ -297,6 +308,7 @@ def store_schwab_tokens(db, app_key: str, app_secret: str, token_data: dict):
     _upsert_setting(db, "schwab_refresh_token", token_data["refresh_token"])
     _upsert_setting(db, "schwab_access_token_expires", access_expires.isoformat())
     _upsert_setting(db, "schwab_refresh_token_expires", refresh_expires.isoformat())
+    _upsert_setting(db, "schwab_refresh_token_issued_at", now.replace(microsecond=0).isoformat())
     db.commit()
 
     SchwabTokenManager().invalidate_token()

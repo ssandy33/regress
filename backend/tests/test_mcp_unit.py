@@ -91,6 +91,7 @@ async def test_tool_annotations_match_their_side_effects():
         "get_trade_history",
         "scan_option_chain",
         "get_rules",
+        "get_connection_status",
         "set_rules",
     }
     for name, tool in tools.items():

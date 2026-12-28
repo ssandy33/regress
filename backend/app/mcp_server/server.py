@@ -33,6 +33,7 @@ from app.mcp_auth.config import (
 from app.mcp_server import data, readonly
 from app.mcp_server.schemas import (
     CashResponse,
+    ConnectionStatusResponse,
     OpenOptionsResponse,
     PositionsResponse,
     RulesResponse,
@@ -46,14 +47,14 @@ from app.models import database
 logger = logging.getLogger(__name__)
 
 _INSTRUCTIONS = (
-    "Access to one trader's wheel-strategy data in Regress. Six tools read live and journal "
-    "data (positions, open options, cash, trade history, option scans, saved trading rules); "
-    "a seventh tool, set_rules, edits the saved trading rules only. Nothing here can place, "
-    "change or cancel an order, touch Schwab or change journal or trade data. A null value "
-    "means the data is missing: report the matching null_reasons entry and never estimate it. "
-    "Prices are returned even when they are old, so check price_status: live, last_session "
-    "(the market is closed and the price is from the most recent session) or stale (older). "
-    "Give the quote time with any price that is not live."
+    "Access to one trader's wheel-strategy data in Regress. Seven tools read live and journal "
+    "data (positions, open options, cash, trade history, option scans, saved trading rules, "
+    "Schwab connection status); an eighth tool, set_rules, edits the saved trading rules "
+    "only. Nothing here can place, change or cancel an order, touch Schwab or change journal "
+    "or trade data. A null value means the data is missing: report the matching null_reasons "
+    "entry and never estimate it. Prices are returned even when they are old, so check "
+    "price_status: live, last_session (the market is closed and the price is from the most "
+    "recent session) or stale (older). Give the quote time with any price that is not live."
 )
 _TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
 
@@ -197,7 +198,7 @@ async def _dispatch(name: str, work: Callable):
 
 
 def build_server() -> FastMCP:
-    """Create the server with its six read-only tools and one rules editor."""
+    """Create the server with its seven read-only tools and one rules editor."""
     server = FastMCP("regress", instructions=_INSTRUCTIONS)
 
     def read_only(title: str, live: bool = False):
@@ -364,6 +365,16 @@ def build_server() -> FastMCP:
             "set_rules",
             lambda db: data.set_rules(db, dict(updates), dry_run=bool(dry_run)),
         )
+
+    @read_only("Get connection status")
+    async def get_connection_status() -> ConnectionStatusResponse:
+        """Get the Schwab sign-in status and how long it has left.
+
+        Schwab refresh tokens last 7 days per Schwab policy. When this one is
+        expired or close to it, prices and cash balances return null in the
+        other tools until the owner reconnects at reconnect_url.
+        """
+        return await _run("get_connection_status", data.get_connection_status)
 
     return server
 
