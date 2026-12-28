@@ -40,7 +40,11 @@ def mcp(tmp_path, monkeypatch):
     monkeypatch.setattr(SchwabClient, "get_option_chain", h.fake_chain)
     monkeypatch.setattr(SchwabClient, "get_accounts", h.fake_accounts)
     with h.mcp_app(tmp_path, monkeypatch) as (client, sessions):
-        token = h.issue(sessions).access_token
+        # ``set_rules`` requires ``rules:write`` — the shared tool fixture
+        # therefore issues a write-scoped token so every tool in TOOLS can be
+        # exercised through it. Tests that need to confirm a read-only token
+        # is refused mint their own token with ``h.issue(..., scope=...)``.
+        token = h.issue(sessions, scope="regress:read rules:write").access_token
 
         def call(name, **arguments):
             return h.call_tool(client, token, name, **arguments)
@@ -819,6 +823,113 @@ def test_set_rules_touches_only_rules_config_row(mcp):
     with mcp.sessions() as db:
         trade_count = db.query(Trade).count()
         assert trade_count == 4
+
+
+# --- Write-scope gate on set_rules ---
+
+
+def _call_with_token(client, token, name, **arguments):
+    """Like ``h.call_tool`` but returns the raw ``result`` even on errors."""
+    response = h.rpc(
+        client,
+        "tools/call",
+        {"name": name, "arguments": arguments},
+        token,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+@pytest.mark.integration
+def test_set_rules_rejects_read_only_token_without_writing(mcp):
+    """A regress:read-only token can call every read tool but not set_rules."""
+    before = _read_rules_row(mcp)
+    read_token = h.issue(mcp.sessions, scope="regress:read").access_token
+    for read_only in ("get_positions", "get_rules", "get_trade_history"):
+        assert not _call_with_token(mcp.client, read_token, read_only).get("isError")
+    result = _call_with_token(
+        mcp.client,
+        read_token,
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": 2.5},
+    )
+    assert result["isError"], result
+    message = "".join(block.get("text", "") for block in result["content"])
+    assert "rules:write" in message
+    assert "reconnect" in message.lower() or "re-authorize" in message.lower()
+    assert "tick" in message.lower() or "approval" in message.lower()
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+def test_set_rules_accepts_write_scoped_token(mcp):
+    write_token = h.issue(
+        mcp.sessions, scope="regress:read rules:write"
+    ).access_token
+    result = _call_with_token(
+        mcp.client,
+        write_token,
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": 3.5},
+    )
+    assert not result.get("isError"), result
+    assert result["structuredContent"]["saved"] is True
+    assert (
+        result["structuredContent"]["rules"]["entry"]["min_monthly_return_pct"] == 3.5
+    )
+
+
+@pytest.mark.integration
+def test_set_rules_refused_when_writes_disabled_even_with_scope(mcp, monkeypatch):
+    """The owner-level kill switch overrides a correctly scoped token."""
+    monkeypatch.setattr(settings, "mcp_writes_enabled", False)
+    before = _read_rules_row(mcp)
+    result = mcp("set_rules", updates={"entry.min_monthly_return_pct": 2.5})
+    assert result["isError"], result
+    message = "".join(block.get("text", "") for block in result["content"])
+    assert "turned off" in message.lower()
+    assert "MCP_WRITES_ENABLED" in message
+    # Reads keep working.
+    assert not mcp("get_rules").get("isError")
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+def test_set_rules_writes_disabled_does_not_touch_other_tools(mcp, monkeypatch):
+    """Reads still work and set_rules refuses before any DB write happens."""
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(settings, "mcp_writes_enabled", False)
+    for read_only in ("get_positions", "get_open_options", "get_cash", "get_rules"):
+        assert not mcp(read_only).get("isError"), read_only
+
+
+@pytest.mark.integration
+def test_write_scope_denial_logs_an_audit_event(mcp, caplog):
+    caplog.set_level(logging.WARNING)
+    read_token = h.issue(mcp.sessions, scope="regress:read").access_token
+    _call_with_token(
+        mcp.client,
+        read_token,
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": 2.0},
+    )
+    (record,) = [
+        r for r in caplog.records if getattr(r, "event", "") == "mcp.write_scope_denied"
+    ]
+    assert record.tool == "set_rules"
+    assert record.required_scope == "rules:write"
+    assert record.reason == "missing_scope"
+    assert record.outcome == "failed"
+
+
+@pytest.mark.integration
+def test_tools_list_works_with_a_read_only_token(mcp):
+    """Discovery is still allowed on a read-only token (the write refusal is per-call)."""
+    read_token = h.issue(mcp.sessions, scope="regress:read").access_token
+    response = h.rpc(mcp.client, "tools/list", token=read_token)
+    assert response.status_code == 200
+    names = {tool["name"] for tool in response.json()["result"]["tools"]}
+    assert "set_rules" in names
 
 
 # --- get_connection_status + embedded schwab_connection block ---
