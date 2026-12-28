@@ -561,7 +561,7 @@ def test_metadata_advertises_every_supported_scope(mcp):
     scopes = set(server["scopes_supported"])
     assert {"regress:read", "rules:write", "watchlist:write", "offline_access"} <= scopes
     resource = client.get("/.well-known/oauth-protected-resource").json()
-    assert "rules:write" in resource["scopes_supported"]
+    assert {"rules:write", "watchlist:write"} <= set(resource["scopes_supported"])
 
 
 @pytest.mark.integration
@@ -654,8 +654,8 @@ def test_unknown_scope_still_rejected(mcp):
 
 
 @pytest.mark.integration
-def test_watchlist_write_scope_is_registered_for_future_tools(mcp):
-    """``watchlist:write`` is a valid request and gets the same opt-in checkbox."""
+def test_consent_shows_watchlist_write_as_unchecked_checkbox(mcp):
+    """``watchlist:write`` gets its own opt-in checkbox, separate from the rules one."""
     client, _ = mcp
     client_id = h.register(client).json()["client_id"]
     page = h.github_callback(
@@ -666,3 +666,39 @@ def test_watchlist_write_scope_is_registered_for_future_tools(mcp):
     )
     assert 'value="watchlist:write"' in page.text
     assert "Change the Regress watchlist" in page.text
+    checkbox_html = page.text.split('value="watchlist:write"', 1)[0].rsplit("<input", 1)[1]
+    assert "checked" not in checkbox_html
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "ticked, other",
+    [("watchlist:write", "rules:write"), ("rules:write", "watchlist:write")],
+)
+def test_ticking_one_write_box_does_not_grant_the_other(mcp, ticked, other):
+    client, _ = mcp
+    client_id = h.register(client).json()["client_id"]
+    page = h.github_callback(
+        client,
+        h.authorize(client, client_id, scope="regress:read rules:write watchlist:write"),
+    )
+    approved = h.approve(client, page, grant_scope=[ticked])
+    code = h.query_of(approved)["code"]
+    granted = h.exchange(client, client_id, code).json()["scope"].split()
+    assert ticked in granted
+    assert other not in granted
+
+
+@pytest.mark.integration
+def test_watchlist_scope_from_sign_in_works_on_the_tool_and_survives_refresh(mcp):
+    """Consent through to the tool call: the ticked scope is what the gate reads."""
+    client, sessions = mcp
+    h.seed(sessions)
+    client_id, tokens = _tokens_for(client, sessions, "regress:read watchlist:write")
+    refreshed = h.refresh(client, client_id, tokens["refresh_token"]).json()
+    assert "watchlist:write" in refreshed["scope"].split()
+    result = h.call_tool(
+        client, refreshed["access_token"], "remove_from_watchlist", ticker="F"
+    )
+    assert not result.get("isError"), result
+    assert result["structuredContent"]["count"] == 1

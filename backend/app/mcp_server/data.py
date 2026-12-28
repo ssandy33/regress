@@ -1,9 +1,11 @@
 """Builds each MCP tool's response from the app's existing services (#480).
 
-Most functions take a read-only session and only read. ``set_rules`` is the
-one deliberate exception: it takes a writable session and persists edits to
-the ``rules_config`` app_settings row through the same Pydantic validation
-and persistence path the web Settings page uses.
+Most functions take a read-only session and only read. There are two
+deliberate exceptions: ``set_rules`` takes a writable session and persists
+edits to the ``rules_config`` app_settings row through the same Pydantic
+validation and persistence path the web Settings page uses, and the watchlist
+add / remove tools take a writable session and mutate the single ``watchlist``
+table through the same persistence path the web UI uses.
 """
 
 import logging
@@ -43,8 +45,10 @@ from app.mcp_server.schemas import (
     TradeHistoryResponse,
     TradeItem,
     TradeStatus,
+    WatchlistItem,
+    WatchlistResponse,
 )
-from app.models.database import AppSetting, Position, Trade
+from app.models.database import AppSetting, Position, Trade, WatchlistTicker
 from app.models.schemas import OptionScanRequest
 from app.routers.options import _resolve_scan_rules
 from app.services import journal
@@ -70,15 +74,19 @@ from app.services.rules_config import (
     RulesConfig,
     load_rules_config,
 )
-from app.services.watchlist import list_watchlist
+from app.services.schwab_client import SchwabClientError
+from app.services.watchlist import add_ticker, list_watchlist, normalize_ticker, remove_ticker
 
 from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
 
 JOURNAL = "Regress journal"
+WATCHLIST_SOURCE = "Regress watchlist"
 MAX_TRADES = 500
 MAX_SCAN_TICKERS = 20
+# One watchlist entry per scanned ticker, so the cap matches the scan cap.
+MAX_WATCHLIST_TICKERS = MAX_SCAN_TICKERS
 SCAN_WORKERS = 4
 _TICKER_RE = re.compile(r"[A-Z][A-Z0-9./-]{0,9}")
 
@@ -850,6 +858,109 @@ def get_rules(db: Session) -> RulesResponse:
         built_in_scan_checks=_BUILT_IN_SCAN_CHECKS,
         null_reasons=reasons,
     )
+
+
+# --- Watchlist tools ---
+
+
+def _watchlist_response(db: Session) -> WatchlistResponse:
+    rows = (
+        db.query(WatchlistTicker)
+        .order_by(WatchlistTicker.added_at, WatchlistTicker.ticker)
+        .all()
+    )
+    tickers = [WatchlistItem(ticker=row.ticker, added_at=row.added_at) for row in rows]
+    return WatchlistResponse(
+        as_of=_now(),
+        source=WATCHLIST_SOURCE,
+        count=len(tickers),
+        max_tickers=MAX_WATCHLIST_TICKERS,
+        tickers=tickers,
+    )
+
+
+def get_watchlist(db: Session) -> WatchlistResponse:
+    return _watchlist_response(db)
+
+
+def _clean_watchlist_ticker(raw: str) -> str:
+    ticker = normalize_ticker(raw)
+    if not ticker:
+        raise InvalidInputError("Give a ticker.")
+    if not _TICKER_RE.fullmatch(ticker):
+        raise InvalidInputError(f"{ticker} is not a valid ticker symbol.")
+    return ticker
+
+
+def _validate_optionable(db: Session, ticker: str) -> None:
+    """Confirm Schwab lists an option chain for ``ticker``. Raises on refusal."""
+    client, reason = get_readonly_client(db)
+    if client is None:
+        raise InvalidInputError(
+            reason
+            or "schwab_unavailable: Schwab market data is not available. "
+            "Reconnect Schwab in Regress settings and try again."
+        )
+    if not isinstance(client, ReadOnlySchwabClient):
+        # QA stub feed. It has no universe of optionable symbols, so do not
+        # second-guess the caller: any syntactically valid ticker is accepted.
+        return
+    try:
+        chain = client.get_option_chain(ticker, contract_type="ALL")
+    except SchwabClientError:
+        raise InvalidInputError(
+            f"{ticker} is not a tradable optionable symbol on Schwab."
+        ) from None
+    except Exception as exc:  # noqa: BLE001 — a transient failure is not a refusal.
+        logger.warning(
+            "mcp.watchlist_validate",
+            extra={
+                "event": "mcp.watchlist_validate",
+                "outcome": "failed",
+                "error_class": type(exc).__name__,
+            },
+        )
+        raise InvalidInputError(
+            "Could not validate the ticker with Schwab right now. Try again later."
+        ) from None
+    if not (chain.get("callExpDateMap") or chain.get("putExpDateMap")):
+        raise InvalidInputError(
+            f"{ticker} has no option chain on Schwab, so it is not optionable."
+        )
+
+
+def add_to_watchlist(db: Session, raw_ticker: str) -> WatchlistResponse:
+    """Normalize, validate, and add ``raw_ticker`` to the watchlist.
+
+    Reuses the same persistence path as the web UI (:func:`add_ticker`) so
+    the watchlist row the MCP tool writes is identical to one the UI writes.
+    """
+    ticker = _clean_watchlist_ticker(raw_ticker)
+    current = list_watchlist(db)
+    if ticker in current:
+        raise InvalidInputError(f"{ticker} is already on the watchlist.")
+    if len(current) >= MAX_WATCHLIST_TICKERS:
+        raise InvalidInputError(
+            f"The watchlist already has {MAX_WATCHLIST_TICKERS} tickers, "
+            "which is the scan cap. Remove one first."
+        )
+    _validate_optionable(db, ticker)
+    add_ticker(db, ticker)
+    return _watchlist_response(db)
+
+
+def remove_from_watchlist(db: Session, raw_ticker: str) -> WatchlistResponse:
+    """Normalize and remove ``raw_ticker`` from the watchlist.
+
+    Reuses the same persistence path as the web UI (:func:`remove_ticker`).
+    Only the ``watchlist`` row is touched; positions, trades and journal
+    entries for that ticker are never read or changed.
+    """
+    ticker = _clean_watchlist_ticker(raw_ticker)
+    if ticker not in list_watchlist(db):
+        raise InvalidInputError(f"{ticker} is not on the watchlist.")
+    remove_ticker(db, ticker)
+    return _watchlist_response(db)
 
 
 # --- set_rules ---

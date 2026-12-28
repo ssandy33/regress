@@ -464,7 +464,7 @@ async def github_callback(request: Request) -> Response:
         )
         write_section = (
             "<p><strong>Also requested:</strong> extra permission to change "
-            "your saved settings. These are off by default — tick only the "
+            "what is saved in Regress. These are off by default — tick only the "
             "ones you want to grant.</p>"
             f'<div class="write-scopes">{checkboxes}</div>'
         )
@@ -472,7 +472,8 @@ async def github_callback(request: Request) -> Response:
     return _page(
         "Connect to Regress?",
         f"<p><strong>{html.escape(sign_in.client_name)}</strong> wants read-only access to your "
-        "positions, open options, cash, trade history, option scans and trading rules.</p>"
+        "positions, open options, cash, trade history, option scans, trading rules, watchlist "
+        "and Schwab sign-in status.</p>"
         f"<p>Signed in to GitHub as <strong>{html.escape(login)}</strong>. Approving sends you to "
         f"<strong>{html.escape(target.netloc)}</strong>.</p>"
         "<p>Only approve this if you just started this connection yourself.</p>"
