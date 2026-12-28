@@ -75,6 +75,7 @@ from app.services.rules_config import (
     load_rules_config,
 )
 from app.services.schwab_client import SchwabClientError
+from app.services.schwab_connection import read_connection_facts
 from app.services.watchlist import add_ticker, list_watchlist, normalize_ticker, remove_ticker
 
 from pydantic import ValidationError
@@ -117,26 +118,6 @@ def _reconnect_url() -> str:
     return f"{base}{_SETTINGS_PATH}" if base else _SETTINGS_PATH
 
 
-def _read_setting(db: Session, key: str) -> str | None:
-    entry = db.query(AppSetting).filter(AppSetting.key == key).first()
-    return entry.value if entry and entry.value else None
-
-
-def _schwab_connection_facts(db: Session) -> dict:
-    """Pull the raw refresh-token timestamps once; shared by every caller.
-
-    Reads through the tool's read-only session rather than opening a fresh
-    SessionLocal, so these fields never trigger the writeable engine.
-    """
-    return {
-        # Match SchwabTokenManager.is_configured(): the access token is the
-        # canonical "Schwab has been set up" flag.
-        "configured": bool(_read_setting(db, "schwab_access_token")),
-        "issued_at": _read_setting(db, "schwab_refresh_token_issued_at"),
-        "expires_at": _read_setting(db, "schwab_refresh_token_expires"),
-    }
-
-
 def _schwab_status(expires_at: datetime | None) -> SchwabConnectionState:
     """Map an expiry to the four-state status enum (connected branch)."""
     if expires_at is None:
@@ -161,7 +142,7 @@ def _parse_iso(value: str | None) -> datetime | None:
 
 def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
     """The compact block embedded in get_cash and get_positions."""
-    facts = _schwab_connection_facts(db)
+    facts = read_connection_facts(db)
     if not facts["configured"]:
         return SchwabConnectionSummary(
             status="not_connected",
@@ -185,7 +166,7 @@ def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
 
 
 def get_connection_status(db: Session) -> ConnectionStatusResponse:
-    facts = _schwab_connection_facts(db)
+    facts = read_connection_facts(db)
     reconnect = _reconnect_url()
     if not facts["configured"]:
         not_connected_reason = "not_connected: Schwab has not been set up in Regress."
