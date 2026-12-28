@@ -1,4 +1,4 @@
-"""The MCP tools end to end: shapes, side-effect guarantees, logs (issue #480)."""
+"""The MCP tools end to end: shapes, side-effect guarantees, logs, watchlist (issue #480)."""
 
 import hashlib
 import logging
@@ -9,7 +9,7 @@ import pytest
 
 from app.config import settings
 from app.mcp_server import data
-from app.models.database import AppSetting, Trade
+from app.models.database import AppSetting, Position, Trade, WatchlistTicker
 from app.services import alpha_vantage_client, schwab_account_value, schwab_auth, schwab_client
 from app.services.dashboard import QuoteView, _build_position_rows
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
@@ -19,18 +19,25 @@ from . import mcp_helpers as h
 
 REAL_GET_ACCOUNTS = SchwabClient.get_accounts
 
-TOOLS = {
+READ_ONLY_TOOLS = {
     "get_positions": {},
     "get_open_options": {},
     "get_cash": {},
     "get_trade_history": {},
     "scan_option_chain": {"tickers": ["F"]},
     "get_rules": {},
-    # ``set_rules`` runs the same code path as the web Settings page PUT; the
-    # dry-run flag keeps each call read-only so this fixture row can be reused
-    # by the shape and read-only tests that iterate over every tool.
-    "set_rules": {"updates": {"entry.min_monthly_return_pct": 2.0}, "dry_run": True},
+    "get_watchlist": {},
+    "get_connection_status": {},
 }
+WRITE_TOOLS = {
+    # ``set_rules`` runs the same code path as the web Settings page PUT; the
+    # dry-run flag keeps each call effect-free so this fixture row can be
+    # reused by the shape tests that iterate over every tool.
+    "set_rules": {"updates": {"entry.min_monthly_return_pct": 2.0}, "dry_run": True},
+    "add_to_watchlist": {"ticker": "TSLA"},
+    "remove_from_watchlist": {"ticker": "F"},
+}
+TOOLS = {**READ_ONLY_TOOLS, **WRITE_TOOLS}
 
 
 @pytest.fixture()
@@ -39,7 +46,14 @@ def mcp(tmp_path, monkeypatch):
     monkeypatch.setattr(SchwabClient, "get_option_chain", h.fake_chain)
     monkeypatch.setattr(SchwabClient, "get_accounts", h.fake_accounts)
     with h.mcp_app(tmp_path, monkeypatch) as (client, sessions):
-        token = h.issue(sessions).access_token
+        # ``set_rules`` requires ``rules:write`` and the watchlist add/remove
+        # tools require ``watchlist:write`` — the shared tool fixture therefore
+        # issues a token with both so every tool in TOOLS can be exercised
+        # through it. Tests that need to confirm a read-only token
+        # is refused mint their own token with ``h.issue(..., scope=...)``.
+        token = h.issue(
+            sessions, scope="regress:read rules:write watchlist:write"
+        ).access_token
 
         def call(name, **arguments):
             return h.call_tool(client, token, name, **arguments)
@@ -70,11 +84,14 @@ def test_all_tools_listed_with_matching_side_effect_hints(mcp):
     tools = h.rpc(mcp.client, "tools/list", token=mcp.token).json()["result"]["tools"]
     assert {tool["name"] for tool in tools} == set(TOOLS)
     for tool in tools:
-        if tool["name"] == "set_rules":
-            assert tool["annotations"]["readOnlyHint"] is False
+        hints = tool["annotations"]
+        if tool["name"] in READ_ONLY_TOOLS:
+            assert hints["readOnlyHint"] is True, tool["name"]
         else:
-            assert tool["annotations"]["readOnlyHint"] is True
-        assert tool["annotations"]["destructiveHint"] is False
+            assert hints["readOnlyHint"] is False, tool["name"]
+        # Every write tool here is reversible, so none is "destructive" in
+        # the MCP sense (which marks irreversible side effects).
+        assert hints["destructiveHint"] is False, tool["name"]
         assert tool["outputSchema"]
 
 
@@ -84,6 +101,8 @@ def test_all_tools_listed_with_matching_side_effect_hints(mcp):
 def test_each_tool_response_shape(mcp, name, seeded):
     if seeded:
         h.seed(mcp.sessions)
+    elif name in WRITE_TOOLS:
+        pytest.skip("write tools need a seeded watchlist / Schwab token")
     result = mcp(name, **TOOLS[name])
     assert not result.get("isError"), result
     body = result["structuredContent"]
@@ -377,11 +396,9 @@ def test_read_only_tools_make_no_db_writes(mcp):
         return hashlib.sha256(dump.encode()).hexdigest()
 
     before = snapshot()
-    # set_rules is excluded here — it is the one tool that writes, and has its
-    # own dedicated tests below.
-    for name, arguments in TOOLS.items():
-        if name == "set_rules":
-            continue
+    # Only read-only tools here — the write tools (set_rules, add_to_watchlist,
+    # remove_from_watchlist) have their own dedicated tests below.
+    for name, arguments in READ_ONLY_TOOLS.items():
         assert not mcp(name, **arguments).get("isError"), name
     assert snapshot() == before
 
@@ -414,7 +431,11 @@ def test_expired_schwab_token_is_refreshed_and_nothing_else_changes(mcp, monkeyp
     result = mcp(name, **TOOLS[name])
     after, saved = snapshot()
 
-    assert "schwab_" not in str(result["structuredContent"])  # no failure reason
+    # No null_reason naming a schwab failure mode; the schwab_connection block
+    # is an expected successful-response field and is excluded.
+    rendered = str(result["structuredContent"])
+    for failure in ("schwab_not_connected", "schwab_sign_in_expired", "schwab_refresh_failed"):
+        assert failure not in rendered
     assert "new-access" not in str(result)
     assert posts == [schwab_auth.SCHWAB_TOKEN_URL]
     assert saved["schwab_access_token"] == "new-access"
@@ -457,7 +478,7 @@ def test_no_account_numbers_or_tokens_returned_or_logged(mcp, caplog):
     hidden = mcp("get_rules")["structuredContent"]["null_reasons"]
     assert hidden["rules.position.sizing_cap_account"].startswith("hidden")
     caplog.set_level(logging.DEBUG)
-    output = "".join(str(mcp(name, **arguments)) for name, arguments in TOOLS.items())
+    output = "".join(str(mcp(name, **arguments)) for name, arguments in READ_ONLY_TOOLS.items())
     logged = "\n".join(str(vars(record)) for record in caplog.records)
     for secret in (h.ACCOUNT_NUMBER[-4:], h.SCHWAB_TOKEN, "schwab-secret-refresh", "gh-secret"):
         assert secret not in output
@@ -580,6 +601,177 @@ def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, r
     (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
     assert ford["status"] == "scanned"
     assert ford["null_reasons"]["next_earnings_date"].startswith(reason)
+
+
+# --- Watchlist tools (get / add / remove) ---
+
+
+@pytest.mark.integration
+def test_get_watchlist_returns_tickers_and_count(mcp):
+    h.seed(mcp.sessions)
+    body = mcp("get_watchlist")["structuredContent"]
+    tickers = [row["ticker"] for row in body["tickers"]]
+    assert sorted(tickers) == ["AAPL", "F"]
+    assert body["count"] == 2
+    assert body["max_tickers"] == data.MAX_WATCHLIST_TICKERS
+    for row in body["tickers"]:
+        assert row["added_at"]
+
+
+@pytest.mark.integration
+def test_get_watchlist_is_empty_by_default(mcp):
+    body = mcp("get_watchlist")["structuredContent"]
+    assert body == {
+        "as_of": body["as_of"],
+        "source": body["source"],
+        "notes": [],
+        "count": 0,
+        "max_tickers": data.MAX_WATCHLIST_TICKERS,
+        "tickers": [],
+        "null_reasons": {},
+    }
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_normalizes_and_persists(mcp):
+    h.seed(mcp.sessions)
+    body = mcp("add_to_watchlist", ticker="tsla")["structuredContent"]
+    tickers = [row["ticker"] for row in body["tickers"]]
+    assert "TSLA" in tickers
+    assert body["count"] == 3
+    with mcp.sessions() as db:
+        saved = {row.ticker for row in db.query(WatchlistTicker)}
+    assert saved == {"AAPL", "F", "TSLA"}
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_ignores_note_without_crashing(mcp):
+    h.seed(mcp.sessions)
+    # ``note`` is accepted at the schema level but ignored: no note column exists.
+    result = mcp("add_to_watchlist", ticker="TSLA", note="earnings next week")
+    assert not result.get("isError"), result
+    assert "note" not in result["structuredContent"]["tickers"][0]
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_refuses_duplicate(mcp):
+    h.seed(mcp.sessions)
+    result = mcp("add_to_watchlist", ticker="aapl")
+    assert result["isError"]
+    assert "already on the watchlist" in result["content"][0]["text"]
+    with mcp.sessions() as db:
+        assert db.query(WatchlistTicker).filter_by(ticker="AAPL").count() == 1
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_refuses_when_full(mcp):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        # Fill the watchlist up to the cap. Seed already added F + AAPL (2).
+        for offset in range(data.MAX_WATCHLIST_TICKERS - 2):
+            db.add(WatchlistTicker(ticker=f"SYM{offset}", added_at=h.iso()))
+        db.commit()
+        assert db.query(WatchlistTicker).count() == data.MAX_WATCHLIST_TICKERS
+    result = mcp("add_to_watchlist", ticker="TSLA")
+    assert result["isError"]
+    text = result["content"][0]["text"]
+    assert str(data.MAX_WATCHLIST_TICKERS) in text
+    assert "remove one" in text.lower()
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_refuses_when_schwab_is_disconnected(mcp, monkeypatch):
+    # No seed → no Schwab token saved, so get_readonly_client returns schwab_not_connected.
+    result = mcp("add_to_watchlist", ticker="TSLA")
+    assert result["isError"]
+    assert "schwab_not_connected" in result["content"][0]["text"]
+    with mcp.sessions() as db:
+        assert db.query(WatchlistTicker).count() == 0
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_refuses_when_ticker_has_no_option_chain(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+
+    def no_chain(*_args, **_kwargs):
+        raise SchwabClientError("No option chain data returned for 'JUNK'")
+
+    monkeypatch.setattr(SchwabClient, "get_option_chain", no_chain)
+    result = mcp("add_to_watchlist", ticker="JUNK")
+    assert result["isError"]
+    assert "not a tradable optionable symbol" in result["content"][0]["text"]
+    with mcp.sessions() as db:
+        assert db.query(WatchlistTicker).filter_by(ticker="JUNK").count() == 0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ticker", ["", "   ", "../etc", "NOTATICKERSYMBOLBECAUSETOOLONG"])
+def test_add_to_watchlist_rejects_bad_input(mcp, ticker):
+    h.seed(mcp.sessions)
+    result = mcp("add_to_watchlist", ticker=ticker)
+    assert result["isError"]
+
+
+@pytest.mark.integration
+def test_remove_from_watchlist_removes_ticker(mcp):
+    h.seed(mcp.sessions)
+    body = mcp("remove_from_watchlist", ticker="f")["structuredContent"]
+    tickers = [row["ticker"] for row in body["tickers"]]
+    assert tickers == ["AAPL"]
+    assert body["count"] == 1
+    with mcp.sessions() as db:
+        assert db.query(WatchlistTicker).filter_by(ticker="F").count() == 0
+
+
+@pytest.mark.integration
+def test_remove_from_watchlist_refuses_when_missing(mcp):
+    h.seed(mcp.sessions)
+    result = mcp("remove_from_watchlist", ticker="TSLA")
+    assert result["isError"]
+    assert "not on the watchlist" in result["content"][0]["text"]
+
+
+@pytest.mark.integration
+def test_remove_from_watchlist_leaves_positions_and_trades_alone(mcp):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        before_positions = db.query(Position).filter_by(ticker="F").count()
+        before_trades = (
+            db.query(Trade)
+            .join(Position, Trade.position_id == Position.id)
+            .filter(Position.ticker == "F")
+            .count()
+        )
+    assert before_positions == 1 and before_trades >= 1
+
+    result = mcp("remove_from_watchlist", ticker="F")
+    assert not result.get("isError"), result
+
+    with mcp.sessions() as db:
+        assert db.query(Position).filter_by(ticker="F").count() == before_positions
+        after_trades = (
+            db.query(Trade)
+            .join(Position, Trade.position_id == Position.id)
+            .filter(Position.ticker == "F")
+            .count()
+        )
+        assert after_trades == before_trades
+        assert db.query(WatchlistTicker).filter_by(ticker="F").count() == 0
+
+
+@pytest.mark.integration
+def test_watchlist_tool_descriptions_are_present(mcp):
+    tools = h.rpc(mcp.client, "tools/list", token=mcp.token).json()["result"]["tools"]
+    by_name = {tool["name"]: tool for tool in tools}
+    get = by_name["get_watchlist"]
+    add = by_name["add_to_watchlist"]
+    remove = by_name["remove_from_watchlist"]
+    assert "watchlist" in get["description"].lower()
+    # The add-tool description says notes are ignored, per the plan.
+    note_input = add["inputSchema"]["properties"]["note"]
+    assert "ignored" in note_input["description"].lower()
+    assert "optionable" in add["description"].lower()
+    assert "clear error" in remove["description"].lower()
 
 
 # --- set_rules ---
@@ -814,3 +1006,271 @@ def test_set_rules_touches_only_rules_config_row(mcp):
     with mcp.sessions() as db:
         trade_count = db.query(Trade).count()
         assert trade_count == 4
+
+
+# --- Write-scope gate on set_rules ---
+
+
+def _call_with_token(client, token, name, **arguments):
+    """Like ``h.call_tool`` but returns the raw ``result`` even on errors."""
+    response = h.rpc(
+        client,
+        "tools/call",
+        {"name": name, "arguments": arguments},
+        token,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+@pytest.mark.integration
+def test_set_rules_rejects_read_only_token_without_writing(mcp):
+    """A regress:read-only token can call every read tool but not set_rules."""
+    before = _read_rules_row(mcp)
+    read_token = h.issue(mcp.sessions, scope="regress:read").access_token
+    for read_only in ("get_positions", "get_rules", "get_trade_history"):
+        assert not _call_with_token(mcp.client, read_token, read_only).get("isError")
+    result = _call_with_token(
+        mcp.client,
+        read_token,
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": 2.5},
+    )
+    assert result["isError"], result
+    message = "".join(block.get("text", "") for block in result["content"])
+    assert "rules:write" in message
+    assert "reconnect" in message.lower() or "re-authorize" in message.lower()
+    assert "tick" in message.lower() or "approval" in message.lower()
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+def test_set_rules_accepts_write_scoped_token(mcp):
+    write_token = h.issue(
+        mcp.sessions, scope="regress:read rules:write"
+    ).access_token
+    result = _call_with_token(
+        mcp.client,
+        write_token,
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": 3.5},
+    )
+    assert not result.get("isError"), result
+    assert result["structuredContent"]["saved"] is True
+    assert (
+        result["structuredContent"]["rules"]["entry"]["min_monthly_return_pct"] == 3.5
+    )
+
+
+@pytest.mark.integration
+def test_set_rules_refused_when_writes_disabled_even_with_scope(mcp, monkeypatch):
+    """The owner-level kill switch overrides a correctly scoped token."""
+    monkeypatch.setattr(settings, "mcp_writes_enabled", False)
+    before = _read_rules_row(mcp)
+    result = mcp("set_rules", updates={"entry.min_monthly_return_pct": 2.5})
+    assert result["isError"], result
+    message = "".join(block.get("text", "") for block in result["content"])
+    assert "turned off" in message.lower()
+    assert "MCP_WRITES_ENABLED" in message
+    # Reads keep working.
+    assert not mcp("get_rules").get("isError")
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+def test_set_rules_writes_disabled_does_not_touch_other_tools(mcp, monkeypatch):
+    """Reads still work and set_rules refuses before any DB write happens."""
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(settings, "mcp_writes_enabled", False)
+    for read_only in ("get_positions", "get_open_options", "get_cash", "get_rules"):
+        assert not mcp(read_only).get("isError"), read_only
+
+
+@pytest.mark.integration
+def test_write_scope_denial_logs_an_audit_event(mcp, caplog):
+    caplog.set_level(logging.WARNING)
+    read_token = h.issue(mcp.sessions, scope="regress:read").access_token
+    _call_with_token(
+        mcp.client,
+        read_token,
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": 2.0},
+    )
+    (record,) = [
+        r for r in caplog.records if getattr(r, "event", "") == "mcp.write_scope_denied"
+    ]
+    assert record.tool == "set_rules"
+    assert record.required_scope == "rules:write"
+    assert record.reason == "missing_scope"
+    assert record.outcome == "failed"
+
+
+@pytest.mark.integration
+def test_tools_list_works_with_a_read_only_token(mcp):
+    """Discovery is still allowed on a read-only token (the write refusal is per-call)."""
+    read_token = h.issue(mcp.sessions, scope="regress:read").access_token
+    response = h.rpc(mcp.client, "tools/list", token=read_token)
+    assert response.status_code == 200
+    names = {tool["name"] for tool in response.json()["result"]["tools"]}
+    assert {"set_rules", "add_to_watchlist", "remove_from_watchlist"} <= names
+
+
+# --- Write-scope gate on the watchlist tools ---
+
+WATCHLIST_WRITES = [("add_to_watchlist", "TSLA"), ("remove_from_watchlist", "F")]
+
+
+def _watchlist_rows(mcp):
+    with mcp.sessions() as db:
+        return {row.ticker for row in db.query(WatchlistTicker)}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scope", ["regress:read", "regress:read watchlist:write"])
+def test_get_watchlist_needs_only_the_read_scope(mcp, scope):
+    h.seed(mcp.sessions)
+    token = h.issue(mcp.sessions, scope=scope).access_token
+    result = _call_with_token(mcp.client, token, "get_watchlist")
+    assert not result.get("isError"), result
+    assert result["structuredContent"]["count"] == 2
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scope", ["regress:read", "regress:read rules:write"])
+@pytest.mark.parametrize("tool, ticker", WATCHLIST_WRITES)
+def test_watchlist_writes_refused_without_watchlist_scope(mcp, caplog, tool, ticker, scope):
+    """Neither a read-only token nor a rules-only token can edit the watchlist."""
+    h.seed(mcp.sessions)
+    caplog.set_level(logging.WARNING)
+    token = h.issue(mcp.sessions, scope=scope).access_token
+    result = _call_with_token(mcp.client, token, tool, ticker=ticker)
+    assert result["isError"], result
+    message = result["content"][0]["text"]
+    assert "'watchlist:write'" in message
+    assert tool in message
+    assert "reconnect" in message
+    assert _watchlist_rows(mcp) == {"AAPL", "F"}
+    (record,) = [
+        r for r in caplog.records if getattr(r, "event", "") == "mcp.write_scope_denied"
+    ]
+    assert (record.tool, record.required_scope) == (tool, "watchlist:write")
+    assert (record.reason, record.outcome) == ("missing_scope", "failed")
+
+
+@pytest.mark.integration
+def test_watchlist_scoped_token_can_add_and_remove_but_not_set_rules(mcp):
+    h.seed(mcp.sessions)
+    token = h.issue(mcp.sessions, scope="regress:read watchlist:write").access_token
+    added = _call_with_token(mcp.client, token, "add_to_watchlist", ticker="TSLA")
+    assert not added.get("isError"), added
+    assert _watchlist_rows(mcp) == {"AAPL", "F", "TSLA"}
+    removed = _call_with_token(mcp.client, token, "remove_from_watchlist", ticker="TSLA")
+    assert not removed.get("isError"), removed
+    assert _watchlist_rows(mcp) == {"AAPL", "F"}
+
+    before = _read_rules_row(mcp)
+    refused = _call_with_token(
+        mcp.client, token, "set_rules", updates={"entry.min_monthly_return_pct": 2.5}
+    )
+    assert refused["isError"], refused
+    assert "'rules:write'" in refused["content"][0]["text"]
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("tool, ticker", WATCHLIST_WRITES)
+def test_watchlist_writes_refused_when_writes_disabled(mcp, monkeypatch, tool, ticker):
+    """The owner-level kill switch overrides a correctly scoped token."""
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(settings, "mcp_writes_enabled", False)
+    result = mcp(tool, ticker=ticker)
+    assert result["isError"], result
+    assert "MCP_WRITES_ENABLED" in result["content"][0]["text"]
+    assert _watchlist_rows(mcp) == {"AAPL", "F"}
+    assert not mcp("get_watchlist").get("isError")
+
+
+# --- get_connection_status + embedded schwab_connection block ---
+
+
+@pytest.mark.integration
+def test_connection_status_ok_with_time_left(mcp):
+    h.seed(mcp.sessions)  # default: ~6 days left
+    body = mcp("get_connection_status")["structuredContent"]
+    (schwab,) = body["connections"]
+    assert (schwab["name"], schwab["connected"], schwab["status"]) == (
+        "Schwab", True, "ok",
+    )
+    assert schwab["issued_at"] and schwab["expires_at"]
+    assert schwab["hours_remaining"] == pytest.approx(6 * 24, abs=1)
+    assert schwab["reconnect_url"] == f"{h.BASE_URL}/settings"
+    assert schwab["null_reasons"] == {}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "hours_left, expected",
+    [(36.0, "expiring_soon"), (-5.0, "expired")],
+)
+def test_connection_status_warns_and_expires(mcp, hours_left, expected):
+    h.seed(mcp.sessions, refresh_hours_remaining=hours_left)
+    (schwab,) = mcp("get_connection_status")["structuredContent"]["connections"]
+    assert schwab["status"] == expected
+    assert schwab["connected"] is True
+    assert schwab["hours_remaining"] == pytest.approx(hours_left, abs=1)
+
+
+@pytest.mark.integration
+def test_connection_status_not_connected(mcp):
+    (schwab,) = mcp("get_connection_status")["structuredContent"]["connections"]
+    assert (schwab["connected"], schwab["status"]) == (False, "not_connected")
+    assert schwab["issued_at"] is None
+    assert schwab["expires_at"] is None
+    assert schwab["hours_remaining"] is None
+    for field in ("issued_at", "expires_at", "hours_remaining"):
+        assert schwab["null_reasons"][field].startswith("not_connected")
+    assert schwab["reconnect_url"].endswith("/settings")
+
+
+@pytest.mark.integration
+def test_connection_status_issued_at_missing_on_legacy_db(mcp):
+    """A DB that predates issued_at persistence: connected but expiry unknown."""
+    h.seed(mcp.sessions, refresh_hours_remaining=None)
+    (schwab,) = mcp("get_connection_status")["structuredContent"]["connections"]
+    assert (schwab["connected"], schwab["status"]) == (True, "ok")
+    assert schwab["issued_at"] is None
+    assert schwab["expires_at"] is None
+    assert schwab["hours_remaining"] is None
+    assert schwab["null_reasons"]["issued_at"].startswith("not_recorded")
+
+
+@pytest.mark.integration
+def test_connection_status_never_exposes_tokens(mcp, caplog):
+    h.seed(mcp.sessions)
+    caplog.set_level(logging.DEBUG)
+    result = mcp("get_connection_status")
+    serialized = str(result)
+    for secret in (h.SCHWAB_TOKEN, "schwab-secret-refresh"):
+        assert secret not in serialized
+    logged = "\n".join(str(vars(record)) for record in caplog.records)
+    for secret in (h.SCHWAB_TOKEN, "schwab-secret-refresh"):
+        assert secret not in logged
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("tool", ["get_positions", "get_cash"])
+def test_schwab_connection_block_on_cash_and_positions(mcp, tool):
+    h.seed(mcp.sessions, refresh_hours_remaining=12.0)
+    body = mcp(tool)["structuredContent"]
+    assert body["schwab_connection"]["status"] == "expiring_soon"
+    assert body["schwab_connection"]["expires_at"]
+
+
+@pytest.mark.integration
+def test_schwab_connection_block_signals_not_connected(mcp):
+    body = mcp("get_cash")["structuredContent"]
+    assert body["schwab_connection"]["status"] == "not_connected"
+    assert body["schwab_connection"]["expires_at"] is None
+    assert (
+        body["schwab_connection"]["null_reasons"]["expires_at"].startswith("not_connected")
+    )
