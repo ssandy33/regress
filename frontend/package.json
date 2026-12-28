@@ -31,7 +31,7 @@
   },
   "devDependencies": {
     "openapi-typescript": "^7",
-    "@playwright/test": "^1.58.2",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4",
     "eslint": "^9",
     "eslint-config-next": "16.1.6",

@@ -14,6 +14,7 @@ from app.services.quote_freshness import PriceStatus
 from app.services.rules_config import RulesConfig
 
 TradeStatus = Literal["opened", "closed", "rolled", "assigned"]
+SchwabConnectionState = Literal["ok", "expiring_soon", "expired", "not_connected"]
 
 
 class WithReasons(BaseModel):
@@ -67,8 +68,35 @@ class PositionItem(WithPriceStatus):
     )
 
 
+class SchwabConnectionSummary(WithReasons):
+    """A compact Schwab-connection snapshot embedded in other responses.
+
+    The full picture (reconnect URL, hours remaining, issued_at) lives on
+    ``get_connection_status``; this block is here so a caller can see expiry
+    without an extra call.
+    """
+
+    status: SchwabConnectionState = Field(
+        description=(
+            "ok: more than 2 days left or expiry unknown. expiring_soon: 2 days or less. "
+            "expired: past expiry, reconnect in Regress settings. not_connected: never set up."
+        ),
+    )
+    expires_at: Optional[str] = Field(
+        default=None,
+        description="When the Schwab refresh token expires (UTC, ISO 8601).",
+    )
+
+
 class PositionsResponse(ToolResponse):
     positions: list[PositionItem]
+    schwab_connection: Optional[SchwabConnectionSummary] = Field(
+        default=None,
+        description=(
+            "Schwab refresh-token status. When status is expired or not_connected the caller "
+            "should surface the reconnect step; see get_connection_status for the full picture."
+        ),
+    )
 
 
 class OpenOptionItem(WithPriceStatus):
@@ -113,6 +141,13 @@ class CashResponse(ToolResponse):
     )
     total_free_cash: Optional[float] = Field(
         default=None, description="Total cash balance less cash securing puts."
+    )
+    schwab_connection: Optional[SchwabConnectionSummary] = Field(
+        default=None,
+        description=(
+            "Schwab refresh-token status. When status is expired or not_connected the caller "
+            "should surface the reconnect step; see get_connection_status for the full picture."
+        ),
     )
 
 
@@ -200,6 +235,43 @@ class ScanResponse(ToolResponse):
     results: list[ScanTickerResult]
 
 
+class SchwabConnection(WithReasons):
+    """Schwab connection status: what get_connection_status returns per connection."""
+
+    name: str = Field(description="A stable label, not an account number.")
+    connected: bool = Field(
+        description="True when Schwab tokens are stored; False means set up Schwab in Regress."
+    )
+    status: SchwabConnectionState = Field(
+        description=(
+            "ok: more than 2 days left or expiry unknown. expiring_soon: 2 days or less. "
+            "expired: past expiry, reconnect in Regress settings. not_connected: never set up."
+        ),
+    )
+    issued_at: Optional[str] = Field(
+        default=None,
+        description="When Schwab last issued the refresh token (UTC, ISO 8601).",
+    )
+    expires_at: Optional[str] = Field(
+        default=None,
+        description="When the refresh token expires, 7 days after issued_at (UTC, ISO 8601).",
+    )
+    hours_remaining: Optional[float] = Field(
+        default=None,
+        description="Hours until expires_at; negative when already expired.",
+    )
+    reconnect_url: str = Field(
+        description=(
+            "Absolute URL of the Regress settings page where the owner reconnects Schwab. "
+            "An MCP tool never reconnects on their behalf."
+        ),
+    )
+
+
+class ConnectionStatusResponse(ToolResponse):
+    connections: list[SchwabConnection]
+
+
 class RulesResponse(ToolResponse):
     rules: RulesConfig
     rules_not_applied: dict[str, str] = Field(
@@ -241,3 +313,16 @@ class SetRulesResponse(ToolResponse):
     rules: RulesConfig = Field(
         description="The full resulting rules, in the same shape as get_rules."
     )
+
+
+class WatchlistItem(BaseModel):
+    ticker: str
+    added_at: str = Field(description="When the ticker was added (UTC, ISO 8601).")
+
+
+class WatchlistResponse(ToolResponse):
+    count: int = Field(description="How many tickers the watchlist has now.")
+    max_tickers: int = Field(
+        description="The cap: the watchlist can hold this many tickers, no more."
+    )
+    tickers: list[WatchlistItem]
