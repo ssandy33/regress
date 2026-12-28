@@ -20,7 +20,7 @@ pytest-cov==6.0.0
 schemathesis>=4.0,<5
 scipy==1.14.1
 PyJWT==2.15.0
-cryptography==48.0.1
+cryptography==50.0.0
 PyYAML==6.0.2
 yfinance==0.2.50
 # NYSE holidays and early closes, for judging how old a quote is.
