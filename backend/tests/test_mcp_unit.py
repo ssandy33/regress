@@ -82,7 +82,7 @@ def test_trade_status(trade_type, closed_at, close_reason, expected):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_tools_declare_correct_mutation_annotations():
+async def test_tool_annotations_match_their_side_effects():
     tools = {tool.name: tool for tool in await build_server().list_tools()}
     read_only = {
         "get_positions",
@@ -93,13 +93,16 @@ async def test_tools_declare_correct_mutation_annotations():
         "get_rules",
         "get_watchlist",
     }
-    write = {"add_to_watchlist", "remove_from_watchlist"}
+    write = {"set_rules", "add_to_watchlist", "remove_from_watchlist"}
     assert set(tools) == read_only | write
     for name in read_only:
-        assert tools[name].annotations.readOnlyHint, name
-        assert tools[name].annotations.destructiveHint is False, name
+        assert tools[name].annotations.readOnlyHint is True, name
     for name in write:
         assert tools[name].annotations.readOnlyHint is False, name
+    # No tool may claim it is "destructive" — every write here is reversible
+    # (set_rules by applying the opposite update, add/remove_from_watchlist
+    # by its inverse), and the reads touch nothing.
+    assert not any(tool.annotations.destructiveHint for tool in tools.values())
 
 
 @pytest.mark.unit
@@ -269,3 +272,58 @@ async def test_fetch_github_login(monkeypatch, token_body, user_status, expected
         lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
     )
     assert await oauth._fetch_github_login("code") == expected
+
+
+# --- set_rules helpers ---
+
+
+@pytest.mark.unit
+def test_validate_updates_rejects_empty_payload():
+    with pytest.raises(data.InvalidInputError):
+        data._validate_updates_shape({})
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"": 1},
+        {"entry": 1},  # no field segment
+        {"nonsense.min_open_interest": 100},
+        {"universe.min_open_interest": None},  # not nullable
+        {"risk.loss_review_threshold_pct": None},  # not nullable
+    ],
+)
+def test_validate_updates_rejects_bad_shapes(updates):
+    with pytest.raises(data.InvalidInputError):
+        data._validate_updates_shape(updates)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "path",
+    [
+        "universe.min_iv_percentile",
+        "position.sizing_cap_account",
+        "position.max_open_positions",
+        "risk.hard_max_loss_pct",
+        "risk.max_consecutive_rolls",
+    ],
+)
+def test_validate_updates_accepts_null_on_optional_fields(path):
+    data._validate_updates_shape({path: None})
+
+
+@pytest.mark.unit
+def test_apply_update_sets_nested_leaf():
+    merged = {"entry": {"dte_range": {"min": 21, "max": 45}}}
+    data._apply_update(merged, "entry.dte_range.min", 28)
+    assert merged["entry"]["dte_range"]["min"] == 28
+
+
+@pytest.mark.unit
+def test_diff_rules_omits_schema_version():
+    old = {"schema_version": 1, "entry": {"min_monthly_return_pct": 1.0}}
+    new = {"schema_version": 2, "entry": {"min_monthly_return_pct": 2.0}}
+    changes = data._diff_rules(old, new)
+    assert [change.path for change in changes] == ["entry.min_monthly_return_pct"]

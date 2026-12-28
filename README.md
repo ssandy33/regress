@@ -448,11 +448,19 @@ Basic auth covers the whole site, so it also blocks the Claude connector below.
 
 ### Connect Claude
 
-Regress can act as a custom connector, so you can ask Claude about your
-positions, open options, cash, trade history, option scans and trading rules, and to
-read, add to or remove from your watchlist. It cannot place, change or cancel an order,
-or change your saved data beyond the watchlist. The one other thing it saves is a
+Regress can act as a custom connector, so you can ask Claude about your positions,
+open options, cash, trade history, option scans and trading rules, and to read, add
+to or remove from your watchlist. It can also edit your saved trading rules — the
+same set the web **Settings → Trading Rules** page edits, through the same validation.
+It cannot place, change or cancel an order, touch Schwab or change your journal or
+trade data. The one thing it saves outside the trading rules and the watchlist is a
 refreshed Schwab token, the same way the app does.
+
+The nine tools are `get_positions`, `get_open_options`, `get_cash`,
+`get_trade_history`, `scan_option_chain`, `get_rules` and `get_watchlist` (all
+read-only), `set_rules` (edits the saved trading rules only, supports `dry_run` for a
+validate-only preview), and `add_to_watchlist` / `remove_from_watchlist` (edit the
+watchlist row only; `add_to_watchlist` validates the ticker through Schwab).
 
 **Set it up once**
 

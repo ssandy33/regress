@@ -1,4 +1,4 @@
-"""The MCP tools end to end: shapes, read-only guarantees, logs, watchlist (issue #480)."""
+"""The MCP tools end to end: shapes, side-effect guarantees, logs, watchlist (issue #480)."""
 
 import hashlib
 import logging
@@ -29,6 +29,10 @@ READ_ONLY_TOOLS = {
     "get_watchlist": {},
 }
 WRITE_TOOLS = {
+    # ``set_rules`` runs the same code path as the web Settings page PUT; the
+    # dry-run flag keeps each call effect-free so this fixture row can be
+    # reused by the shape tests that iterate over every tool.
+    "set_rules": {"updates": {"entry.min_monthly_return_pct": 2.0}, "dry_run": True},
     "add_to_watchlist": {"ticker": "TSLA"},
     "remove_from_watchlist": {"ticker": "F"},
 }
@@ -68,16 +72,18 @@ def _nulls_without_reason(value, path="") -> list[str]:
 
 
 @pytest.mark.integration
-def test_all_tools_listed_with_correct_annotations(mcp):
+def test_all_tools_listed_with_matching_side_effect_hints(mcp):
     tools = h.rpc(mcp.client, "tools/list", token=mcp.token).json()["result"]["tools"]
     assert {tool["name"] for tool in tools} == set(TOOLS)
     for tool in tools:
         hints = tool["annotations"]
         if tool["name"] in READ_ONLY_TOOLS:
             assert hints["readOnlyHint"] is True, tool["name"]
-            assert hints["destructiveHint"] is False, tool["name"]
         else:
             assert hints["readOnlyHint"] is False, tool["name"]
+        # Every write tool here is reversible, so none is "destructive" in
+        # the MCP sense (which marks irreversible side effects).
+        assert hints["destructiveHint"] is False, tool["name"]
         assert tool["outputSchema"]
 
 
@@ -382,6 +388,8 @@ def test_read_only_tools_make_no_db_writes(mcp):
         return hashlib.sha256(dump.encode()).hexdigest()
 
     before = snapshot()
+    # Only read-only tools here — the write tools (set_rules, add_to_watchlist,
+    # remove_from_watchlist) have their own dedicated tests below.
     for name, arguments in READ_ONLY_TOOLS.items():
         assert not mcp(name, **arguments).get("isError"), name
     assert snapshot() == before
@@ -752,3 +760,237 @@ def test_watchlist_tool_descriptions_are_present(mcp):
     assert "ignored" in note_input["description"].lower()
     assert "optionable" in add["description"].lower()
     assert "clear error" in remove["description"].lower()
+
+
+# --- set_rules ---
+
+
+def _read_rules_row(mcp):
+    """Read the raw rules_config value off the test DB."""
+    with mcp.sessions() as db:
+        row = db.query(AppSetting).filter(AppSetting.key == "rules_config").first()
+        return row.value if row else None
+
+
+@pytest.mark.integration
+def test_set_rules_saves_a_partial_update_and_leaves_everything_else(mcp):
+    before = mcp("get_rules")["structuredContent"]["rules"]
+    result = mcp(
+        "set_rules",
+        updates={
+            "entry.min_monthly_return_pct": 2.5,
+            "universe.min_open_interest": 750,
+        },
+    )
+    body = result["structuredContent"]
+    assert body["saved"] is True
+    assert body["dry_run"] is False
+    changes = {change["path"]: (change["old_value"], change["new_value"]) for change in body["changes"]}
+    assert changes == {
+        "entry.min_monthly_return_pct": (before["entry"]["min_monthly_return_pct"], 2.5),
+        "universe.min_open_interest": (before["universe"]["min_open_interest"], 750),
+    }
+    rules = body["rules"]
+    assert rules["entry"]["min_monthly_return_pct"] == 2.5
+    assert rules["universe"]["min_open_interest"] == 750
+    # Nothing else moved.
+    assert rules["entry"]["dte_range"] == before["entry"]["dte_range"]
+    assert rules["management"] == before["management"]
+    assert rules["risk"] == before["risk"]
+
+    # And the next get_rules reflects the write.
+    after = mcp("get_rules")["structuredContent"]["rules"]
+    assert after == rules
+
+
+@pytest.mark.integration
+def test_set_rules_dry_run_validates_without_saving(mcp):
+    before = _read_rules_row(mcp)
+    result = mcp(
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": 4.0},
+        dry_run=True,
+    )
+    body = result["structuredContent"]
+    assert body["dry_run"] is True
+    assert body["saved"] is False
+    assert any(note.startswith("dry_run") for note in body["notes"])
+    assert body["rules"]["entry"]["min_monthly_return_pct"] == 4.0
+    assert body["changes"][0]["new_value"] == 4.0
+    # The DB row was not written.
+    assert _read_rules_row(mcp) == before
+    saved_rules = mcp("get_rules")["structuredContent"]["rules"]
+    assert saved_rules["entry"]["min_monthly_return_pct"] != 4.0
+
+
+@pytest.mark.integration
+def test_set_rules_accepts_nested_range_fields(mcp):
+    result = mcp("set_rules", updates={"entry.dte_range.min": 28})
+    body = result["structuredContent"]
+    assert body["saved"] is True
+    assert body["rules"]["entry"]["dte_range"]["min"] == 28
+    assert body["rules"]["entry"]["dte_range"]["max"] == 45
+    assert body["changes"] == [
+        {"path": "entry.dte_range.min", "old_value": 21, "new_value": 28}
+    ]
+
+
+@pytest.mark.integration
+def test_set_rules_turns_off_an_optional_limit_with_null(mcp):
+    _save_rules(mcp, '{"risk": {"hard_max_loss_pct": -40.0}}')
+    result = mcp("set_rules", updates={"risk.hard_max_loss_pct": None})
+    body = result["structuredContent"]
+    assert body["saved"] is True
+    assert body["rules"]["risk"]["hard_max_loss_pct"] is None
+    assert body["null_reasons"]["rules.risk.hard_max_loss_pct"].startswith("not_set")
+    assert body["changes"] == [
+        {"path": "risk.hard_max_loss_pct", "old_value": -40.0, "new_value": None}
+    ]
+
+
+@pytest.mark.integration
+def test_set_rules_no_change_returns_empty_diff_and_writes_nothing(mcp):
+    current = mcp("get_rules")["structuredContent"]["rules"]
+    before = _read_rules_row(mcp)
+    result = mcp(
+        "set_rules",
+        updates={"entry.min_monthly_return_pct": current["entry"]["min_monthly_return_pct"]},
+    )
+    body = result["structuredContent"]
+    assert body["saved"] is False
+    assert body["changes"] == []
+    assert any(note.startswith("no_change") for note in body["notes"])
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "updates",
+    [
+        # Required field cannot be nulled.
+        {"universe.min_open_interest": None},
+        # Delta outside the unit interval.
+        {"entry.delta_range_cc.max": 1.5},
+        # Inverted range.
+        {"entry.dte_range.min": 60, "entry.dte_range.max": 30},
+        # Negative loss threshold constraint (positive value is rejected).
+        {"risk.loss_review_threshold_pct": 15.0},
+        # Open-interest floor cannot be negative.
+        {"universe.min_open_interest": -1},
+    ],
+)
+def test_set_rules_rejects_invalid_values_and_writes_nothing(mcp, updates):
+    before = _read_rules_row(mcp)
+    result = mcp("set_rules", updates=updates)
+    assert result["isError"], result
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {},
+        {"schema_version": 999},
+        {"nonsense.min_open_interest": 100},
+        {"entry.unknown_field": 5},
+        {"": 1},
+    ],
+)
+def test_set_rules_rejects_bad_input_shape(mcp, updates):
+    before = _read_rules_row(mcp)
+    result = mcp("set_rules", updates=updates)
+    assert result["isError"]
+    assert _read_rules_row(mcp) == before
+
+
+@pytest.mark.integration
+def test_set_rules_restamps_schema_version_from_old_row(mcp):
+    # An old v1 row that the reader has to migrate first.
+    _save_rules(mcp, '{"position": {"sizing_cap_dollars": 5000}}')
+    result = mcp("set_rules", updates={"entry.earnings_buffer_days": 9})
+    body = result["structuredContent"]
+    assert body["saved"] is True
+    raw = _read_rules_row(mcp)
+    import json as _json
+    parsed = _json.loads(raw)
+    assert parsed["schema_version"] == 2
+    assert parsed["entry"]["earnings_buffer_days"] == 9
+
+
+@pytest.mark.integration
+def test_set_rules_masks_sizing_cap_account_in_response(mcp):
+    _save_rules(mcp, f'{{"position": {{"sizing_cap_account": "****{h.ACCOUNT_NUMBER[-4:]}"}}}}')
+    result = mcp("set_rules", updates={"entry.earnings_buffer_days": 11})
+    body = result["structuredContent"]
+    assert body["rules"]["position"]["sizing_cap_account"] is None
+    assert body["null_reasons"]["rules.position.sizing_cap_account"].startswith("hidden")
+    # The account tail is not leaked in the body text either.
+    assert h.ACCOUNT_NUMBER[-4:] not in str(body)
+
+
+@pytest.mark.integration
+def test_set_rules_persistence_matches_web_settings_put(mcp):
+    """The MCP tool writes the same JSON payload the web Settings PUT would."""
+    mcp("set_rules", updates={"entry.min_monthly_return_pct": 3.25})
+    # The row is one RulesConfig JSON document, same as PUT /api/settings/rules writes.
+    import json as _json
+    parsed = _json.loads(_read_rules_row(mcp))
+    assert set(parsed) == {
+        "schema_version", "universe", "entry", "position", "risk", "management",
+    }
+    assert parsed["entry"]["min_monthly_return_pct"] == 3.25
+
+
+@pytest.mark.integration
+def test_set_rules_logs_an_audit_event_with_only_paths(mcp, caplog):
+    caplog.set_level(logging.INFO)
+    mcp(
+        "set_rules",
+        updates={
+            "entry.min_monthly_return_pct": 2.5,
+            "risk.max_consecutive_rolls": 3,
+        },
+    )
+    audit = [r for r in caplog.records if getattr(r, "event", "") == "mcp.rules_updated"]
+    assert len(audit) == 1
+    record = audit[0]
+    assert record.tool == "set_rules"
+    assert sorted(record.changed_paths) == [
+        "entry.min_monthly_return_pct",
+        "risk.max_consecutive_rolls",
+    ]
+    # The audit line never carries the actual values.
+    text = str(vars(record))
+    assert "2.5" not in text
+    assert ": 3" not in text
+
+
+@pytest.mark.integration
+def test_set_rules_does_not_log_an_audit_event_on_dry_run(mcp, caplog):
+    caplog.set_level(logging.INFO)
+    mcp("set_rules", updates={"entry.min_monthly_return_pct": 2.5}, dry_run=True)
+    audit = [r for r in caplog.records if getattr(r, "event", "") == "mcp.rules_updated"]
+    assert audit == []
+
+
+@pytest.mark.integration
+def test_set_rules_touches_only_rules_config_row(mcp):
+    h.seed(mcp.sessions)
+
+    def snapshot(exclude):
+        with mcp.sessions() as db:
+            return {
+                row.key: row.value
+                for row in db.query(AppSetting).all()
+                if row.key not in exclude
+            }
+
+    before = snapshot({"rules_config"})
+    mcp("set_rules", updates={"entry.min_monthly_return_pct": 2.75})
+    # Every other app_settings row (Schwab tokens, etc.) is unchanged.
+    assert snapshot({"rules_config"}) == before
+    # No trade/position row changed either.
+    with mcp.sessions() as db:
+        trade_count = db.query(Trade).count()
+        assert trade_count == 4

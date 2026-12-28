@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from datetime import date
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 from urllib.parse import parse_qsl, urlsplit
 
 import anyio
@@ -36,21 +36,25 @@ from app.mcp_server.schemas import (
     PositionsResponse,
     RulesResponse,
     ScanResponse,
+    SetRulesResponse,
     TradeHistoryResponse,
     TradeStatus,
     WatchlistResponse,
 )
-from app.models import database as db_module
+from app.models import database
 
 logger = logging.getLogger(__name__)
 
 _INSTRUCTIONS = (
-    "Read-only access to one trader's wheel-strategy data in Regress, plus the watchlist "
-    "add/remove tools. Nothing here can place, change or cancel an order, or change saved data "
-    "other than the watchlist. A null value means the data is missing: report the matching "
-    "null_reasons entry and never estimate it. Prices are returned even when they are old, so "
-    "check price_status: live, last_session (the market is closed and the price is from the "
-    "most recent session) or stale (older). Give the quote time with any price that is not live."
+    "Access to one trader's wheel-strategy data in Regress. Seven tools read live and journal "
+    "data (positions, open options, cash, trade history, option scans, saved trading rules, "
+    "watchlist); three tools, set_rules, add_to_watchlist and remove_from_watchlist, edit the "
+    "saved trading rules or the watchlist only. Nothing here can place, change or cancel an "
+    "order, touch Schwab beyond quotes and chain lookups, or change journal or trade data. A "
+    "null value means the data is missing: report the matching null_reasons entry and never "
+    "estimate it. Prices are returned even when they are old, so check price_status: live, "
+    "last_session (the market is closed and the price is from the most recent session) or "
+    "stale (older). Give the quote time with any price that is not live."
 )
 _TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
 
@@ -96,35 +100,35 @@ async def _run(name: str, build: Callable):
         with readonly.ReadOnlySession() as db:
             return build(db)
 
-    try:
-        return await anyio.to_thread.run_sync(work)
-    except data.InvalidInputError as exc:
-        raise ToolError(str(exc)) from None
-    except Exception as exc:  # noqa: BLE001 — never pass raw exception text to the client.
-        logger.error(
-            "mcp.tool_failed",
-            extra={
-                "event": "mcp.tool_failed",
-                "tool": name,
-                "error_class": type(exc).__name__,
-            },
-        )
-        raise ToolError("Regress could not complete this request.") from None
+    return await _dispatch(name, work)
 
 
-async def _run_write(name: str, build: Callable):
-    """Like ``_run``, but opens a writable session for watchlist mutations.
+async def _write(name: str, build: Callable):
+    """Log the call, then run a writable build in a worker thread.
 
-    The only tools that take this path are the watchlist add/remove tools. The
-    normal read-only session uses SQLite's ``query_only`` pragma, which blocks
-    every write; a watchlist mutation needs a plain session instead.
+    Used only by tools that persist a change (currently ``set_rules``). The
+    session is rolled back on any error so a partial edit cannot leak into the
+    database.
     """
     logger.info("mcp.tool_call", extra={"event": "mcp.tool_call", "tool": name})
 
     def work():
-        with db_module.SessionLocal() as db:
+        # Looked up dynamically so test monkeypatches of ``SessionLocal``
+        # (see ``tests/mcp_helpers.py``) are picked up.
+        db = database.SessionLocal()
+        try:
             return build(db)
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
+    return await _dispatch(name, work)
+
+
+async def _dispatch(name: str, work: Callable):
+    """Run ``work`` in a worker thread and map exceptions to MCP errors."""
     try:
         return await anyio.to_thread.run_sync(work)
     except data.InvalidInputError as exc:
@@ -142,7 +146,7 @@ async def _run_write(name: str, build: Callable):
 
 
 def build_server() -> FastMCP:
-    """Create the server with its six read-only tools."""
+    """Create the server with its seven read-only tools and three write tools."""
     server = FastMCP("regress", instructions=_INSTRUCTIONS)
 
     def read_only(title: str, live: bool = False):
@@ -154,6 +158,21 @@ def build_server() -> FastMCP:
                 destructiveHint=False,
                 idempotentHint=True,
                 openWorldHint=live,
+            ),
+        )
+
+    def writer(title: str):
+        return server.tool(
+            title=title,
+            annotations=ToolAnnotations(
+                title=title,
+                readOnlyHint=False,
+                # The write touches saved settings only; it can be reversed by
+                # applying the opposite update, so it is not "destructive" in
+                # the MCP sense (which marks irreversible side effects).
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
             ),
         )
 
@@ -252,12 +271,58 @@ def build_server() -> FastMCP:
         """List the tickers on the Regress watchlist, with when each was added, plus the count."""
         return await _run("get_watchlist", data.get_watchlist)
 
+    @writer("Set trading rules")
+    async def set_rules(
+        updates: Annotated[
+            dict[str, Any],
+            Field(
+                min_length=1,
+                description=(
+                    "Partial update as dotted-path keys, e.g. "
+                    "{'entry.min_monthly_return_pct': 2.5, 'risk.hard_max_loss_pct': -25}. "
+                    "Paths start with one of: universe, entry, position, risk, management. "
+                    "Set an optional limit to null to turn it off "
+                    "(universe.min_iv_percentile, position.max_open_positions, "
+                    "risk.hard_max_loss_pct, risk.max_consecutive_rolls). Every other "
+                    "field is required and null is rejected. Values are validated by "
+                    "the same rules the web settings page uses, so nothing is saved "
+                    "that the UI would reject."
+                ),
+            ),
+        ],
+        dry_run: Annotated[
+            bool,
+            Field(
+                description=(
+                    "If true, validate and return the diff without saving. "
+                    "Defaults to false."
+                ),
+            ),
+        ] = False,
+    ) -> SetRulesResponse:
+        """Edit the wheel rules saved in Regress.
+
+        Accepts only the fields to change. Leaves everything else untouched.
+        Returns the old and new value of each change, plus the full resulting
+        rules in the same shape as get_rules. On invalid input, nothing is
+        saved and a field-level error is returned. Does not touch Schwab,
+        trades, positions or the journal.
+        """
+        return await _write(
+            "set_rules",
+            lambda db: data.set_rules(db, dict(updates), dry_run=bool(dry_run)),
+        )
+
     @server.tool(
         title="Add to watchlist",
         annotations=ToolAnnotations(
             title="Add to watchlist",
             readOnlyHint=False,
+            # Reversible by remove_from_watchlist, so not "destructive" in the
+            # MCP sense (which marks irreversible side effects).
             destructiveHint=False,
+            # Second call on the same ticker is refused with a clear error, so
+            # calls are not idempotent.
             idempotentHint=False,
             openWorldHint=True,
         ),
@@ -288,14 +353,17 @@ def build_server() -> FastMCP:
         positions, trades and journal entries are never read or changed.
         """
         del note  # The watchlist row has no note column; see the tool description.
-        return await _run_write("add_to_watchlist", lambda db: data.add_to_watchlist(db, ticker))
+        return await _write("add_to_watchlist", lambda db: data.add_to_watchlist(db, ticker))
 
     @server.tool(
         title="Remove from watchlist",
         annotations=ToolAnnotations(
             title="Remove from watchlist",
             readOnlyHint=False,
-            destructiveHint=True,
+            # Reversible by add_to_watchlist, so not "destructive" in the MCP
+            # sense. Only the watchlist row is removed; positions, trades and
+            # journal rows for the ticker are untouched.
+            destructiveHint=False,
             idempotentHint=True,
             openWorldHint=False,
         ),
@@ -315,7 +383,7 @@ def build_server() -> FastMCP:
         Touches only the watchlist row: positions, trades and journal entries for the ticker are
         never read or changed.
         """
-        return await _run_write(
+        return await _write(
             "remove_from_watchlist", lambda db: data.remove_from_watchlist(db, ticker)
         )
 
