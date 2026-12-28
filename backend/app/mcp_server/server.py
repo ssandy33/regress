@@ -24,9 +24,9 @@ from starlette.types import Receive, Scope, Send
 from app.config import settings
 from app.mcp_auth import store
 from app.mcp_auth.config import (
-    SCOPE_READ,
     SCOPE_WRITE_RULES,
     SCOPE_WRITE_WATCHLIST,
+    SUPPORTED_SCOPES,
     is_mcp_enabled,
     protected_resource_metadata_url,
     public_url,
@@ -483,8 +483,11 @@ def _has_token_in_query(scope: Scope) -> bool:
 
 
 def _unauthorized(description: str, *, token_sent: bool) -> Response:
+    # Clients request exactly the scopes named here, so name every supported one.
+    # Write scopes still need the owner's tick on the approval page.
     challenge = (
-        f'Bearer resource_metadata="{protected_resource_metadata_url()}", scope="{SCOPE_READ}"'
+        f'Bearer resource_metadata="{protected_resource_metadata_url()}", '
+        f'scope="{" ".join(SUPPORTED_SCOPES)}"'
     )
     if token_sent:
         challenge += f', error="invalid_token", error_description="{description}"'

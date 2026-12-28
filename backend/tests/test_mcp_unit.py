@@ -143,9 +143,32 @@ def test_every_write_scope_is_supported_and_labelled():
         ({"rules:write", "watchlist:write"}, "regress:read rules:write watchlist:write"),
     ],
 )
-def test_each_write_scope_is_granted_independently(approved, expected):
-    requested = "regress:read rules:write watchlist:write"
+@pytest.mark.parametrize(
+    "requested", ["regress:read", "regress:read rules:write watchlist:write"]
+)
+def test_each_write_scope_is_granted_independently(requested, approved, expected):
+    """Only the owner's ticks decide the writes, not what the client requested."""
     assert oauth._resolve_granted_scope(requested, approved) == expected
+    assert (
+        oauth._resolve_granted_scope(f"offline_access {requested}", approved)
+        == f"{expected} offline_access"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "requested, expected",
+    [
+        (None, " ".join(config.SUPPORTED_SCOPES)),
+        ("", " ".join(config.SUPPORTED_SCOPES)),
+        ("   ", " ".join(config.SUPPORTED_SCOPES)),
+        ("regress:read", "regress:read"),
+        ("rules:write rules:write", "regress:read rules:write"),
+        ("regress:read admin:write", None),
+    ],
+)
+def test_resolve_scope(requested, expected):
+    assert oauth._resolve_scope(requested) == expected
 
 
 @pytest.mark.unit

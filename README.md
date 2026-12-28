@@ -483,11 +483,10 @@ Scopes the server advertises in its OAuth metadata:
 | `watchlist:write` | `add_to_watchlist` and `remove_from_watchlist` (edit your Regress watchlist). | **Unchecked** — you tick it to grant. |
 | `offline_access` | Standard refresh-token hint. | Passed through unchanged. |
 
-A client that asks for a write scope but is approved without ticking its box
-gets the same read-only token a `regress:read` client would. Submitting a write
-scope the client did not request on the approval form is ignored: the server
-intersects the ticked boxes with what the client actually asked for, so a
-crafted form submission cannot widen the grant.
+The approval screen offers every write box to anyone in `ALLOWED_USERS`, even when
+the client asked only for `regress:read`. Approving without ticking a box issues a
+read-only token, whatever the client asked for. Unknown scopes submitted on the
+form are ignored.
 
 **Turn off every MCP write at once**
 
