@@ -18,6 +18,12 @@ AUTH_SERVER_PATH = "/.well-known/oauth-authorization-server"
 # complete the OAuth flow without a per-client allowlist entry.
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
+# Grok Bot always registers this app link next to its https and localhost
+# callbacks. Any app on a computer can claim a custom scheme, so it is never
+# registered or redirected to. It is dropped rather than refused, because
+# refusing one URI refuses the whole registration.
+_IGNORED_REDIRECT_URIS = frozenset({"cursor://anysphere.cursor-mcp/oauth/callback"})
+
 
 def public_url() -> str:
     """The externally visible origin, which is also the OAuth issuer."""
@@ -69,8 +75,7 @@ def is_redirect_uri_allowed(uri: str) -> bool:
     Two paths are allowed:
 
     1. Exact match against the configured ``MCP_ALLOWED_REDIRECT_URIS`` list
-       (used for the hosted Claude connector at
-       ``https://claude.ai/api/mcp/auth_callback``).
+       (used for hosted connectors: Claude and Grok Bot by default).
     2. An RFC 8252 §7.3 loopback URI — ``http://localhost``, ``http://127.0.0.1``
        or ``http://[::1]`` on any port and any path. This is what standards
        compliant MCP clients that run on the user's own machine (Grok Bot,
@@ -90,6 +95,11 @@ def is_redirect_uri_allowed(uri: str) -> bool:
     if uri in allowed_redirect_uris():
         return True
     return _is_loopback_redirect(uri)
+
+
+def without_ignored_redirect_uris(uris: list[str]) -> list[str]:
+    """Drop the known app links that are never registered (RFC 7591 §3.2.1)."""
+    return [uri for uri in uris if uri not in _IGNORED_REDIRECT_URIS]
 
 
 def redirect_uri_matches_registered(uri: str, registered: list[str]) -> bool:

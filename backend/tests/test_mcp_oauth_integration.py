@@ -210,6 +210,56 @@ def test_https_allowlist_entries_still_accepted(mcp):
 
 
 @pytest.mark.integration
+def test_grok_bot_can_sign_in_with_its_real_registration(mcp):
+    """Grok Bot sends three redirect URIs at once. Its app link is dropped."""
+    client, _ = mcp
+    loopback = "http://localhost:8787/callback"
+    registered = h.register(client, redirect_uris=[h.GROK_APP_LINK, h.GROK_CALLBACK, loopback])
+    assert registered.status_code == 201, registered.text
+    assert registered.json()["redirect_uris"] == [h.GROK_CALLBACK, loopback]
+    client_id = registered.json()["client_id"]
+    page = h.github_callback(
+        client, h.authorize(client, client_id, redirect_uri=h.GROK_CALLBACK)
+    )
+    assert "Approving sends you to <strong>www.cursor.com</strong>." in page.text
+    approved = h.approve(client, page)
+    assert approved.headers["location"].startswith(f"{h.GROK_CALLBACK}?code=")
+    code = h.query_of(approved)["code"]
+    tokens = h.exchange(client, client_id, code, redirect_uri=h.GROK_CALLBACK).json()
+    assert h.rpc(client, "tools/list", token=tokens["access_token"]).status_code == 200
+
+
+@pytest.mark.integration
+def test_app_link_is_never_a_sign_in_target(mcp):
+    client, _ = mcp
+    assert h.register(client, redirect_uris=[h.GROK_APP_LINK]).status_code == 400
+    client_id = h.register(
+        client, redirect_uris=[h.GROK_APP_LINK, h.GROK_CALLBACK]
+    ).json()["client_id"]
+    response = h.authorize(client, client_id, redirect_uri=h.GROK_APP_LINK)
+    assert response.status_code == 400
+    assert "location" not in response.headers
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "cursor://evil/oauth/callback",
+        "https://cursor.com/agents/mcp/oauth/callback",
+        "http://www.cursor.com/agents/mcp/oauth/callback",
+        h.GROK_CALLBACK + "?next=https://evil.example",
+        "https://www.cursor.com.evil.example/agents/mcp/oauth/callback",
+    ],
+)
+def test_dcr_rejects_grok_lookalikes(mcp, uri):
+    client, _ = mcp
+    response = h.register(client, redirect_uris=[h.GROK_CALLBACK, uri])
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_redirect_uri"
+
+
+@pytest.mark.integration
 def test_full_sign_in_works_over_loopback_redirect(mcp):
     """A standards-compliant local MCP client can register, authorize and exchange."""
     client, sessions = mcp
