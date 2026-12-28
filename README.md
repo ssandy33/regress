@@ -449,9 +449,10 @@ Basic auth covers the whole site, so it also blocks the Claude connector below.
 ### Connect Claude
 
 Regress can act as a read-only custom connector, so you can ask Claude about your
-positions, open options, cash, trade history, option scans and trading rules. It
-cannot place, change or cancel an order, or change your saved data. The one thing it
-saves is a refreshed Schwab token, the same way the app does.
+positions, open options, cash, trade history, option scans, trading rules and the
+Schwab sign-in status. It cannot place, change or cancel an order, or change your
+saved data. The one thing it saves is a refreshed Schwab token, the same way the
+app does.
 
 **Set it up once**
 
@@ -491,6 +492,15 @@ its quote time, its age and a `price_status` of `live`, `last_session` (the mark
 closed) or `stale`. The usual reason for a null is the Schwab sign-in, which lasts 7 days.
 After that, prices and cash balances stay null until you reconnect Schwab in Regress
 settings.
+
+**Checking the Schwab sign-in**
+
+Ask the connector `get_connection_status` to see how long the Schwab sign-in has left.
+It returns `ok`, `expiring_soon` (two days or less), `expired` or `not_connected` with
+`issued_at`, `expires_at`, `hours_remaining`, and an absolute `reconnect_url` pointing
+at Regress settings. The same `schwab_connection` block (status and expiry) is also
+embedded in `get_cash` and `get_positions`, so a caller sees expiry without an extra
+call. No tokens are ever returned or logged.
 
 Scans look up a missing earnings date from Alpha Vantage, which counts toward its daily
 limit. The connector keeps the date in memory and does not save it.

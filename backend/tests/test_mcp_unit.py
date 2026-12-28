@@ -84,7 +84,7 @@ def test_trade_status(trade_type, closed_at, close_reason, expected):
 @pytest.mark.asyncio
 async def test_all_tools_have_readonly_annotation():
     tools = await build_server().list_tools()
-    assert len(tools) == 6
+    assert len(tools) == 7
     assert all(tool.annotations.readOnlyHint for tool in tools)
 
 

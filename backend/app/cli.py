@@ -113,6 +113,7 @@ def schwab_auth(args):
         _upsert_setting(db, "schwab_refresh_token", token_data["refresh_token"])
         _upsert_setting(db, "schwab_access_token_expires", access_expires.isoformat())
         _upsert_setting(db, "schwab_refresh_token_expires", refresh_expires.isoformat())
+        _upsert_setting(db, "schwab_refresh_token_issued_at", now.replace(microsecond=0).isoformat())
         db.commit()
     finally:
         db.close()

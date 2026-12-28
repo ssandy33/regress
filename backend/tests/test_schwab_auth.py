@@ -120,7 +120,7 @@ class TestSchwabTokenManager:
                 mock_expires,      # schwab_access_token_expires
                 mock_refresh,      # schwab_refresh_token
                 mock_refresh_expires,  # schwab_refresh_token_expires
-                None, None, None, None,  # upsert queries
+                None, None, None, None, None,  # upsert queries (5 writes)
             ]
 
             with patch("app.models.database.SessionLocal", mock_session_local), \
@@ -233,6 +233,50 @@ class TestSourceHealthIncludesSchwab:
         data = resp.json()
         assert "schwab" in data
         assert data["schwab"]["available"] is False
+
+
+class TestRefreshTokenIssuedAt:
+    @pytest.mark.integration
+    def test_issued_at_persisted_on_initial_exchange(self, client):
+        """store_schwab_tokens writes issued_at next to the existing expires row."""
+        from app.models.database import AppSetting, get_db
+        from app.main import app
+        from app.services.schwab_auth import store_schwab_tokens
+
+        override_fn = app.dependency_overrides.get(get_db)
+        db = next(override_fn())
+        token_data = {"access_token": "a", "refresh_token": "r", "expires_in": 1800}
+        store_schwab_tokens(db, "key", "secret", token_data)
+        issued = (
+            db.query(AppSetting)
+            .filter(AppSetting.key == "schwab_refresh_token_issued_at")
+            .first()
+        )
+        expires = (
+            db.query(AppSetting)
+            .filter(AppSetting.key == "schwab_refresh_token_expires")
+            .first()
+        )
+        assert issued is not None and issued.value
+        issued_dt = datetime.fromisoformat(issued.value)
+        expires_dt = datetime.fromisoformat(expires.value)
+        assert expires_dt - issued_dt == timedelta(days=7)
+        db.close()
+
+    @pytest.mark.integration
+    def test_issued_at_absent_until_fresh_auth(self, client):
+        """Legacy DBs without issued_at surface it through the manager as None."""
+        from app.models.database import AppSetting, get_db
+        from app.main import app
+
+        override_fn = app.dependency_overrides.get(get_db)
+        db = next(override_fn())
+        db.query(AppSetting).filter(
+            AppSetting.key == "schwab_refresh_token_issued_at"
+        ).delete()
+        db.commit()
+        db.close()
+        assert SchwabTokenManager().get_refresh_token_issued_at() is None
 
 
 class TestSettingsIncludesSchwab:

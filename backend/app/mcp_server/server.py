@@ -32,6 +32,7 @@ from app.mcp_auth.config import (
 from app.mcp_server import data, readonly
 from app.mcp_server.schemas import (
     CashResponse,
+    ConnectionStatusResponse,
     OpenOptionsResponse,
     PositionsResponse,
     RulesResponse,
@@ -215,6 +216,16 @@ def build_server() -> FastMCP:
     async def get_rules() -> RulesResponse:
         """Get the wheel rules currently saved in Regress."""
         return await _run("get_rules", data.get_rules)
+
+    @read_only("Get connection status")
+    async def get_connection_status() -> ConnectionStatusResponse:
+        """Get the Schwab sign-in status and how long it has left.
+
+        Schwab refresh tokens last 7 days per Schwab policy. When this one is
+        expired or close to it, prices and cash balances return null in the
+        other tools until the owner reconnects at reconnect_url.
+        """
+        return await _run("get_connection_status", data.get_connection_status)
 
     return server
 
