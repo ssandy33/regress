@@ -471,6 +471,17 @@ saves is a refreshed Schwab token, the same way the app does.
 2. Enter `https://<your-domain>/mcp`. Leave the client ID and secret empty.
 3. Select **Connect**, sign in to GitHub, and approve the request.
 
+**Other MCP clients (Grok Bot, MCP Inspector, Claude Desktop, …)**
+
+Any standards-compliant MCP client works too. Point it at `https://<your-domain>/mcp`
+and let it register itself via RFC 7591 dynamic client registration. The server
+accepts RFC 8252 §7.3 loopback redirect URIs out of the box — `http://localhost:<port>/<path>`,
+`http://127.0.0.1:<port>/<path>` and `http://[::1]:<port>/<path>`, with any port
+and any path — so a client that listens on an ephemeral local port can complete
+the OAuth flow without any per-client allowlist entry. The only hosted redirect
+accepted is the Claude Web one above; other non-loopback `http` and `https`
+redirects are refused unless added to `MCP_ALLOWED_REDIRECT_URIS`.
+
 **When a value is null**
 
 Claude gets a reason with every missing value. An old price is not missing: it comes with
