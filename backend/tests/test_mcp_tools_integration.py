@@ -1,4 +1,4 @@
-"""The six MCP tools end to end: shapes, read-only guarantees, logs (issue #480)."""
+"""The MCP tools end to end: shapes, read-only guarantees, logs, watchlist (issue #480)."""
 
 import hashlib
 import logging
@@ -9,7 +9,7 @@ import pytest
 
 from app.config import settings
 from app.mcp_server import data
-from app.models.database import AppSetting, Trade
+from app.models.database import AppSetting, Position, Trade, WatchlistTicker
 from app.services import alpha_vantage_client, schwab_account_value, schwab_auth, schwab_client
 from app.services.dashboard import QuoteView, _build_position_rows
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
@@ -19,14 +19,20 @@ from . import mcp_helpers as h
 
 REAL_GET_ACCOUNTS = SchwabClient.get_accounts
 
-TOOLS = {
+READ_ONLY_TOOLS = {
     "get_positions": {},
     "get_open_options": {},
     "get_cash": {},
     "get_trade_history": {},
     "scan_option_chain": {"tickers": ["F"]},
     "get_rules": {},
+    "get_watchlist": {},
 }
+WRITE_TOOLS = {
+    "add_to_watchlist": {"ticker": "TSLA"},
+    "remove_from_watchlist": {"ticker": "F"},
+}
+TOOLS = {**READ_ONLY_TOOLS, **WRITE_TOOLS}
 
 
 @pytest.fixture()
@@ -62,12 +68,16 @@ def _nulls_without_reason(value, path="") -> list[str]:
 
 
 @pytest.mark.integration
-def test_all_tools_listed_and_read_only(mcp):
+def test_all_tools_listed_with_correct_annotations(mcp):
     tools = h.rpc(mcp.client, "tools/list", token=mcp.token).json()["result"]["tools"]
     assert {tool["name"] for tool in tools} == set(TOOLS)
     for tool in tools:
-        assert tool["annotations"]["readOnlyHint"] is True
-        assert tool["annotations"]["destructiveHint"] is False
+        hints = tool["annotations"]
+        if tool["name"] in READ_ONLY_TOOLS:
+            assert hints["readOnlyHint"] is True, tool["name"]
+            assert hints["destructiveHint"] is False, tool["name"]
+        else:
+            assert hints["readOnlyHint"] is False, tool["name"]
         assert tool["outputSchema"]
 
 
@@ -77,6 +87,8 @@ def test_all_tools_listed_and_read_only(mcp):
 def test_each_tool_response_shape(mcp, name, seeded):
     if seeded:
         h.seed(mcp.sessions)
+    elif name in WRITE_TOOLS:
+        pytest.skip("write tools need a seeded watchlist / Schwab token")
     result = mcp(name, **TOOLS[name])
     assert not result.get("isError"), result
     body = result["structuredContent"]
@@ -355,7 +367,7 @@ def test_rules_are_current(mcp):
 
 
 @pytest.mark.integration
-def test_tools_make_no_db_writes(mcp):
+def test_read_only_tools_make_no_db_writes(mcp):
     h.seed(mcp.sessions)
     with mcp.sessions() as db:
         # An old rules row, which the app would normally migrate and save on read.
@@ -370,7 +382,7 @@ def test_tools_make_no_db_writes(mcp):
         return hashlib.sha256(dump.encode()).hexdigest()
 
     before = snapshot()
-    for name, arguments in TOOLS.items():
+    for name, arguments in READ_ONLY_TOOLS.items():
         assert not mcp(name, **arguments).get("isError"), name
     assert snapshot() == before
 
@@ -446,7 +458,7 @@ def test_no_account_numbers_or_tokens_returned_or_logged(mcp, caplog):
     hidden = mcp("get_rules")["structuredContent"]["null_reasons"]
     assert hidden["rules.position.sizing_cap_account"].startswith("hidden")
     caplog.set_level(logging.DEBUG)
-    output = "".join(str(mcp(name, **arguments)) for name, arguments in TOOLS.items())
+    output = "".join(str(mcp(name, **arguments)) for name, arguments in READ_ONLY_TOOLS.items())
     logged = "\n".join(str(vars(record)) for record in caplog.records)
     for secret in (h.ACCOUNT_NUMBER[-4:], h.SCHWAB_TOKEN, "schwab-secret-refresh", "gh-secret"):
         assert secret not in output
@@ -569,3 +581,174 @@ def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, r
     (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
     assert ford["status"] == "scanned"
     assert ford["null_reasons"]["next_earnings_date"].startswith(reason)
+
+
+# --- Watchlist tools (get / add / remove) ---
+
+
+@pytest.mark.integration
+def test_get_watchlist_returns_tickers_and_count(mcp):
+    h.seed(mcp.sessions)
+    body = mcp("get_watchlist")["structuredContent"]
+    tickers = [row["ticker"] for row in body["tickers"]]
+    assert sorted(tickers) == ["AAPL", "F"]
+    assert body["count"] == 2
+    assert body["max_tickers"] == data.MAX_WATCHLIST_TICKERS
+    for row in body["tickers"]:
+        assert row["added_at"]
+
+
+@pytest.mark.integration
+def test_get_watchlist_is_empty_by_default(mcp):
+    body = mcp("get_watchlist")["structuredContent"]
+    assert body == {
+        "as_of": body["as_of"],
+        "source": body["source"],
+        "notes": [],
+        "count": 0,
+        "max_tickers": data.MAX_WATCHLIST_TICKERS,
+        "tickers": [],
+        "null_reasons": {},
+    }
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_normalizes_and_persists(mcp):
+    h.seed(mcp.sessions)
+    body = mcp("add_to_watchlist", ticker="tsla")["structuredContent"]
+    tickers = [row["ticker"] for row in body["tickers"]]
+    assert "TSLA" in tickers
+    assert body["count"] == 3
+    with mcp.sessions() as db:
+        saved = {row.ticker for row in db.query(WatchlistTicker)}
+    assert saved == {"AAPL", "F", "TSLA"}
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_ignores_note_without_crashing(mcp):
+    h.seed(mcp.sessions)
+    # ``note`` is accepted at the schema level but ignored: no note column exists.
+    result = mcp("add_to_watchlist", ticker="TSLA", note="earnings next week")
+    assert not result.get("isError"), result
+    assert "note" not in result["structuredContent"]["tickers"][0]
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_refuses_duplicate(mcp):
+    h.seed(mcp.sessions)
+    result = mcp("add_to_watchlist", ticker="aapl")
+    assert result["isError"]
+    assert "already on the watchlist" in result["content"][0]["text"]
+    with mcp.sessions() as db:
+        assert db.query(WatchlistTicker).filter_by(ticker="AAPL").count() == 1
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_refuses_when_full(mcp):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        # Fill the watchlist up to the cap. Seed already added F + AAPL (2).
+        for offset in range(data.MAX_WATCHLIST_TICKERS - 2):
+            db.add(WatchlistTicker(ticker=f"SYM{offset}", added_at=h.iso()))
+        db.commit()
+        assert db.query(WatchlistTicker).count() == data.MAX_WATCHLIST_TICKERS
+    result = mcp("add_to_watchlist", ticker="TSLA")
+    assert result["isError"]
+    text = result["content"][0]["text"]
+    assert str(data.MAX_WATCHLIST_TICKERS) in text
+    assert "remove one" in text.lower()
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_refuses_when_schwab_is_disconnected(mcp, monkeypatch):
+    # No seed → no Schwab token saved, so get_readonly_client returns schwab_not_connected.
+    result = mcp("add_to_watchlist", ticker="TSLA")
+    assert result["isError"]
+    assert "schwab_not_connected" in result["content"][0]["text"]
+    with mcp.sessions() as db:
+        assert db.query(WatchlistTicker).count() == 0
+
+
+@pytest.mark.integration
+def test_add_to_watchlist_refuses_when_ticker_has_no_option_chain(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+
+    def no_chain(*_args, **_kwargs):
+        raise SchwabClientError("No option chain data returned for 'JUNK'")
+
+    monkeypatch.setattr(SchwabClient, "get_option_chain", no_chain)
+    result = mcp("add_to_watchlist", ticker="JUNK")
+    assert result["isError"]
+    assert "not a tradable optionable symbol" in result["content"][0]["text"]
+    with mcp.sessions() as db:
+        assert db.query(WatchlistTicker).filter_by(ticker="JUNK").count() == 0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ticker", ["", "   ", "../etc", "NOTATICKERSYMBOLBECAUSETOOLONG"])
+def test_add_to_watchlist_rejects_bad_input(mcp, ticker):
+    h.seed(mcp.sessions)
+    result = mcp("add_to_watchlist", ticker=ticker)
+    assert result["isError"]
+
+
+@pytest.mark.integration
+def test_remove_from_watchlist_removes_ticker(mcp):
+    h.seed(mcp.sessions)
+    body = mcp("remove_from_watchlist", ticker="f")["structuredContent"]
+    tickers = [row["ticker"] for row in body["tickers"]]
+    assert tickers == ["AAPL"]
+    assert body["count"] == 1
+    with mcp.sessions() as db:
+        assert db.query(WatchlistTicker).filter_by(ticker="F").count() == 0
+
+
+@pytest.mark.integration
+def test_remove_from_watchlist_refuses_when_missing(mcp):
+    h.seed(mcp.sessions)
+    result = mcp("remove_from_watchlist", ticker="TSLA")
+    assert result["isError"]
+    assert "not on the watchlist" in result["content"][0]["text"]
+
+
+@pytest.mark.integration
+def test_remove_from_watchlist_leaves_positions_and_trades_alone(mcp):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        before_positions = db.query(Position).filter_by(ticker="F").count()
+        before_trades = (
+            db.query(Trade)
+            .join(Position, Trade.position_id == Position.id)
+            .filter(Position.ticker == "F")
+            .count()
+        )
+    assert before_positions == 1 and before_trades >= 1
+
+    result = mcp("remove_from_watchlist", ticker="F")
+    assert not result.get("isError"), result
+
+    with mcp.sessions() as db:
+        assert db.query(Position).filter_by(ticker="F").count() == before_positions
+        after_trades = (
+            db.query(Trade)
+            .join(Position, Trade.position_id == Position.id)
+            .filter(Position.ticker == "F")
+            .count()
+        )
+        assert after_trades == before_trades
+        assert db.query(WatchlistTicker).filter_by(ticker="F").count() == 0
+
+
+@pytest.mark.integration
+def test_watchlist_tool_descriptions_are_present(mcp):
+    tools = h.rpc(mcp.client, "tools/list", token=mcp.token).json()["result"]["tools"]
+    by_name = {tool["name"]: tool for tool in tools}
+    get = by_name["get_watchlist"]
+    add = by_name["add_to_watchlist"]
+    remove = by_name["remove_from_watchlist"]
+    assert "watchlist" in get["description"].lower()
+    # The add-tool description says notes are ignored, per the plan.
+    note_input = add["inputSchema"]["properties"]["note"]
+    assert "ignored" in note_input["description"].lower()
+    assert "optionable" in add["description"].lower()
+    assert "clear error" in remove["description"].lower()

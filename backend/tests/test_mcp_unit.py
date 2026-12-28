@@ -82,10 +82,24 @@ def test_trade_status(trade_type, closed_at, close_reason, expected):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_all_tools_have_readonly_annotation():
-    tools = await build_server().list_tools()
-    assert len(tools) == 6
-    assert all(tool.annotations.readOnlyHint for tool in tools)
+async def test_tools_declare_correct_mutation_annotations():
+    tools = {tool.name: tool for tool in await build_server().list_tools()}
+    read_only = {
+        "get_positions",
+        "get_open_options",
+        "get_cash",
+        "get_trade_history",
+        "scan_option_chain",
+        "get_rules",
+        "get_watchlist",
+    }
+    write = {"add_to_watchlist", "remove_from_watchlist"}
+    assert set(tools) == read_only | write
+    for name in read_only:
+        assert tools[name].annotations.readOnlyHint, name
+        assert tools[name].annotations.destructiveHint is False, name
+    for name in write:
+        assert tools[name].annotations.readOnlyHint is False, name
 
 
 @pytest.mark.unit

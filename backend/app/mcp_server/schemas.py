@@ -208,3 +208,16 @@ class RulesResponse(ToolResponse):
     built_in_scan_checks: list[str] = Field(
         description="Checks every scan makes that are not saved settings."
     )
+
+
+class WatchlistItem(BaseModel):
+    ticker: str
+    added_at: str = Field(description="When the ticker was added (UTC, ISO 8601).")
+
+
+class WatchlistResponse(ToolResponse):
+    count: int = Field(description="How many tickers the watchlist has now.")
+    max_tickers: int = Field(
+        description="The cap: the watchlist can hold this many tickers, no more."
+    )
+    tickers: list[WatchlistItem]

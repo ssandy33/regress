@@ -38,17 +38,19 @@ from app.mcp_server.schemas import (
     ScanResponse,
     TradeHistoryResponse,
     TradeStatus,
+    WatchlistResponse,
 )
+from app.models import database as db_module
 
 logger = logging.getLogger(__name__)
 
 _INSTRUCTIONS = (
-    "Read-only access to one trader's wheel-strategy data in Regress. Nothing here can place, "
-    "change or cancel an order, or change saved data. A null value means the data is missing: "
-    "report the matching null_reasons entry and never estimate it. Prices are returned even when "
-    "they are old, so check price_status: live, last_session (the market is closed and the price "
-    "is from the most recent session) or stale (older). Give the quote time with any price that "
-    "is not live."
+    "Read-only access to one trader's wheel-strategy data in Regress, plus the watchlist "
+    "add/remove tools. Nothing here can place, change or cancel an order, or change saved data "
+    "other than the watchlist. A null value means the data is missing: report the matching "
+    "null_reasons entry and never estimate it. Prices are returned even when they are old, so "
+    "check price_status: live, last_session (the market is closed and the price is from the "
+    "most recent session) or stale (older). Give the quote time with any price that is not live."
 )
 _TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
 
@@ -92,6 +94,35 @@ async def _run(name: str, build: Callable):
 
     def work():
         with readonly.ReadOnlySession() as db:
+            return build(db)
+
+    try:
+        return await anyio.to_thread.run_sync(work)
+    except data.InvalidInputError as exc:
+        raise ToolError(str(exc)) from None
+    except Exception as exc:  # noqa: BLE001 — never pass raw exception text to the client.
+        logger.error(
+            "mcp.tool_failed",
+            extra={
+                "event": "mcp.tool_failed",
+                "tool": name,
+                "error_class": type(exc).__name__,
+            },
+        )
+        raise ToolError("Regress could not complete this request.") from None
+
+
+async def _run_write(name: str, build: Callable):
+    """Like ``_run``, but opens a writable session for watchlist mutations.
+
+    The only tools that take this path are the watchlist add/remove tools. The
+    normal read-only session uses SQLite's ``query_only`` pragma, which blocks
+    every write; a watchlist mutation needs a plain session instead.
+    """
+    logger.info("mcp.tool_call", extra={"event": "mcp.tool_call", "tool": name})
+
+    def work():
+        with db_module.SessionLocal() as db:
             return build(db)
 
     try:
@@ -215,6 +246,78 @@ def build_server() -> FastMCP:
     async def get_rules() -> RulesResponse:
         """Get the wheel rules currently saved in Regress."""
         return await _run("get_rules", data.get_rules)
+
+    @read_only("Get watchlist")
+    async def get_watchlist() -> WatchlistResponse:
+        """List the tickers on the Regress watchlist, with when each was added, plus the count."""
+        return await _run("get_watchlist", data.get_watchlist)
+
+    @server.tool(
+        title="Add to watchlist",
+        annotations=ToolAnnotations(
+            title="Add to watchlist",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
+    async def add_to_watchlist(
+        ticker: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=10,
+                description="The ticker to add. Normalized to uppercase.",
+            ),
+        ],
+        note: Annotated[
+            Optional[str],
+            Field(
+                default=None,
+                description=(
+                    "Ignored: the watchlist data model has no note field, so notes are not saved."
+                ),
+            ),
+        ] = None,
+    ) -> WatchlistResponse:
+        """Add a ticker to the Regress watchlist after checking it is a real, optionable symbol on Schwab.
+
+        Refuses duplicates, and refuses when the watchlist already has the scan cap of tickers.
+        Refuses when Schwab is not connected, with a clear reason. Touches only the watchlist:
+        positions, trades and journal entries are never read or changed.
+        """
+        del note  # The watchlist row has no note column; see the tool description.
+        return await _run_write("add_to_watchlist", lambda db: data.add_to_watchlist(db, ticker))
+
+    @server.tool(
+        title="Remove from watchlist",
+        annotations=ToolAnnotations(
+            title="Remove from watchlist",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def remove_from_watchlist(
+        ticker: Annotated[
+            str,
+            Field(
+                min_length=1,
+                max_length=10,
+                description="The ticker to remove. Normalized to uppercase.",
+            ),
+        ],
+    ) -> WatchlistResponse:
+        """Remove a ticker from the Regress watchlist. Clear error if it is not there.
+
+        Touches only the watchlist row: positions, trades and journal entries for the ticker are
+        never read or changed.
+        """
+        return await _run_write(
+            "remove_from_watchlist", lambda db: data.remove_from_watchlist(db, ticker)
+        )
 
     return server
 
