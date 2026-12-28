@@ -1,9 +1,11 @@
 """Builds each MCP tool's response from the app's existing services (#480).
 
-Most functions take a read-only session and only read. ``set_rules`` is the
-one deliberate exception: it takes a writable session and persists edits to
-the ``rules_config`` app_settings row through the same Pydantic validation
-and persistence path the web Settings page uses.
+Most functions take a read-only session and only read. There are two
+deliberate exceptions: ``set_rules`` takes a writable session and persists
+edits to the ``rules_config`` app_settings row through the same Pydantic
+validation and persistence path the web Settings page uses, and the watchlist
+add / remove tools take a writable session and mutate the single ``watchlist``
+table through the same persistence path the web UI uses.
 """
 
 import logging
@@ -11,7 +13,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional
 
 from sqlalchemy import and_, func, or_
@@ -26,6 +28,7 @@ from app.mcp_server.readonly import (
 from app.mcp_server.schemas import (
     CashAccountItem,
     CashResponse,
+    ConnectionStatusResponse,
     OpenOptionItem,
     OpenOptionsResponse,
     PositionItem,
@@ -35,12 +38,17 @@ from app.mcp_server.schemas import (
     ScanCandidate,
     ScanResponse,
     ScanTickerResult,
+    SchwabConnection,
+    SchwabConnectionState,
+    SchwabConnectionSummary,
     SetRulesResponse,
     TradeHistoryResponse,
     TradeItem,
     TradeStatus,
+    WatchlistItem,
+    WatchlistResponse,
 )
-from app.models.database import AppSetting, Position, Trade
+from app.models.database import AppSetting, Position, Trade, WatchlistTicker
 from app.models.schemas import OptionScanRequest
 from app.routers.options import _resolve_scan_rules
 from app.services import journal
@@ -57,6 +65,8 @@ from app.services.dashboard_legs import (
     derive_open_legs,
 )
 from app.services.options_scanner import OptionScanner, evaluate_watchlist_gate
+from app.mcp_auth.config import public_url
+from app.models.database import AppSetting
 from app.services.quote_freshness import assess_quote
 from app.services.rules_config import (
     RULES_CONFIG_KEY,
@@ -64,15 +74,19 @@ from app.services.rules_config import (
     RulesConfig,
     load_rules_config,
 )
-from app.services.watchlist import list_watchlist
+from app.services.schwab_client import SchwabClientError
+from app.services.watchlist import add_ticker, list_watchlist, normalize_ticker, remove_ticker
 
 from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
 
 JOURNAL = "Regress journal"
+WATCHLIST_SOURCE = "Regress watchlist"
 MAX_TRADES = 500
 MAX_SCAN_TICKERS = 20
+# One watchlist entry per scanned ticker, so the cap matches the scan cap.
+MAX_WATCHLIST_TICKERS = MAX_SCAN_TICKERS
 SCAN_WORKERS = 4
 _TICKER_RE = re.compile(r"[A-Z][A-Z0-9./-]{0,9}")
 
@@ -85,6 +99,146 @@ class InvalidInputError(ValueError):
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# --- Schwab connection status ---
+
+EXPIRING_SOON_HOURS = 48
+SCHWAB_CONNECTION_NAME = "Schwab"
+_SETTINGS_PATH = "/settings"
+_ISSUED_AT_UNKNOWN = (
+    "not_recorded: Regress did not persist this timestamp on an earlier auth. "
+    "Reconnect Schwab in Regress settings to record it."
+)
+
+
+def _reconnect_url() -> str:
+    base = public_url()
+    return f"{base}{_SETTINGS_PATH}" if base else _SETTINGS_PATH
+
+
+def _read_setting(db: Session, key: str) -> str | None:
+    entry = db.query(AppSetting).filter(AppSetting.key == key).first()
+    return entry.value if entry and entry.value else None
+
+
+def _schwab_connection_facts(db: Session) -> dict:
+    """Pull the raw refresh-token timestamps once; shared by every caller.
+
+    Reads through the tool's read-only session rather than opening a fresh
+    SessionLocal, so these fields never trigger the writeable engine.
+    """
+    return {
+        # Match SchwabTokenManager.is_configured(): the access token is the
+        # canonical "Schwab has been set up" flag.
+        "configured": bool(_read_setting(db, "schwab_access_token")),
+        "issued_at": _read_setting(db, "schwab_refresh_token_issued_at"),
+        "expires_at": _read_setting(db, "schwab_refresh_token_expires"),
+    }
+
+
+def _schwab_status(expires_at: datetime | None) -> SchwabConnectionState:
+    """Map an expiry to the four-state status enum (connected branch)."""
+    if expires_at is None:
+        return "ok"
+    remaining = expires_at - datetime.now(timezone.utc)
+    if remaining.total_seconds() <= 0:
+        return "expired"
+    if remaining <= timedelta(hours=EXPIRING_SOON_HOURS):
+        return "expiring_soon"
+    return "ok"
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
+    """The compact block embedded in get_cash and get_positions."""
+    facts = _schwab_connection_facts(db)
+    if not facts["configured"]:
+        return SchwabConnectionSummary(
+            status="not_connected",
+            null_reasons={
+                "expires_at": "not_connected: Schwab has not been set up in Regress."
+            },
+        )
+    issued_dt = _parse_iso(facts["issued_at"])
+    # Derive expires_at = issued_at + 7d when issued_at is recorded; the two
+    # are written in the same transaction so both sides agree going forward.
+    expires_dt = issued_dt + timedelta(days=7) if issued_dt else None
+    status = _schwab_status(expires_dt)
+    reasons: dict[str, str] = {}
+    if expires_dt is None:
+        reasons["expires_at"] = _ISSUED_AT_UNKNOWN
+    return SchwabConnectionSummary(
+        status=status,
+        expires_at=expires_dt.isoformat() if expires_dt else None,
+        null_reasons=reasons,
+    )
+
+
+def get_connection_status(db: Session) -> ConnectionStatusResponse:
+    facts = _schwab_connection_facts(db)
+    reconnect = _reconnect_url()
+    if not facts["configured"]:
+        not_connected_reason = "not_connected: Schwab has not been set up in Regress."
+        connection = SchwabConnection(
+            name=SCHWAB_CONNECTION_NAME,
+            connected=False,
+            status="not_connected",
+            reconnect_url=reconnect,
+            null_reasons={
+                field: not_connected_reason
+                for field in ("issued_at", "expires_at", "hours_remaining")
+            },
+        )
+        return ConnectionStatusResponse(
+            as_of=_now(),
+            source="Regress Schwab connection state",
+            notes=[
+                "Schwab refresh tokens last 7 days per Schwab policy; after that, "
+                "prices and cash stay null until the owner reconnects at reconnect_url."
+            ],
+            connections=[connection],
+        )
+
+    issued_dt = _parse_iso(facts["issued_at"])
+    expires_dt = issued_dt + timedelta(days=7) if issued_dt else None
+    status = _schwab_status(expires_dt)
+    reasons: dict[str, str] = {}
+    hours_remaining = None
+    if expires_dt is None:
+        for field in ("issued_at", "expires_at", "hours_remaining"):
+            reasons[field] = _ISSUED_AT_UNKNOWN
+    else:
+        delta = expires_dt - datetime.now(timezone.utc)
+        hours_remaining = round(delta.total_seconds() / 3600, 1)
+    connection = SchwabConnection(
+        name=SCHWAB_CONNECTION_NAME,
+        connected=True,
+        status=status,
+        issued_at=issued_dt.isoformat() if issued_dt else None,
+        expires_at=expires_dt.isoformat() if expires_dt else None,
+        hours_remaining=hours_remaining,
+        reconnect_url=reconnect,
+        null_reasons=reasons,
+    )
+    return ConnectionStatusResponse(
+        as_of=_now(),
+        source="Regress Schwab connection state",
+        notes=[
+            "Schwab refresh tokens last 7 days per Schwab policy; after that, "
+            "prices and cash stay null until the owner reconnects at reconnect_url."
+        ],
+        connections=[connection],
+    )
 
 
 # --- Prices ---
@@ -168,7 +322,10 @@ def get_positions(db: Session) -> PositionsResponse:
         )
     items.sort(key=lambda item: item.ticker)
     return PositionsResponse(
-        as_of=_now(), source=f"{JOURNAL}; prices: {market_source()}", positions=items
+        as_of=_now(),
+        source=f"{JOURNAL}; prices: {market_source()}",
+        positions=items,
+        schwab_connection=_schwab_connection_summary(db),
     )
 
 
@@ -282,6 +439,7 @@ def get_cash(db: Session) -> CashResponse:
     balances, unavailable = _live_balances(db)
     balances_as_of = _now()
     source = f"{JOURNAL}; balances: Schwab, read live"
+    schwab_connection = _schwab_connection_summary(db)
     if unavailable:
         return CashResponse(
             as_of=_now(),
@@ -292,6 +450,7 @@ def get_cash(db: Session) -> CashResponse:
             null_reasons=dict.fromkeys(
                 ("balances_as_of", "total_cash_balance", "total_free_cash"), unavailable
             ),
+            schwab_connection=schwab_connection,
         )
 
     not_tracked = "not_tracked: the journal does not record which account a put is in."
@@ -326,6 +485,7 @@ def get_cash(db: Session) -> CashResponse:
         balances_as_of=balances_as_of,
         accounts=accounts,
         total_cash_securing_puts=secured,
+        schwab_connection=schwab_connection,
         **totals,
     )
 
@@ -698,6 +858,109 @@ def get_rules(db: Session) -> RulesResponse:
         built_in_scan_checks=_BUILT_IN_SCAN_CHECKS,
         null_reasons=reasons,
     )
+
+
+# --- Watchlist tools ---
+
+
+def _watchlist_response(db: Session) -> WatchlistResponse:
+    rows = (
+        db.query(WatchlistTicker)
+        .order_by(WatchlistTicker.added_at, WatchlistTicker.ticker)
+        .all()
+    )
+    tickers = [WatchlistItem(ticker=row.ticker, added_at=row.added_at) for row in rows]
+    return WatchlistResponse(
+        as_of=_now(),
+        source=WATCHLIST_SOURCE,
+        count=len(tickers),
+        max_tickers=MAX_WATCHLIST_TICKERS,
+        tickers=tickers,
+    )
+
+
+def get_watchlist(db: Session) -> WatchlistResponse:
+    return _watchlist_response(db)
+
+
+def _clean_watchlist_ticker(raw: str) -> str:
+    ticker = normalize_ticker(raw)
+    if not ticker:
+        raise InvalidInputError("Give a ticker.")
+    if not _TICKER_RE.fullmatch(ticker):
+        raise InvalidInputError(f"{ticker} is not a valid ticker symbol.")
+    return ticker
+
+
+def _validate_optionable(db: Session, ticker: str) -> None:
+    """Confirm Schwab lists an option chain for ``ticker``. Raises on refusal."""
+    client, reason = get_readonly_client(db)
+    if client is None:
+        raise InvalidInputError(
+            reason
+            or "schwab_unavailable: Schwab market data is not available. "
+            "Reconnect Schwab in Regress settings and try again."
+        )
+    if not isinstance(client, ReadOnlySchwabClient):
+        # QA stub feed. It has no universe of optionable symbols, so do not
+        # second-guess the caller: any syntactically valid ticker is accepted.
+        return
+    try:
+        chain = client.get_option_chain(ticker, contract_type="ALL")
+    except SchwabClientError:
+        raise InvalidInputError(
+            f"{ticker} is not a tradable optionable symbol on Schwab."
+        ) from None
+    except Exception as exc:  # noqa: BLE001 — a transient failure is not a refusal.
+        logger.warning(
+            "mcp.watchlist_validate",
+            extra={
+                "event": "mcp.watchlist_validate",
+                "outcome": "failed",
+                "error_class": type(exc).__name__,
+            },
+        )
+        raise InvalidInputError(
+            "Could not validate the ticker with Schwab right now. Try again later."
+        ) from None
+    if not (chain.get("callExpDateMap") or chain.get("putExpDateMap")):
+        raise InvalidInputError(
+            f"{ticker} has no option chain on Schwab, so it is not optionable."
+        )
+
+
+def add_to_watchlist(db: Session, raw_ticker: str) -> WatchlistResponse:
+    """Normalize, validate, and add ``raw_ticker`` to the watchlist.
+
+    Reuses the same persistence path as the web UI (:func:`add_ticker`) so
+    the watchlist row the MCP tool writes is identical to one the UI writes.
+    """
+    ticker = _clean_watchlist_ticker(raw_ticker)
+    current = list_watchlist(db)
+    if ticker in current:
+        raise InvalidInputError(f"{ticker} is already on the watchlist.")
+    if len(current) >= MAX_WATCHLIST_TICKERS:
+        raise InvalidInputError(
+            f"The watchlist already has {MAX_WATCHLIST_TICKERS} tickers, "
+            "which is the scan cap. Remove one first."
+        )
+    _validate_optionable(db, ticker)
+    add_ticker(db, ticker)
+    return _watchlist_response(db)
+
+
+def remove_from_watchlist(db: Session, raw_ticker: str) -> WatchlistResponse:
+    """Normalize and remove ``raw_ticker`` from the watchlist.
+
+    Reuses the same persistence path as the web UI (:func:`remove_ticker`).
+    Only the ``watchlist`` row is touched; positions, trades and journal
+    entries for that ticker are never read or changed.
+    """
+    ticker = _clean_watchlist_ticker(raw_ticker)
+    if ticker not in list_watchlist(db):
+        raise InvalidInputError(f"{ticker} is not on the watchlist.")
+    remove_ticker(db, ticker)
+    return _watchlist_response(db)
 
 
 # --- set_rules ---
