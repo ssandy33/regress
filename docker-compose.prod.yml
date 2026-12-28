@@ -101,6 +101,7 @@ services:
       # pricing path is unreachable on prod by configuration.
       - APP_ENV=production
       - FRED_API_KEY=${FRED_API_KEY}
+      - ALPHA_VANTAGE_API_KEY=${ALPHA_VANTAGE_API_KEY:-}
       - DATABASE_URL=sqlite:///./data/regression_tool.db
       - NEXTAUTH_SECRET=${NEXTAUTH_SECRET:-}
       - ALLOWED_USERS=${ALLOWED_USERS:-}

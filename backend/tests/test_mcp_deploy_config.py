@@ -77,3 +77,36 @@ def test_only_the_prod_deploy_gets_the_mcp_secrets():
     assert not names & set(jobs["deploy-qa"]["secrets"])
     script = (workflows / "_deploy-ssh.yml").read_text()
     assert script.index("bash deploy/save-mcp-env.sh </dev/null") < script.index("up -d --force")
+
+
+def _save_earnings_key(tmp_path, before: str, **values) -> str:
+    env_file = tmp_path / ".env"
+    env_file.write_text(before)
+    result = subprocess.run(
+        ["bash", str(ROOT / "deploy" / "save-earnings-key.sh")],
+        cwd=tmp_path, env={"PATH": "/usr/bin:/bin", **values},
+        capture_output=True, text=True, check=True,
+    )
+    assert "k3y" not in result.stdout + result.stderr
+    return env_file.read_text()
+
+
+@pytest.mark.unit
+def test_save_earnings_key_replaces_only_its_own_line(tmp_path):
+    before = "DOMAIN=x.test\nALPHA_VANTAGE_API_KEY=\nMCP_GITHUB_CLIENT_ID=id"
+    after = "DOMAIN=x.test\nMCP_GITHUB_CLIENT_ID=id\nALPHA_VANTAGE_API_KEY=k3y\n"
+    assert _save_earnings_key(tmp_path, before, ALPHA_VANTAGE_API_KEY="k3y") == after
+    assert _save_earnings_key(tmp_path, after) == after  # no key supplied
+
+
+@pytest.mark.unit
+def test_prod_backend_gets_the_earnings_key():
+    backend = yaml.safe_load((ROOT / "docker-compose.prod.yml").read_text())["services"]["backend"]
+    assert "ALPHA_VANTAGE_API_KEY=${ALPHA_VANTAGE_API_KEY:-}" in backend["environment"]
+    workflows = ROOT / ".github" / "workflows"
+    jobs = yaml.safe_load((workflows / "deploy.yml").read_text())["jobs"]
+    assert "ALPHA_VANTAGE_API_KEY" in jobs["deploy-prod"]["secrets"]
+    script = (workflows / "_deploy-ssh.yml").read_text()
+    assert script.index("bash deploy/save-earnings-key.sh </dev/null") < script.index(
+        "up -d --force"
+    )
