@@ -67,13 +67,14 @@ Each event sent to Axiom is a JSON object with at least:
 | `_time` | RFC3339 timestamp with millisecond precision (from `LogRecord.created`) |
 | `level` | `info`, `warning`, `error`, etc. (lower-cased `LogRecord.levelname`) |
 | `service` | Always `regression-tool` |
+| `env` | `production`, `qa` or `development`, so production and QA can share a dataset |
 | `module` | Python module name (`LogRecord.module`) |
 | `logger` | Full logger name |
 | `message` | Formatted log message |
 | `request_id` | Request correlation ID (or `-` when not in a request context) |
 | `exception` | Traceback text (only present when `exc_info` is set) |
 
-Any additional `extra={...}` fields passed at the call site (e.g. `logger.info("synced", extra={"count": 42})`) are merged in. Non-JSON-serializable values are coerced via `repr()` rather than dropped.
+`event`, `outcome`, `method`, `path`, `status_code`, `duration_ms` and `error_class` passed in `extra={...}` become their own fields. Everything else in `extra` goes into one JSON string, `ctx`, capped at 16 KB; query it with `parse_json(ctx)`. Axiom caps the number of fields in a dataset and rejects events that would exceed it, so new log keys must not add fields. Non-JSON-serializable values are coerced via `repr()` rather than dropped.
 
 ## Troubleshooting
 
