@@ -1,0 +1,240 @@
+name: _post-deploy-verify
+
+# Reusable, read-only check of a live stack (#504). Called by deploy.yml after a
+# QA or production deploy.
+#
+# A failed check does NOT fail this workflow. It is reported through the
+# `overall_status` output, so the caller can always read it: deploy.yml rolls
+# production back on 'failed', then turns the run red in `notify-failure`.
+#
+# The job itself fails only when the checks could not be run (checkout, npm or a
+# browser install broke). `overall_status` is then EMPTY: that says nothing about
+# the release, so it alerts but never rolls back.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "GitHub Environment name (qa | production)"
+        required: true
+        type: string
+      base_url:
+        description: "Public URL of the stack, e.g. https://qa.regression.shawnjsandy.com"
+        required: true
+        type: string
+      run_mcp_smoke:
+        description: "Check /mcp. Production only: Caddy does not route it on QA"
+        required: false
+        type: boolean
+        default: false
+      deployed_ref:
+        description: "Tag or commit that was deployed, shown in the run summary"
+        required: false
+        type: string
+        default: ""
+    # All optional: without them the signed-in checks are skipped, not failed.
+    # QA and production sign-ins differ, so set these as Environment secrets.
+    secrets:
+      MCP_LIVE_ACCESS_TOKEN:
+        required: false
+      LIVE_SESSION_COOKIE:
+        required: false
+      LIVE_SESSION_COOKIE_NAME:
+        required: false
+      LIVE_STORAGE_STATE_B64:
+        required: false
+      # Not used here; the caller's notify-failure job posts the alert.
+      SLACK_WEBHOOK_URL:
+        required: false
+    outputs:
+      overall_status:
+        description: "passed | skipped | failed (empty if the checks could not be run)"
+        value: ${{ jobs.verify.outputs.overall_status }}
+      mcp_status:
+        description: "passed | skipped | failed"
+        value: ${{ jobs.verify.outputs.mcp_status }}
+      playwright_status:
+        description: "passed | skipped | failed"
+        value: ${{ jobs.verify.outputs.playwright_status }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}     # gives access to its Environment secrets
+    outputs:
+      overall_status: ${{ steps.overall.outputs.overall_status }}
+      mcp_status: ${{ steps.overall.outputs.mcp_status }}
+      playwright_status: ${{ steps.overall.outputs.playwright_status }}
+    env:
+      BASE_URL: ${{ inputs.base_url }}
+      RUN_MCP_SMOKE: ${{ inputs.run_mcp_smoke }}
+    steps:
+      # Every check below has continue-on-error, so one failure doesn't hide the
+      # others. The last step reads each step's outcome.
+      - name: Public checks (no sign-in)
+        id: public
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set -uo pipefail
+          base="${BASE_URL%/}"
+
+          # expect_status <label> <wanted code> <curl args...>
+          # Retries while Caddy and the containers warm up.
+          expect_status() {
+            local label="$1" want="$2" code="" attempt
+            shift 2
+            for attempt in $(seq 1 "${ATTEMPTS:-10}"); do
+              code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$@") || true
+              echo "${label}: attempt ${attempt}, HTTP ${code} (want ${want})"
+              [ "${code}" = "${want}" ] && return 0
+              sleep "${RETRY_SECONDS:-6}"
+            done
+            echo "::error::${label} returned HTTP ${code}, expected ${want}"
+            return 1
+          }
+
+          failed=0
+          expect_status "GET /auth/signin" 200 "${base}/auth/signin" || failed=1
+          if [ "${RUN_MCP_SMOKE}" = "true" ]; then
+            expect_status "POST /mcp without a token" 401 \
+              -X POST "${base}/mcp" \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json, text/event-stream' \
+              --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' || failed=1
+          fi
+          exit "${failed}"
+
+      - name: Check out the smoke tests
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v5
+
+      # Standard library only, so there is nothing to install. The script writes
+      # its own `status` output, and exits 0 when it skips for lack of a token.
+      - name: Live MCP smoke
+        id: mcp
+        if: inputs.run_mcp_smoke && steps.checkout.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          MCP_LIVE_BASE_URL: ${{ inputs.base_url }}
+          MCP_LIVE_ACCESS_TOKEN: ${{ secrets.MCP_LIVE_ACCESS_TOKEN }}
+        run: python backend/scripts/mcp_live_smoke.py
+
+      - name: Look for the live Playwright suite
+        id: suite
+        if: steps.checkout.outcome == 'success'
+        run: |
+          if [ -f frontend/playwright.live.config.js ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::frontend/playwright.live.config.js does not exist yet (#503), so the live Playwright smoke was skipped."
+          fi
+
+      - name: Set up Node.js
+        id: node
+        if: steps.suite.outputs.present == 'true'
+        continue-on-error: true
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Playwright
+        id: install
+        if: steps.node.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      # Without a session the suite still runs its public specs and skips the rest.
+      - name: Live Playwright smoke
+        id: playwright
+        if: steps.install.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        working-directory: frontend
+        env:
+          LIVE_BASE_URL: ${{ inputs.base_url }}
+          LIVE_SESSION_COOKIE: ${{ secrets.LIVE_SESSION_COOKIE }}
+          LIVE_SESSION_COOKIE_NAME: ${{ secrets.LIVE_SESSION_COOKIE_NAME }}
+          LIVE_STORAGE_STATE_B64: ${{ secrets.LIVE_STORAGE_STATE_B64 }}
+        run: |
+          if [ -n "${LIVE_SESSION_COOKIE//[[:space:]]/}${LIVE_STORAGE_STATE_B64//[[:space:]]/}" ]; then
+            echo "signed_in=true" >> "$GITHUB_OUTPUT"
+          fi
+          npm run test:e2e:live
+
+      - name: Work out the overall status
+        id: overall
+        if: ${{ !cancelled() }}
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          DEPLOYED_REF: ${{ inputs.deployed_ref }}
+          PUBLIC_OUTCOME: ${{ steps.public.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          MCP_OUTCOME: ${{ steps.mcp.outcome }}
+          MCP_REPORTED: ${{ steps.mcp.outputs.status }}
+          NODE_OUTCOME: ${{ steps.node.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          PLAYWRIGHT_OUTCOME: ${{ steps.playwright.outcome }}
+          PLAYWRIGHT_SIGNED_IN: ${{ steps.playwright.outputs.signed_in }}
+        run: |
+          set -euo pipefail
+
+          case "${MCP_OUTCOME}" in
+            failure) mcp=failed ;;
+            success) mcp="${MCP_REPORTED:-failed}" ;;
+            *) mcp=skipped ;;
+          esac
+
+          case "${PLAYWRIGHT_OUTCOME}" in
+            failure) playwright=failed ;;
+            success) if [ "${PLAYWRIGHT_SIGNED_IN}" = "true" ]; then playwright=passed; else playwright=skipped; fi ;;
+            *) playwright=skipped ;;
+          esac
+
+          setup_broken=false
+          for outcome in "${CHECKOUT_OUTCOME}" "${NODE_OUTCOME}" "${INSTALL_OUTCOME}"; do
+            if [ "${outcome}" = "failure" ]; then setup_broken=true; fi
+          done
+
+          # 'skipped' means no signed-in suite ran at all.
+          if [ "${PUBLIC_OUTCOME}" != "success" ] || [ "${mcp}" = "failed" ] || [ "${playwright}" = "failed" ]; then
+            overall=failed
+          elif [ "${setup_broken}" = "true" ]; then
+            overall=""
+          elif [ "${mcp}" = "passed" ] || [ "${playwright}" = "passed" ]; then
+            overall=passed
+          else
+            overall=skipped
+          fi
+
+          {
+            echo "overall_status=${overall}"
+            echo "mcp_status=${mcp}"
+            echo "playwright_status=${playwright}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Post-deploy verification: ${ENVIRONMENT} — ${overall:-could not run}"
+            echo "- Deployed: \`${DEPLOYED_REF:-unknown}\` at ${BASE_URL}"
+            echo "- Public checks: ${PUBLIC_OUTCOME}"
+            echo "- MCP smoke: ${mcp}"
+            echo "- Playwright smoke: ${playwright}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          case "${overall}" in
+            failed) echo "::error::Post-deploy verification of ${ENVIRONMENT} failed." ;;
+            skipped) echo "::warning::No signed-in checks ran on ${ENVIRONMENT}: only the public checks passed." ;;
+            "") echo "::error::The post-deploy checks could not be set up, so ${ENVIRONMENT} is not verified."; exit 1 ;;
+          esac

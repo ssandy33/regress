@@ -54,3 +54,48 @@ docker builder prune -af
 
 This removes **all** build cache (not just cache older than 168h), so the next
 CI build will be a cold build. Use only when the bounded prune is not enough.
+
+## Post-deploy verification and rollback (#504)
+
+After each deploy, `_post-deploy-verify.yml` checks the live site:
+
+| Result | Meaning | Effect |
+|---|---|---|
+| `passed` | A signed-in suite ran and nothing failed | None |
+| `skipped` | Public checks passed, no signed-in suite ran (missing credentials) | Warning only |
+| `failed` | A check failed | Alert and red run; **prod is rolled back** |
+| empty | The checks could not be set up (npm, GitHub) | Alert and red run, no rollback |
+
+A commit whose QA verification failed can't be promoted to prod until it passes. If
+the cause wasn't the code, re-run the `verify-qa` job itself, not "failed jobs":
+the verify job reports failure as an output, so GitHub shows it as green.
+
+### Secrets
+
+All are optional. Set the first four per GitHub Environment (`qa`, `production`),
+because each site has its own sign-ins.
+
+- `MCP_LIVE_ACCESS_TOKEN` (production): see the warning below.
+- `LIVE_SESSION_COOKIE`, or `LIVE_STORAGE_STATE_B64`; optionally `LIVE_SESSION_COOKIE_NAME`.
+- `SLACK_WEBHOOK_URL` (repository): a webhook created for `#bot-reports`. Without it,
+  alerts still arrive as GitHub issues labeled `post-deploy-alert`.
+
+**An expired credential counts as a failure, so it rolls prod back.** MCP access
+tokens last one hour: set a fresh one just before a release and delete it after. An
+expired Schwab sign-in also fails the MCP smoke.
+
+### What a rollback does
+
+It redeploys the newest earlier full release whose own Deploy run succeeded, using
+the image digests promoted under that tag, then checks the site again. It does not
+restore the database: the older code runs against the current data.
+
+It covers a deploy that finished but fails verification. If `deploy-prod` itself
+fails, nothing is rolled back.
+
+### Rolling back by hand
+
+Run the Deploy workflow with `environment: production` and `ref` set to the older
+release tag.
+That deploy is verified too, so if its checks also fail, prod moves back one more
+release. Remove an expired credential first.
