@@ -71,6 +71,14 @@ function cachePill(cache) {
       title: hover,
     };
   }
+  if ((cache.displayed_last_session ?? 0) > 0) {
+    return {
+      state: 'neutral',
+      label: 'Last session',
+      freshnessState: 'last_session',
+      title: `Market closed. Oldest quote: ${stalestSymbol} · ${formatQuoteAge(stalestAge)} ago`,
+    };
+  }
   return { state: 'ok', label: 'Quotes fresh', freshnessState: 'fresh' };
 }
 

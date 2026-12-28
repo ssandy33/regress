@@ -12,6 +12,7 @@ from typing import Iterable, Literal
 from zoneinfo import ZoneInfo
 
 from app.services.greeks import calculate_greeks
+from app.services.quote_freshness import read_quote_time_ms
 from app.services.rule_monitor import evaluate_leg_rules
 from app.utils.parsing import to_float
 
@@ -490,6 +491,7 @@ def build_option_leg_index(
       and a Black-Scholes fallback when the chain omits it but IV + spot are
       present (see :func:`resolve_leg_delta`). ``None`` when unresolvable.
     - ``delta_source``: ``"market"`` | ``"calculated"`` | ``None``.
+    - ``quote_time_ms``: the contract's own quote time, ``None`` when not sent.
 
     ``spots_by_ticker`` supplies the per-ticker underlying price needed for the
     Black-Scholes delta fallback (the chain node does not carry spot). When a
@@ -542,6 +544,7 @@ def build_option_leg_index(
                         "mid": mid,
                         "delta": delta,
                         "delta_source": delta_source,
+                        "quote_time_ms": read_quote_time_ms(contract),
                     }
     return index
 
@@ -677,10 +680,12 @@ def derive_open_legs(
                 current_mid = entry.get("mid")
                 current_delta = entry.get("delta")
                 delta_source = entry.get("delta_source")
+                quote_time_ms = entry.get("quote_time_ms")
             else:
                 current_mid = entry
                 current_delta = None
                 delta_source = None
+                quote_time_ms = None
             profit_target_status = build_profit_target_status(
                 premium=trade.get("premium"),
                 current_mid=current_mid,
@@ -725,6 +730,8 @@ def derive_open_legs(
                     # by the BTC detail endpoint (issue #244). The dashboard
                     # ignores this key, so it cannot regress #240.
                     "current_mid": current_mid,
+                    # When that mid was quoted, for the MCP connector.
+                    "quote_time_ms": quote_time_ms,
                     # Shared delta interface (issue #318 / #319). `delta` and
                     # `delta_source` are the fields #319's BTC decision math
                     # consumes off this identical leg path; `assignment_depth`

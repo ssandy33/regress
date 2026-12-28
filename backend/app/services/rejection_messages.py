@@ -234,8 +234,8 @@ def _fmt_return_below_target(raw: str, ctx: HumanizeContext) -> str:
     pct = float(match.group("pct"))
     min_pct = float(match.group("min"))
     return (
-        f"Premium is only {pct:.2f}% of capital — below your "
-        f"{min_pct:.1f}% target return."
+        f"Premium is only {pct:.2f}% of capital a month — below your "
+        f"{min_pct:.1f}% target monthly return."
     )
 
 

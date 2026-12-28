@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.models.database import Base
+from app.models.database import AppSetting, Base
 from app.models.schemas import (
     PositionCreate,
     PositionUpdate,
@@ -419,6 +419,15 @@ def test_min_compliant_cc_strike(db_session):
     result = get_position(db_session, position["id"])
     # adjusted = 5000 - 350 = 4650, min_cc = (4650/100) * 1.10 = 51.15
     assert result["min_compliant_cc_strike"] == 51.15
+
+
+@pytest.mark.integration
+def test_min_compliant_cc_strike_uses_the_saved_rule(db_session):
+    position = _create_sample_position(db_session, broker_cost_basis=5000.0, shares=100)
+    db_session.add(AppSetting(key="rules_config", value='{"entry": {"min_call_distance_pct": 5}}'))
+    db_session.commit()
+    assert get_position(db_session, position["id"])["min_compliant_cc_strike"] == 52.5
+    assert get_positions(db_session)[0]["min_compliant_cc_strike"] == 52.5
 
 
 # --- Input validation ---

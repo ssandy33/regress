@@ -2,8 +2,9 @@ import csv
 import io
 import json
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
-from typing import Optional
+from typing import Literal, Optional
 
 import requests
 from sqlalchemy.exc import SQLAlchemyError
@@ -79,11 +80,31 @@ def _write_db_cache(symbol: str, earnings_date: Optional[str], fetched_at: datet
         logger.debug("Failed to write earnings cache to DB for %s: %s", symbol, e)
 
 
+@dataclass(frozen=True)
+class EarningsLookup:
+    status: Literal["found", "none_scheduled", "no_api_key", "unavailable"]
+    date: Optional[str] = None
+
+
+def _known(earnings_date: Optional[str]) -> EarningsLookup:
+    """Wrap a definite answer from Alpha Vantage, where ``None`` means none scheduled."""
+    return EarningsLookup("found" if earnings_date else "none_scheduled", earnings_date)
+
+
 def get_next_earnings_date(symbol: str) -> Optional[str]:
     """Fetch the next earnings date for a symbol via Alpha Vantage.
 
     Returns an ISO date string (YYYY-MM-DD) or None if unavailable.
     Uses a two-tier cache: in-memory hot cache backed by SQLite persistence.
+    """
+    return lookup_next_earnings_date(symbol).date
+
+
+def lookup_next_earnings_date(symbol: str, *, save: bool = True) -> EarningsLookup:
+    """Like :func:`get_next_earnings_date`, but also says why there is no date.
+
+    With ``save=False`` a fetched date is kept in memory only and never written to
+    the database, which is what the read-only MCP connector needs.
     """
     now = datetime.now(timezone.utc)
 
@@ -91,7 +112,7 @@ def get_next_earnings_date(symbol: str) -> Optional[str]:
     if symbol in _cache:
         cached_date, fetched_at = _cache[symbol]
         if now - fetched_at < _CACHE_TTL:
-            return cached_date
+            return _known(cached_date)
 
     # Tier 2: SQLite durable cache
     db_entry = _read_db_cache(symbol)
@@ -99,12 +120,12 @@ def get_next_earnings_date(symbol: str) -> Optional[str]:
         cached_date, fetched_at = db_entry
         if now - fetched_at < _CACHE_TTL:
             _cache[symbol] = (cached_date, fetched_at)
-            return cached_date
+            return _known(cached_date)
 
     api_key = get_alpha_vantage_api_key()
     if not api_key:
         logger.warning("Alpha Vantage API key not configured; skipping earnings lookup for %s", symbol)
-        return None
+        return EarningsLookup("no_api_key")
 
     try:
         resp = requests.get(
@@ -131,7 +152,7 @@ def get_next_earnings_date(symbol: str) -> Optional[str]:
                 )
                 if error_msg:
                     logger.warning("Alpha Vantage returned error for %s: %s", symbol, error_msg)
-                    return None
+                    return EarningsLookup("unavailable")
             except ValueError:
                 pass
 
@@ -141,7 +162,7 @@ def get_next_earnings_date(symbol: str) -> Optional[str]:
         # Validate CSV header contains expected field
         if reader.fieldnames is None or "reportDate" not in reader.fieldnames:
             logger.warning("Alpha Vantage CSV missing 'reportDate' header for %s", symbol)
-            return None
+            return EarningsLookup("unavailable")
 
         future_dates = []
         for row in reader:
@@ -157,15 +178,16 @@ def get_next_earnings_date(symbol: str) -> Optional[str]:
 
         result = min(future_dates).strftime("%Y-%m-%d") if future_dates else None
 
-        # Cache successful result in both tiers
+        # Cache successful result
         _cache[symbol] = (result, now)
-        _write_db_cache(symbol, result, now)
-        return result
+        if save:
+            _write_db_cache(symbol, result, now)
+        return _known(result)
 
     except Exception as e:
-        logger.warning("Alpha Vantage earnings lookup failed for %s: %s", symbol, e)
+        logger.warning("Alpha Vantage earnings lookup failed for %s: %s", symbol, type(e).__name__)
         # Don't cache transient failures — allow retry on next call
-        return None
+        return EarningsLookup("unavailable")
 
 
 def get_cached_next_earnings_date(symbol: str) -> Optional[str]:
