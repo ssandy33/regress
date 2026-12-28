@@ -89,10 +89,12 @@ def mcp_app(tmp_path, monkeypatch):
     readonly_engine.dispose()
 
 
-def issue(session_factory, username="Owner") -> store.TokenPair:
+def issue(
+    session_factory, username="Owner", scope="regress:read"
+) -> store.TokenPair:
     with session_factory() as db:
         return store.issue_tokens(
-            db, client_id="c1", username=username, scope="regress:read", family_id="f1"
+            db, client_id="c1", username=username, scope=scope, family_id="f1"
         )
 
 
@@ -141,9 +143,10 @@ def github_callback(client, authorize_response, login="owner"):
         return client.get("/oauth/github/callback", params={"state": state, "code": "gh"})
 
 
-def approve(client, page, decision="approve"):
+def approve(client, page, decision="approve", grant_scope=()):
     form_token = re.search(r'name="token" value="([^"]+)"', page.text).group(1)
-    return client.post("/oauth/approve", data={"token": form_token, "decision": decision})
+    data = {"token": form_token, "decision": decision, "grant_scope": list(grant_scope)}
+    return client.post("/oauth/approve", data=data)
 
 
 def query_of(response) -> dict[str, str]:

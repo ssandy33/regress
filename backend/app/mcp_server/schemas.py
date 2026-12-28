@@ -313,3 +313,16 @@ class SetRulesResponse(ToolResponse):
     rules: RulesConfig = Field(
         description="The full resulting rules, in the same shape as get_rules."
     )
+
+
+class WatchlistItem(BaseModel):
+    ticker: str
+    added_at: str = Field(description="When the ticker was added (UTC, ISO 8601).")
+
+
+class WatchlistResponse(ToolResponse):
+    count: int = Field(description="How many tickers the watchlist has now.")
+    max_tickers: int = Field(
+        description="The cap: the watchlist can hold this many tickers, no more."
+    )
+    tickers: list[WatchlistItem]
