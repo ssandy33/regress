@@ -1,0 +1,536 @@
+{
+  "tables": {
+    "app_settings": {
+      "columns": {
+        "key": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "value": {
+          "nullable": false,
+          "server_default": null,
+          "type": "TEXT"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE app_settings (\n\t\"key\" VARCHAR NOT NULL, \n\tvalue TEXT NOT NULL, \n\tPRIMARY KEY (\"key\")\n)"
+      ],
+      "primary_key": [
+        "key"
+      ],
+      "unique": []
+    },
+    "cache": {
+      "columns": {
+        "asset_key": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "data": {
+          "nullable": false,
+          "server_default": null,
+          "type": "TEXT"
+        },
+        "fetched_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "source_frequency": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "source_name": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE cache (\n\tasset_key VARCHAR NOT NULL, \n\tdata TEXT NOT NULL, \n\tfetched_at VARCHAR NOT NULL, \n\tsource_frequency VARCHAR NOT NULL, \n\tsource_name VARCHAR NOT NULL, \n\tPRIMARY KEY (asset_key)\n)"
+      ],
+      "primary_key": [
+        "asset_key"
+      ],
+      "unique": []
+    },
+    "mcp_oauth_clients": {
+      "columns": {
+        "client_id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "client_name": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "created_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "redirect_uris": {
+          "nullable": false,
+          "server_default": null,
+          "type": "TEXT"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE mcp_oauth_clients (\n\tclient_id VARCHAR NOT NULL, \n\tclient_name VARCHAR NOT NULL, \n\tredirect_uris TEXT NOT NULL, \n\tcreated_at INTEGER NOT NULL, \n\tPRIMARY KEY (client_id)\n)"
+      ],
+      "primary_key": [
+        "client_id"
+      ],
+      "unique": []
+    },
+    "mcp_oauth_tokens": {
+      "columns": {
+        "client_id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "expires_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "family_id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "kind": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "revoked_at": {
+          "nullable": true,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "scope": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "token_hash": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "used_at": {
+          "nullable": true,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "username": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE mcp_oauth_tokens (\n\ttoken_hash VARCHAR NOT NULL, \n\tkind VARCHAR NOT NULL, \n\tfamily_id VARCHAR NOT NULL, \n\tclient_id VARCHAR NOT NULL, \n\tusername VARCHAR NOT NULL, \n\tscope VARCHAR NOT NULL, \n\texpires_at INTEGER NOT NULL, \n\tused_at INTEGER, \n\trevoked_at INTEGER, \n\tPRIMARY KEY (token_hash)\n)",
+        "CREATE INDEX ix_mcp_oauth_tokens_client_id ON mcp_oauth_tokens (client_id)",
+        "CREATE INDEX ix_mcp_oauth_tokens_family_id ON mcp_oauth_tokens (family_id)"
+      ],
+      "primary_key": [
+        "token_hash"
+      ],
+      "unique": []
+    },
+    "option_mark_stubs": {
+      "columns": {
+        "delta": {
+          "nullable": true,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "expiration": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "mid": {
+          "nullable": false,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "option_type": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "strike": {
+          "nullable": false,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "ticker": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE option_mark_stubs (\n\tid VARCHAR NOT NULL, \n\tticker VARCHAR NOT NULL, \n\tstrike FLOAT NOT NULL, \n\texpiration VARCHAR NOT NULL, \n\toption_type VARCHAR NOT NULL, \n\tmid FLOAT NOT NULL, \n\tdelta FLOAT, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_option_mark_stub_leg UNIQUE (ticker, strike, expiration, option_type)\n)",
+        "CREATE INDEX ix_option_mark_stubs_ticker ON option_mark_stubs (ticker)"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "unique": [
+        [
+          "expiration",
+          "option_type",
+          "strike",
+          "ticker"
+        ]
+      ]
+    },
+    "position_notes": {
+      "columns": {
+        "body": {
+          "nullable": false,
+          "server_default": null,
+          "type": "TEXT"
+        },
+        "id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "position_id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "updated_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "updated_by": {
+          "nullable": true,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "version": {
+          "nullable": false,
+          "server_default": null,
+          "type": "INTEGER"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE position_notes (\n\tid VARCHAR NOT NULL, \n\tposition_id VARCHAR NOT NULL, \n\tbody TEXT NOT NULL, \n\tversion INTEGER NOT NULL, \n\tupdated_at VARCHAR NOT NULL, \n\tupdated_by VARCHAR, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(position_id) REFERENCES positions (id)\n)",
+        "CREATE UNIQUE INDEX ix_position_notes_position_id ON position_notes (position_id)"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "unique": [
+        [
+          "position_id"
+        ]
+      ]
+    },
+    "positions": {
+      "columns": {
+        "broker_cost_basis": {
+          "nullable": false,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "closed_at": {
+          "nullable": true,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "notes": {
+          "nullable": true,
+          "server_default": null,
+          "type": "TEXT"
+        },
+        "opened_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "shares": {
+          "nullable": false,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "status": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "strategy": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "ticker": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE positions (\n\tid VARCHAR NOT NULL, \n\tticker VARCHAR NOT NULL, \n\tshares INTEGER NOT NULL, \n\tbroker_cost_basis FLOAT NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tstrategy VARCHAR NOT NULL, \n\topened_at VARCHAR NOT NULL, \n\tclosed_at VARCHAR, \n\tnotes TEXT, \n\tPRIMARY KEY (id)\n)"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "unique": []
+    },
+    "quote_stubs": {
+      "columns": {
+        "close_price": {
+          "nullable": true,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "last_price": {
+          "nullable": false,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "net_change": {
+          "nullable": true,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "net_pct": {
+          "nullable": true,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "quote_time": {
+          "nullable": true,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "ticker": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE quote_stubs (\n\tticker VARCHAR NOT NULL, \n\tlast_price FLOAT NOT NULL, \n\tclose_price FLOAT, \n\tnet_change FLOAT, \n\tnet_pct FLOAT, \n\tquote_time VARCHAR, \n\tPRIMARY KEY (ticker)\n)"
+      ],
+      "primary_key": [
+        "ticker"
+      ],
+      "unique": []
+    },
+    "sessions": {
+      "columns": {
+        "config": {
+          "nullable": false,
+          "server_default": null,
+          "type": "TEXT"
+        },
+        "created_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "name": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "results": {
+          "nullable": true,
+          "server_default": null,
+          "type": "TEXT"
+        },
+        "updated_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE sessions (\n\tid VARCHAR NOT NULL, \n\tname VARCHAR NOT NULL, \n\tconfig TEXT NOT NULL, \n\tresults TEXT, \n\tcreated_at VARCHAR NOT NULL, \n\tupdated_at VARCHAR NOT NULL, \n\tPRIMARY KEY (id)\n)"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "unique": []
+    },
+    "trade_entry_compliance": {
+      "columns": {
+        "compliant": {
+          "nullable": false,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "delta_at_entry": {
+          "nullable": true,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "dte_at_entry": {
+          "nullable": false,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "earnings_buffer_days": {
+          "nullable": true,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "entry_rules_snapshot": {
+          "nullable": false,
+          "server_default": null,
+          "type": "TEXT"
+        },
+        "evaluated_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "failed_rules": {
+          "nullable": false,
+          "server_default": null,
+          "type": "TEXT"
+        },
+        "monthly_return_pct": {
+          "nullable": false,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "trade_id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE trade_entry_compliance (\n\ttrade_id VARCHAR NOT NULL, \n\tevaluated_at VARCHAR NOT NULL, \n\tdte_at_entry INTEGER NOT NULL, \n\tdelta_at_entry FLOAT, \n\tmonthly_return_pct FLOAT NOT NULL, \n\tearnings_buffer_days INTEGER, \n\tcompliant INTEGER NOT NULL, \n\tfailed_rules TEXT NOT NULL, \n\tentry_rules_snapshot TEXT NOT NULL, \n\tPRIMARY KEY (trade_id), \n\tFOREIGN KEY(trade_id) REFERENCES trades (id) ON DELETE CASCADE\n)"
+      ],
+      "primary_key": [
+        "trade_id"
+      ],
+      "unique": []
+    },
+    "trades": {
+      "columns": {
+        "close_reason": {
+          "nullable": true,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "closed_at": {
+          "nullable": true,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "expiration": {
+          "nullable": true,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "fees": {
+          "nullable": false,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "opened_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "position_id": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "premium": {
+          "nullable": false,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "quantity": {
+          "nullable": false,
+          "server_default": null,
+          "type": "INTEGER"
+        },
+        "strike": {
+          "nullable": true,
+          "server_default": null,
+          "type": "FLOAT"
+        },
+        "trade_type": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "unit_amount": {
+          "nullable": true,
+          "server_default": null,
+          "type": "FLOAT"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE trades (\n\tid VARCHAR NOT NULL, \n\tposition_id VARCHAR NOT NULL, \n\ttrade_type VARCHAR NOT NULL, \n\tstrike FLOAT, \n\texpiration VARCHAR, \n\tpremium FLOAT NOT NULL, \n\tunit_amount FLOAT, \n\tfees FLOAT NOT NULL, \n\tquantity INTEGER NOT NULL, \n\topened_at VARCHAR NOT NULL, \n\tclosed_at VARCHAR, \n\tclose_reason VARCHAR, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(position_id) REFERENCES positions (id)\n)"
+      ],
+      "primary_key": [
+        "id"
+      ],
+      "unique": []
+    },
+    "watchlist": {
+      "columns": {
+        "added_at": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        },
+        "ticker": {
+          "nullable": false,
+          "server_default": null,
+          "type": "VARCHAR"
+        }
+      },
+      "ddl": [
+        "CREATE TABLE watchlist (\n\tticker VARCHAR NOT NULL, \n\tadded_at VARCHAR NOT NULL, \n\tPRIMARY KEY (ticker)\n)"
+      ],
+      "primary_key": [
+        "ticker"
+      ],
+      "unique": []
+    }
+  }
+}
