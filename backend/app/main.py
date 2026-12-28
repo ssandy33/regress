@@ -57,19 +57,19 @@ def _pre_cache_common_assets():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
+
+    # Snapshot before init_db() can touch the schema (issue #508). A failure
+    # here aborts startup: migrating without a restore point is not reversible.
+    # No-op when the database file does not exist yet. Plaintext tokens are
+    # encrypted inside the snapshot when a key is set.
+    backup_name = create_backup()
+    if backup_name:
+        logger.info(f"Startup backup created: {backup_name}")
+
     init_db()
 
-    # Security checks first — must run before backup to avoid
-    # snapshotting plaintext tokens and to enforce fail-closed
+    # Fail-closed check for Schwab tokens stored without an encryption key
     _run_security_checks()
-
-    # Create startup backup (now tokens are encrypted if key is set)
-    try:
-        backup_name = create_backup()
-        if backup_name:
-            logger.info(f"Startup backup created: {backup_name}")
-    except Exception as e:
-        logger.warning(f"Startup backup failed: {e}")
 
     # Send Slack startup notification (no-op when not configured)
     from app.services.slack_notifier import get_slack_notifier
