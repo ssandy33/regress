@@ -32,10 +32,11 @@ from app.mcp_auth.config import (
     PROTECTED_RESOURCE_PATH,
     SCOPE_READ,
     SUPPORTED_SCOPES,
-    allowed_redirect_uris,
     is_mcp_enabled,
+    is_redirect_uri_allowed,
     is_user_allowed,
     public_url,
+    redirect_uri_matches_registered,
     resource_url,
 )
 from app.models.database import get_db
@@ -235,7 +236,7 @@ async def register(request: Request, db: Session = Depends(get_db)) -> Response:
     uris = body.get("redirect_uris")
     if not isinstance(uris, list) or not uris or not all(isinstance(u, str) for u in uris):
         return _oauth_error("invalid_redirect_uri", "redirect_uris is required.")
-    if not set(uris) <= allowed_redirect_uris():
+    if not all(is_redirect_uri_allowed(uri) for uri in uris):
         return _oauth_error("invalid_redirect_uri", "That redirect URI is not allowed.")
 
     name = body.get("client_name")
@@ -269,8 +270,8 @@ def authorize(request: Request, db: Session = Depends(get_db)) -> Response:
     if client is None:
         return _error_page("Unknown client. Remove the connector in Claude and add it again.")
     if (
-        redirect_uri not in store.client_redirect_uris(client)
-        or redirect_uri not in allowed_redirect_uris()
+        not redirect_uri_matches_registered(redirect_uri, store.client_redirect_uris(client))
+        or not is_redirect_uri_allowed(redirect_uri)
     ):
         return _error_page("The redirect address is not registered for this client.")
 

@@ -131,6 +131,97 @@ def test_enabled_needs_https_origin(monkeypatch, url, enabled):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "uri",
+    [
+        # Explicit allowlist (the default).
+        "https://claude.ai/api/mcp/auth_callback",
+        # RFC 8252 §7.3 loopback URIs — any port, any path.
+        "http://localhost:8787/callback",
+        "http://127.0.0.1:8787/callback",
+        "http://[::1]:8787/callback",
+        "http://localhost/callback",  # no port
+        "http://127.0.0.1:0/callback",  # port 0 (pre-bind)
+        "http://localhost:54321/some/nested/path",
+    ],
+)
+def test_is_redirect_uri_allowed_accepts(monkeypatch, uri):
+    monkeypatch.setattr(
+        settings, "mcp_allowed_redirect_uris", "https://claude.ai/api/mcp/auth_callback"
+    )
+    assert config.is_redirect_uri_allowed(uri)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "",
+        None,
+        "not a url",
+        "https://evil.example/cb",
+        # Trailing slash differs from the allowlist entry.
+        "https://claude.ai/api/mcp/auth_callback/",
+        # Query differs from the allowlist entry.
+        "https://claude.ai/api/mcp/auth_callback?next=https://evil.example",
+        # Non-loopback http is forbidden.
+        "http://evil.example/cb",
+        "http://claude.ai/api/mcp/auth_callback",
+        # Hostname only superficially looks like loopback.
+        "http://localhost.evil.example/cb",
+        "http://127.0.0.1.evil.example/cb",
+        # Userinfo trick: real host is evil.example.
+        "http://127.0.0.1@evil.example/cb",
+        "http://user:pass@localhost:8787/cb",
+        # OAuth redirect URIs must not carry a fragment (RFC 6749 §3.1.2).
+        "http://localhost:8787/cb#frag",
+        # Non-http(s) schemes are not allowed here.
+        "ftp://localhost/cb",
+        "file:///tmp/cb",
+    ],
+)
+def test_is_redirect_uri_allowed_rejects(monkeypatch, uri):
+    monkeypatch.setattr(
+        settings, "mcp_allowed_redirect_uris", "https://claude.ai/api/mcp/auth_callback"
+    )
+    assert not config.is_redirect_uri_allowed(uri)
+
+
+@pytest.mark.unit
+def test_redirect_uri_matches_registered_exact():
+    assert config.redirect_uri_matches_registered(
+        "https://claude.ai/api/mcp/auth_callback",
+        ["https://claude.ai/api/mcp/auth_callback"],
+    )
+    assert not config.redirect_uri_matches_registered(
+        "https://claude.ai/api/mcp/auth_callback/",
+        ["https://claude.ai/api/mcp/auth_callback"],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "requested, registered, matches",
+    [
+        # Same loopback host and path, different port — RFC 8252 §7.3.
+        ("http://127.0.0.1:54321/cb", ["http://127.0.0.1:8787/cb"], True),
+        ("http://localhost:1/cb", ["http://localhost:65535/cb"], True),
+        ("http://[::1]:9/cb", ["http://[::1]:10/cb"], True),
+        # Different path is not forgiven.
+        ("http://127.0.0.1:8787/other", ["http://127.0.0.1:8787/cb"], False),
+        # Different loopback host family is not merged (localhost != 127.0.0.1).
+        ("http://localhost:8787/cb", ["http://127.0.0.1:8787/cb"], False),
+        # Non-loopback never gets port flexibility.
+        ("https://claude.ai/a", ["https://claude.ai/b"], False),
+        # Loopback requested, but only a non-loopback was registered.
+        ("http://localhost:8787/cb", ["https://claude.ai/api/mcp/auth_callback"], False),
+    ],
+)
+def test_redirect_uri_matches_registered_loopback(requested, registered, matches):
+    assert config.redirect_uri_matches_registered(requested, registered) is matches
+
+
+@pytest.mark.unit
 def test_empty_allow_list_allows_nobody(monkeypatch):
     monkeypatch.setattr(settings, "allowed_users", "")
     assert not config.is_user_allowed("owner")

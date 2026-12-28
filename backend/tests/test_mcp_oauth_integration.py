@@ -152,6 +152,111 @@ def test_dcr_rejects_other_redirects(mcp, uri):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "uri",
+    [
+        # RFC 8252 §7.3 loopback URIs that standards-compliant MCP clients use.
+        "http://localhost:8787/callback",
+        "http://127.0.0.1:8787/callback",
+        "http://localhost:54321/oauth/callback",
+        "http://127.0.0.1:54321/oauth/callback",
+        "http://[::1]:8787/callback",
+        # Port is optional per RFC 8252.
+        "http://localhost/callback",
+        "http://127.0.0.1/callback",
+        # Any path is fine on loopback.
+        "http://localhost:8787/",
+        "http://127.0.0.1:8787/some/nested/path",
+    ],
+)
+def test_dcr_accepts_loopback_redirects(mcp, uri):
+    """RFC 8252 §7.3: a local MCP client can register any loopback redirect."""
+    client, _ = mcp
+    response = h.register(client, redirect_uris=[uri])
+    assert response.status_code == 201, response.text
+    assert response.json()["redirect_uris"] == [uri]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "uri",
+    [
+        # Non-loopback http is still forbidden.
+        "http://example.com:8787/callback",
+        "http://evil.example/callback",
+        # Hostnames that merely contain a loopback token must not pass.
+        "http://localhost.evil.example/callback",
+        "http://127.0.0.1.evil.example/callback",
+        # Userinfo trick: "127.0.0.1" is the username, host is evil.example.
+        "http://127.0.0.1@evil.example/callback",
+        # Fragments are not allowed on an OAuth redirect URI (RFC 6749 §3.1.2).
+        "http://localhost:8787/callback#frag",
+    ],
+)
+def test_dcr_rejects_non_loopback_http_and_tricks(mcp, uri):
+    client, _ = mcp
+    response = h.register(client, redirect_uris=[uri])
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_redirect_uri"
+
+
+@pytest.mark.integration
+def test_https_allowlist_entries_still_accepted(mcp):
+    """The explicit allowlist (e.g. the hosted Claude connector) still works."""
+    client, _ = mcp
+    response = h.register(client, redirect_uris=[h.CLAUDE_CALLBACK])
+    assert response.status_code == 201
+    assert response.json()["redirect_uris"] == [h.CLAUDE_CALLBACK]
+
+
+@pytest.mark.integration
+def test_full_sign_in_works_over_loopback_redirect(mcp):
+    """A standards-compliant local MCP client can register, authorize and exchange."""
+    client, sessions = mcp
+    loopback = "http://localhost:8787/callback"
+    client_id = h.register(client, redirect_uris=[loopback]).json()["client_id"]
+    started = h.authorize(client, client_id, redirect_uri=loopback)
+    assert started.status_code == 302
+    assert started.headers["location"].startswith("https://github.com/login/oauth/authorize")
+    page = h.github_callback(client, started)
+    code = h.query_of(h.approve(client, page))["code"]
+    tokens = h.exchange(client, client_id, code, redirect_uri=loopback).json()
+    assert "access_token" in tokens
+    assert h.rpc(client, "tools/list", token=tokens["access_token"]).status_code == 200
+
+
+@pytest.mark.integration
+def test_authorize_accepts_different_loopback_port_than_registered(mcp):
+    """RFC 8252 §7.3: the ephemeral port chosen at authorize time may differ."""
+    client, _ = mcp
+    client_id = h.register(
+        client, redirect_uris=["http://127.0.0.1:8787/callback"]
+    ).json()["client_id"]
+    # Client bound a different ephemeral port after registration.
+    response = h.authorize(
+        client, client_id, redirect_uri="http://127.0.0.1:54321/callback"
+    )
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://github.com/login/oauth/authorize")
+
+
+@pytest.mark.integration
+def test_authorize_rejects_loopback_with_different_path_than_registered(mcp):
+    """Port flexibility is only about the port — path and host must still match."""
+    client, _ = mcp
+    client_id = h.register(
+        client, redirect_uris=["http://127.0.0.1:8787/callback"]
+    ).json()["client_id"]
+    for other in (
+        "http://127.0.0.1:8787/other",
+        "http://localhost:8787/callback",
+    ):
+        response = h.authorize(client, client_id, redirect_uri=other)
+        assert response.status_code == 400
+        assert "location" not in response.headers
+
+
+@pytest.mark.integration
 def test_abandoned_registrations_are_bounded(mcp, monkeypatch):
     client, sessions = mcp
     monkeypatch.setattr(store, "MAX_UNUSED_CLIENTS", 3)
