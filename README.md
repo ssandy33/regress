@@ -460,6 +460,37 @@ The seven tools are `get_positions`, `get_open_options`, `get_cash`,
 `set_rules` (edits the saved trading rules only, supports `dry_run` for a validate-only
 preview).
 
+**Reading and writing are approved separately**
+
+Writing is gated by its own OAuth scope (`rules:write`) and is off by default.
+Every existing client is read-only: to let it edit your rules you have to
+disconnect the connector, reconnect it, and on the Regress approval screen tick
+the **Change your saved trading rules** box. A read-only token keeps working for
+every other tool; `set_rules` refuses with a clear re-authorization message.
+
+Scopes the server advertises in its OAuth metadata:
+
+| Scope | What it allows | Default on the approval screen |
+|-------|----------------|--------------------------------|
+| `regress:read` | The six read tools (positions, options, cash, trades, scans, rules). | Always granted on a successful sign-in. |
+| `rules:write` | `set_rules` (edits your saved trading rules). | **Unchecked** — you tick it to grant. |
+| `watchlist:write` | Future write tools for the Regress watchlist. | **Unchecked** — you tick it to grant. |
+| `offline_access` | Standard refresh-token hint. | Passed through unchanged. |
+
+A client that asks for `rules:write` but is approved without ticking its box
+gets the same read-only token a `regress:read` client would. Submitting a write
+scope the client did not request on the approval form is ignored: the server
+intersects the ticked boxes with what the client actually asked for, so a
+crafted form submission cannot widen the grant.
+
+**Turn off every MCP write at once**
+
+Set `MCP_WRITES_ENABLED=false` in the server `.env` and restart the backend.
+Every MCP write tool then refuses (with a message that names the env var), even
+for a client that already holds `rules:write`. Reads are unaffected and no
+token is revoked. Flip it back to `true` and existing write-scoped tokens
+resume working — no re-authorization round is needed.
+
 **Set it up once**
 
 1. Create a [GitHub OAuth App](https://github.com/settings/developers) just for

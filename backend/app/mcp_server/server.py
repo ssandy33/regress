@@ -25,6 +25,7 @@ from app.config import settings
 from app.mcp_auth import store
 from app.mcp_auth.config import (
     SCOPE_READ,
+    SCOPE_WRITE_RULES,
     is_mcp_enabled,
     protected_resource_metadata_url,
     public_url,
@@ -57,6 +58,9 @@ _INSTRUCTIONS = (
 _TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
 
 _username: contextvars.ContextVar[str] = contextvars.ContextVar("mcp_username", default="")
+_token_scope: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "mcp_token_scope", default=""
+)
 
 
 # --- Rate limit ---
@@ -99,6 +103,55 @@ async def _run(name: str, build: Callable):
             return build(db)
 
     return await _dispatch(name, work)
+
+
+def require_write_scope(tool: str, required_scope: str) -> None:
+    """Refuse the call when the token or settings do not permit the write.
+
+    Raises :class:`ToolError` with a client-friendly message. Two gates run in
+    order so the owner-level kill switch cannot be mistaken for a missing
+    scope: the token scope is checked first (so a client that was never
+    approved for writing sees the re-authorization message), and the kill
+    switch is checked second (so an already-approved client sees the correct
+    reason when writes are temporarily disabled on the server).
+
+    Future write tools (e.g. watchlist) call this helper with their own
+    ``required_scope`` value — no new approval or audit wiring is needed.
+    """
+    present = set(_token_scope.get().split())
+    if required_scope not in present:
+        logger.warning(
+            "mcp.write_scope_denied",
+            extra={
+                "event": "mcp.write_scope_denied",
+                "tool": tool,
+                "outcome": "failed",
+                "reason": "missing_scope",
+                "required_scope": required_scope,
+            },
+        )
+        raise ToolError(
+            f"This token does not have the '{required_scope}' scope, which is "
+            f"required to use '{tool}'. Disconnect the MCP connector and "
+            "reconnect it, and on the Regress approval screen tick the box "
+            "that grants this permission."
+        )
+    if not settings.mcp_writes_enabled:
+        logger.warning(
+            "mcp.write_scope_denied",
+            extra={
+                "event": "mcp.write_scope_denied",
+                "tool": tool,
+                "outcome": "failed",
+                "reason": "writes_disabled",
+                "required_scope": required_scope,
+            },
+        )
+        raise ToolError(
+            "MCP write tools are turned off on this server. Ask the Regress "
+            "owner to set MCP_WRITES_ENABLED=true and try again. No "
+            "re-authorization is needed."
+        )
 
 
 async def _write(name: str, build: Callable):
@@ -300,7 +353,13 @@ def build_server() -> FastMCP:
         rules in the same shape as get_rules. On invalid input, nothing is
         saved and a field-level error is returned. Does not touch Schwab,
         trades, positions or the journal.
+
+        Requires the ``rules:write`` scope. A read-only token refuses with a
+        message telling the owner to reconnect the MCP client and tick the
+        new "Change your saved trading rules" checkbox on the approval
+        screen.
         """
+        require_write_scope("set_rules", SCOPE_WRITE_RULES)
         return await _write(
             "set_rules",
             lambda db: data.set_rules(db, dict(updates), dry_run=bool(dry_run)),
@@ -333,7 +392,7 @@ def _unauthorized(description: str, *, token_sent: bool) -> Response:
     )
 
 
-def _verify(token: str) -> str | None:
+def _verify(token: str) -> tuple[str, str] | None:
     with readonly.ReadOnlySession() as db:
         return store.verify_access_token(db, token)
 
@@ -383,15 +442,17 @@ class McpEndpoint:
         scheme, _, token = Headers(scope=scope).get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not token.strip():
             return _unauthorized("Authentication required.", token_sent=False)
-        username = await anyio.to_thread.run_sync(_verify, token.strip())
-        if username is None:
+        verified = await anyio.to_thread.run_sync(_verify, token.strip())
+        if verified is None:
             return _unauthorized("The token is invalid or expired.", token_sent=True)
+        username, token_scope = verified
         if scope["method"] != "POST":
             # No server-initiated messages, so no GET stream and no sessions to delete.
             return Response(status_code=405, headers={"Allow": "POST"})
         if self._manager is None:
             return JSONResponse({"detail": "MCP is not running."}, status_code=503)
         _username.set(username)
+        _token_scope.set(token_scope)
         return None
 
 

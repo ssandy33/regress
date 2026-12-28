@@ -144,11 +144,14 @@ def rotate_refresh_token(db: Session, *, refresh_token: str, client_id: str) -> 
     )
 
 
-def verify_access_token(db: Session, token: str) -> str | None:
-    """Return the GitHub login for a valid access token, else ``None``.
+def verify_access_token(db: Session, token: str) -> tuple[str, str] | None:
+    """Return ``(login, scope)`` for a valid access token, else ``None``.
 
     The allow-list is checked on every call, so removing a login from
-    ``ALLOWED_USERS`` cuts off tokens that were already issued.
+    ``ALLOWED_USERS`` cuts off tokens that were already issued. ``scope`` is
+    the exact string stored when the token was issued, so the MCP server can
+    gate each tool on whichever scope that tool requires — and so a token
+    issued before a write scope existed can never satisfy that scope.
     """
     row = db.get(McpOAuthToken, hash_token(token))
     if (
@@ -159,7 +162,7 @@ def verify_access_token(db: Session, token: str) -> str | None:
         or not is_user_allowed(row.username)
     ):
         return None
-    return row.username
+    return row.username, row.scope
 
 
 def revoke_family(db: Session, family_id: str) -> None:
