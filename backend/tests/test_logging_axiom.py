@@ -46,6 +46,7 @@ import pytest
 
 from app import logging_axiom
 from app.logging_axiom import (
+    CTX_MAX_CHARS,
     AxiomHandler,
     _AxiomWorker,
     _warn_throttled,
@@ -449,19 +450,38 @@ class TestRecordSerialization:
             extra={"weird": sentinel},
         )
         event = AxiomHandler._record_to_event(record)
-        assert "weird" in event
-        assert event["weird"].startswith("<object object")
+        assert json.loads(event["ctx"])["weird"].startswith("<object object")
 
     @pytest.mark.unit
-    def test_serializable_extras_are_kept_as_is(self):
+    def test_only_known_extras_become_fields(self):
         record = _make_record(
             message="nice extras",
             request_id="-",
-            extra={"count": 42, "user": "alice"},
+            extra={"count": 42, "user": "alice", "outcome": "ok", "duration_ms": 7},
         )
         event = AxiomHandler._record_to_event(record)
-        assert event["count"] == 42
-        assert event["user"] == "alice"
+        assert (event["outcome"], event["duration_ms"]) == ("ok", 7)
+        assert json.loads(event["ctx"]) == {"count": 42, "user": "alice"}
+        assert set(event) == {
+            "_time", "level", "service", "env", "module", "message", "request_id",
+            "logger", "outcome", "duration_ms", "ctx",
+        }
+
+    @pytest.mark.unit
+    def test_ctx_is_capped_and_left_out_when_empty(self):
+        long = _make_record(message="m", request_id="-", extra={"blob": "x" * 50_000})
+        assert len(AxiomHandler._record_to_event(long)["ctx"]) == CTX_MAX_CHARS
+        plain = _make_record(message="m", request_id="-", extra={})
+        assert "ctx" not in AxiomHandler._record_to_event(plain)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("env", ["production", "qa"])
+    def test_event_says_which_environment_sent_it(self, monkeypatch, env):
+        from app import config as cfg
+
+        monkeypatch.setattr(cfg.settings, "app_env", env)
+        record = _make_record(message="m", request_id="-", extra={})
+        assert AxiomHandler._record_to_event(record)["env"] == env
 
     @pytest.mark.unit
     def test_event_round_trips_through_json(self):
@@ -475,7 +495,7 @@ class TestRecordSerialization:
         round_tripped = json.loads(json.dumps(event))
         assert round_tripped["message"] == "round trip"
         assert round_tripped["request_id"] == "abc"
-        assert round_tripped["nested"] == {"k": [1, 2, 3]}
+        assert json.loads(round_tripped["ctx"])["nested"] == {"k": [1, 2, 3]}
 
     @pytest.mark.unit
     def test_exception_info_is_formatted_into_event(self):

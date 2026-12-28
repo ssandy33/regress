@@ -41,6 +41,14 @@ import httpx
 AXIOM_INGEST_URL = "https://api.axiom.co/v1/datasets/{dataset}/ingest"
 SERVICE_NAME = "regression-tool"
 
+# The only ``extra`` keys that become their own Axiom field. Axiom caps the fields
+# in a dataset and rejects any event that would add one past the cap, so every
+# other key goes into one JSON string, ``ctx`` (query it with ``parse_json(ctx)``).
+_TOP_LEVEL_EXTRAS: frozenset[str] = frozenset(
+    {"event", "outcome", "method", "path", "status_code", "duration_ms", "error_class"}
+)
+CTX_MAX_CHARS = 16_384
+
 # Logger-name prefixes whose records must NOT be shipped to Axiom — these are
 # emitted by the worker's own httpx client and would otherwise create an
 # amplification loop (each POST logs an INFO, which is enqueued, which triggers
@@ -372,26 +380,34 @@ class AxiomHandler(logging.Handler):
           are timestamped at emit-time, not at flush-time.
         - ``request_id`` is read off the record (already populated by
           :class:`app.logging_config.RequestIdFilter`).
-        - Any ``extra`` fields set on the record are merged in; values that
-          fail ``json.dumps`` are coerced to ``repr(v)`` rather than dropped.
+        - ``env`` tells production from QA, so both can share a dataset.
+        - ``extra`` fields in :data:`_TOP_LEVEL_EXTRAS` are merged in; the rest go
+          into ``ctx`` as one JSON string. Values that fail ``json.dumps`` are
+          coerced to ``repr(v)`` rather than dropped.
         """
+        from app.config import settings
+
         event: dict[str, Any] = {
             "_time": _format_timestamp(record.created),
             "level": record.levelname.lower(),
             "service": SERVICE_NAME,
+            "env": settings.app_env,
             "module": record.module,
             "message": record.getMessage(),
             "request_id": getattr(record, "request_id", "-"),
             "logger": record.name,
         }
+        ctx: dict[str, Any] = {}
         for k, v in record.__dict__.items():
             if k in _RECORD_SKIP_ATTRS or k in event:
                 continue
             try:
                 json.dumps(v)
-                event[k] = v
             except (TypeError, ValueError):
-                event[k] = repr(v)
+                v = repr(v)
+            (event if k in _TOP_LEVEL_EXTRAS else ctx)[k] = v
+        if ctx:
+            event["ctx"] = json.dumps(ctx)[:CTX_MAX_CHARS]
         if record.exc_info:
             event["exception"] = logging.Formatter().formatException(record.exc_info)
         return event
