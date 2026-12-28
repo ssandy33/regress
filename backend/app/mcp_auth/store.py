@@ -1,4 +1,4 @@
-"""Persistence for MCP OAuth clients and tokens (issue #480).
+"""Persistence for MCP OAuth clients, tokens and sign-ins in progress (issue #480).
 
 Tokens are random opaque strings. Only their SHA-256 is stored, so a copy of the
 database does not yield a usable token.
@@ -9,12 +9,13 @@ import json
 import secrets
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.mcp_auth.config import is_user_allowed
-from app.models.database import McpOAuthClient, McpOAuthToken
+from app.models.database import McpOAuthClient, McpOAuthPending, McpOAuthToken
 
 ACCESS_TOKEN_TTL_SECONDS = 60 * 60
 REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -74,6 +75,80 @@ def get_client(db: Session, client_id: str) -> McpOAuthClient | None:
 
 def client_redirect_uris(client: McpOAuthClient) -> list[str]:
     return json.loads(client.redirect_uris)
+
+
+def put_pending(
+    db: Session,
+    *,
+    kind: str,
+    raw_key: str,
+    payload: dict[str, Any],
+    ttl_seconds: int,
+    max_rows: int = 500,
+) -> None:
+    """Store one step of a sign-in under the hash of ``raw_key``.
+
+    Expired rows of the same ``kind`` are dropped first, then the ones closest
+    to expiry until the new row fits within ``max_rows``.
+    """
+    now = int(time.time())
+    of_kind = db.query(McpOAuthPending).filter(McpOAuthPending.kind == kind)
+    of_kind.filter(McpOAuthPending.expires_at <= now).delete(synchronize_session=False)
+    excess = of_kind.count() - (max_rows - 1)
+    if excess > 0:
+        oldest = (
+            db.query(McpOAuthPending.key_hash)
+            .filter(McpOAuthPending.kind == kind)
+            .order_by(McpOAuthPending.expires_at)
+            .limit(excess)
+        )
+        of_kind.filter(McpOAuthPending.key_hash.in_(oldest)).delete(synchronize_session=False)
+    db.add(
+        McpOAuthPending(
+            key_hash=hash_token(raw_key),
+            kind=kind,
+            payload=json.dumps(payload),
+            expires_at=now + ttl_seconds,
+        )
+    )
+    db.commit()
+
+
+def get_pending(
+    db: Session, *, kind: str, raw_key: str
+) -> tuple[dict[str, Any], int | None] | None:
+    """Return ``(payload, used_at)``, or ``None`` if the row is missing or expired."""
+    row = (
+        db.query(McpOAuthPending.payload, McpOAuthPending.used_at)
+        .filter(
+            McpOAuthPending.key_hash == hash_token(raw_key),
+            McpOAuthPending.kind == kind,
+            McpOAuthPending.expires_at > int(time.time()),
+        )
+        .first()
+    )
+    return None if row is None else (json.loads(row.payload), row.used_at)
+
+
+def consume_pending(db: Session, *, kind: str, raw_key: str) -> dict[str, Any] | None:
+    """Mark a live, unused row as used and return its payload, else ``None``.
+
+    The conditional update means only one of several concurrent callers wins.
+    """
+    now = int(time.time())
+    row = db.query(McpOAuthPending).filter(
+        McpOAuthPending.key_hash == hash_token(raw_key), McpOAuthPending.kind == kind
+    )
+    consumed = row.filter(
+        McpOAuthPending.used_at.is_(None), McpOAuthPending.expires_at > now
+    ).update({"used_at": now}, synchronize_session=False)
+    if consumed != 1:
+        db.rollback()
+        return None
+    # Read before the commit, while no other writer can prune the row.
+    payload = row.with_entities(McpOAuthPending.payload).scalar()
+    db.commit()
+    return json.loads(payload)
 
 
 def issue_tokens(

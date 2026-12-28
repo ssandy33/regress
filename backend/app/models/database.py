@@ -364,6 +364,24 @@ class McpOAuthToken(Base):
     revoked_at = Column(Integer, nullable=True)
 
 
+class McpOAuthPending(Base):
+    """A step of an MCP sign-in that is still in progress.
+
+    Kept in the database so a sign-in survives a restart and can move between
+    workers. Only the SHA-256 of the key is stored. A consumed row stays until
+    ``expires_at`` so that a replay can be told apart from an unknown key.
+    """
+
+    __tablename__ = "mcp_oauth_pending"
+
+    # SHA-256 of the GitHub state, approval form token or authorization code
+    key_hash = Column(String, primary_key=True)
+    kind = Column(String, nullable=False, index=True)  # "github_state" | "approval" | "code"
+    payload = Column(Text, nullable=False)  # JSON object
+    expires_at = Column(Integer, nullable=False, index=True)  # epoch seconds
+    used_at = Column(Integer, nullable=True)  # epoch seconds; set when consumed
+
+
 def init_db():
     """Create missing tables and run the equity-import schema migration.
 
