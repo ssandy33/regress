@@ -1,0 +1,398 @@
+"""The MCP server: tool definitions and the authenticated ``/mcp`` endpoint (#480)."""
+
+import contextlib
+import contextvars
+import logging
+import threading
+import time
+from collections.abc import AsyncIterator, Callable
+from datetime import date
+from typing import Annotated, Any, Optional
+from urllib.parse import parse_qsl, urlsplit
+
+import anyio
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import Field
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse, Response
+from starlette.types import Receive, Scope, Send
+
+from app.config import settings
+from app.mcp_auth import store
+from app.mcp_auth.config import (
+    SCOPE_READ,
+    is_mcp_enabled,
+    protected_resource_metadata_url,
+    public_url,
+)
+from app.mcp_server import data, readonly
+from app.mcp_server.schemas import (
+    CashResponse,
+    OpenOptionsResponse,
+    PositionsResponse,
+    RulesResponse,
+    ScanResponse,
+    SetRulesResponse,
+    TradeHistoryResponse,
+    TradeStatus,
+)
+from app.models import database
+
+logger = logging.getLogger(__name__)
+
+_INSTRUCTIONS = (
+    "Access to one trader's wheel-strategy data in Regress. Six tools read live and journal "
+    "data (positions, open options, cash, trade history, option scans, saved trading rules); "
+    "a seventh tool, set_rules, edits the saved trading rules only. Nothing here can place, "
+    "change or cancel an order, touch Schwab or change journal or trade data. A null value "
+    "means the data is missing: report the matching null_reasons entry and never estimate it. "
+    "Prices are returned even when they are old, so check price_status: live, last_session "
+    "(the market is closed and the price is from the most recent session) or stale (older). "
+    "Give the quote time with any price that is not live."
+)
+_TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
+
+_username: contextvars.ContextVar[str] = contextvars.ContextVar("mcp_username", default="")
+
+
+# --- Rate limit ---
+
+
+class RateLimiter:
+    """A token bucket per user, held in memory."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, tuple[float, float]] = {}
+
+    def retry_after(self, user: str, per_minute: int) -> float:
+        """Take one call. Returns 0 if allowed, else seconds until the next one."""
+        now = time.monotonic()
+        with self._lock:
+            remaining, updated = self._buckets.get(user, (float(per_minute), now))
+            remaining = min(per_minute, remaining + (now - updated) * per_minute / 60)
+            allowed = remaining >= 1
+            self._buckets[user] = (remaining - 1 if allowed else remaining, now)
+        return 0.0 if allowed else (1 - remaining) * 60 / per_minute
+
+
+scan_limiter = RateLimiter()
+
+
+# --- Tools ---
+
+
+async def _run(name: str, build: Callable):
+    """Log the call, then build the response in a worker thread.
+
+    The log line holds the tool name; the time comes from the log formatter.
+    Arguments, results and the user are deliberately left out.
+    """
+    logger.info("mcp.tool_call", extra={"event": "mcp.tool_call", "tool": name})
+
+    def work():
+        with readonly.ReadOnlySession() as db:
+            return build(db)
+
+    return await _dispatch(name, work)
+
+
+async def _write(name: str, build: Callable):
+    """Log the call, then run a writable build in a worker thread.
+
+    Used only by tools that persist a change (currently ``set_rules``). The
+    session is rolled back on any error so a partial edit cannot leak into the
+    database.
+    """
+    logger.info("mcp.tool_call", extra={"event": "mcp.tool_call", "tool": name})
+
+    def work():
+        # Looked up dynamically so test monkeypatches of ``SessionLocal``
+        # (see ``tests/mcp_helpers.py``) are picked up.
+        db = database.SessionLocal()
+        try:
+            return build(db)
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    return await _dispatch(name, work)
+
+
+async def _dispatch(name: str, work: Callable):
+    """Run ``work`` in a worker thread and map exceptions to MCP errors."""
+    try:
+        return await anyio.to_thread.run_sync(work)
+    except data.InvalidInputError as exc:
+        raise ToolError(str(exc)) from None
+    except Exception as exc:  # noqa: BLE001 — never pass raw exception text to the client.
+        logger.error(
+            "mcp.tool_failed",
+            extra={
+                "event": "mcp.tool_failed",
+                "tool": name,
+                "error_class": type(exc).__name__,
+            },
+        )
+        raise ToolError("Regress could not complete this request.") from None
+
+
+def build_server() -> FastMCP:
+    """Create the server with its six read-only tools and one rules editor."""
+    server = FastMCP("regress", instructions=_INSTRUCTIONS)
+
+    def read_only(title: str, live: bool = False):
+        return server.tool(
+            title=title,
+            annotations=ToolAnnotations(
+                title=title,
+                readOnlyHint=True,
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=live,
+            ),
+        )
+
+    def writer(title: str):
+        return server.tool(
+            title=title,
+            annotations=ToolAnnotations(
+                title=title,
+                readOnlyHint=False,
+                # The write touches saved settings only; it can be reversed by
+                # applying the opposite update, so it is not "destructive" in
+                # the MCP sense (which marks irreversible side effects).
+                destructiveHint=False,
+                idempotentHint=True,
+                openWorldHint=False,
+            ),
+        )
+
+    @read_only("Get positions", live=True)
+    async def get_positions() -> PositionsResponse:
+        """List open positions: shares, cost basis, premiums collected, and last price with its age."""
+        return await _run("get_positions", data.get_positions)
+
+    @read_only("Get open options", live=True)
+    async def get_open_options() -> OpenOptionsResponse:
+        """List open short puts and calls: premium, last price with its age, percent of max profit."""
+        return await _run("get_open_options", data.get_open_options)
+
+    @read_only("Get cash", live=True)
+    async def get_cash() -> CashResponse:
+        """Get cash by account, plus the total cash securing puts and the total free cash."""
+        return await _run("get_cash", data.get_cash)
+
+    @read_only("Get trade history")
+    async def get_trade_history(
+        start_date: Annotated[
+            Optional[date], Field(description="First day to include, YYYY-MM-DD.")
+        ] = None,
+        end_date: Annotated[
+            Optional[date], Field(description="Last day to include, YYYY-MM-DD.")
+        ] = None,
+        status: Annotated[
+            Optional[TradeStatus], Field(description="Only trades with this status.")
+        ] = None,
+    ) -> TradeHistoryResponse:
+        """List opened, closed, rolled and assigned trades, newest first."""
+        return await _run(
+            "get_trade_history",
+            lambda db: data.get_trade_history(db, start_date, end_date, status),
+        )
+
+    @read_only("Scan option chains", live=True)
+    async def scan_option_chain(
+        tickers: Annotated[
+            list[str],
+            Field(
+                min_length=1,
+                max_length=data.MAX_SCAN_TICKERS,
+                description="Tickers on the Regress watchlist.",
+            ),
+        ],
+        strategy: Annotated[
+            data.Strategy,
+            Field(description="covered_call uses the broker cost basis of shares already held."),
+        ] = "cash_secured_put",
+        min_days_to_expiration: Annotated[Optional[int], Field(ge=0, le=1000)] = None,
+        max_days_to_expiration: Annotated[Optional[int], Field(ge=0, le=1000)] = None,
+        min_delta: Annotated[
+            Optional[float], Field(ge=0, le=1, description="Absolute value, for puts too.")
+        ] = None,
+        max_delta: Annotated[
+            Optional[float], Field(ge=0, le=1, description="Absolute value, for puts too.")
+        ] = None,
+        min_monthly_return_percent: Annotated[
+            Optional[float], Field(ge=0, le=100, description="Return on capital per 30 days.")
+        ] = None,
+        min_open_interest: Annotated[Optional[int], Field(ge=0)] = None,
+        max_spread_percent: Annotated[
+            Optional[float], Field(gt=0, le=200, description="Bid/ask spread over the mid.")
+        ] = None,
+    ) -> ScanResponse:
+        """Find put or call strikes that fit the wheel rules. Unset filters use the saved rules."""
+        user = _username.get()
+        filters = data.ScanFilters(
+            min_dte=min_days_to_expiration,
+            max_dte=max_days_to_expiration,
+            min_delta=min_delta,
+            max_delta=max_delta,
+            min_return_pct=min_monthly_return_percent,
+            min_open_interest=min_open_interest,
+            max_bid_ask_spread_pct=max_spread_percent,
+        )
+
+        def scan(db):
+            wait = scan_limiter.retry_after(user, settings.mcp_scan_calls_per_minute)
+            if wait:
+                raise data.InvalidInputError(
+                    f"Scan limit reached. Try again in {int(wait) + 1} seconds."
+                )
+            return data.scan_option_chain(db, tickers, strategy, filters)
+
+        return await _run("scan_option_chain", scan)
+
+    @read_only("Get trading rules")
+    async def get_rules() -> RulesResponse:
+        """Get the wheel rules currently saved in Regress."""
+        return await _run("get_rules", data.get_rules)
+
+    @writer("Set trading rules")
+    async def set_rules(
+        updates: Annotated[
+            dict[str, Any],
+            Field(
+                min_length=1,
+                description=(
+                    "Partial update as dotted-path keys, e.g. "
+                    "{'entry.min_monthly_return_pct': 2.5, 'risk.hard_max_loss_pct': -25}. "
+                    "Paths start with one of: universe, entry, position, risk, management. "
+                    "Set an optional limit to null to turn it off "
+                    "(universe.min_iv_percentile, position.max_open_positions, "
+                    "risk.hard_max_loss_pct, risk.max_consecutive_rolls). Every other "
+                    "field is required and null is rejected. Values are validated by "
+                    "the same rules the web settings page uses, so nothing is saved "
+                    "that the UI would reject."
+                ),
+            ),
+        ],
+        dry_run: Annotated[
+            bool,
+            Field(
+                description=(
+                    "If true, validate and return the diff without saving. "
+                    "Defaults to false."
+                ),
+            ),
+        ] = False,
+    ) -> SetRulesResponse:
+        """Edit the wheel rules saved in Regress.
+
+        Accepts only the fields to change. Leaves everything else untouched.
+        Returns the old and new value of each change, plus the full resulting
+        rules in the same shape as get_rules. On invalid input, nothing is
+        saved and a field-level error is returned. Does not touch Schwab,
+        trades, positions or the journal.
+        """
+        return await _write(
+            "set_rules",
+            lambda db: data.set_rules(db, dict(updates), dry_run=bool(dry_run)),
+        )
+
+    return server
+
+
+# --- Endpoint ---
+
+
+def _has_token_in_query(scope: Scope) -> bool:
+    query = scope.get("query_string", b"").decode("latin-1")
+    return any(
+        key.lower() in _TOKEN_QUERY_KEYS
+        for key, _value in parse_qsl(query, keep_blank_values=True)
+    )
+
+
+def _unauthorized(description: str, *, token_sent: bool) -> Response:
+    challenge = (
+        f'Bearer resource_metadata="{protected_resource_metadata_url()}", scope="{SCOPE_READ}"'
+    )
+    if token_sent:
+        challenge += f', error="invalid_token", error_description="{description}"'
+    return JSONResponse(
+        {"error": "invalid_token" if token_sent else "unauthorized", "message": description},
+        status_code=401,
+        headers={"WWW-Authenticate": challenge, "Cache-Control": "no-store"},
+    )
+
+
+def _verify(token: str) -> str | None:
+    with readonly.ReadOnlySession() as db:
+        return store.verify_access_token(db, token)
+
+
+class McpEndpoint:
+    """ASGI app for ``/mcp``: checks the bearer token, then hands over to the SDK."""
+
+    def __init__(self) -> None:
+        self._manager: StreamableHTTPSessionManager | None = None
+
+    @contextlib.asynccontextmanager
+    async def run(self) -> AsyncIterator[None]:
+        """Run for one app lifespan. The SDK's session manager is single-use."""
+        origin = public_url()
+        manager = StreamableHTTPSessionManager(
+            app=build_server()._mcp_server,
+            json_response=True,
+            stateless=True,
+            security_settings=TransportSecuritySettings(
+                allowed_hosts=[urlsplit(origin).netloc],
+                allowed_origins=[origin, "https://claude.ai"],
+            ),
+            max_request_body_size=64 * 1024,
+        )
+        async with manager.run():
+            self._manager = manager
+            try:
+                yield
+            finally:
+                self._manager = None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        response = await self._reject(scope)
+        if response is not None:
+            await response(scope, receive, send)
+            return
+        await self._manager.handle_request(scope, receive, send)
+
+    async def _reject(self, scope: Scope) -> Response | None:
+        """Return the refusal to send, or ``None`` once the caller is authenticated."""
+        if not is_mcp_enabled():
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        if _has_token_in_query(scope):
+            return _unauthorized(
+                "Send the token in the Authorization header, never in the URL.", token_sent=True
+            )
+        scheme, _, token = Headers(scope=scope).get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return _unauthorized("Authentication required.", token_sent=False)
+        username = await anyio.to_thread.run_sync(_verify, token.strip())
+        if username is None:
+            return _unauthorized("The token is invalid or expired.", token_sent=True)
+        if scope["method"] != "POST":
+            # No server-initiated messages, so no GET stream and no sessions to delete.
+            return Response(status_code=405, headers={"Allow": "POST"})
+        if self._manager is None:
+            return JSONResponse({"detail": "MCP is not running."}, status_code=503)
+        _username.set(username)
+        return None
+
+
+mcp_endpoint = McpEndpoint()

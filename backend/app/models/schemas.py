@@ -4,6 +4,8 @@ import re
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.services.quote_freshness import PriceStatus
+
 
 class DateRange(BaseModel):
     start: str
@@ -240,6 +242,8 @@ class StrikeRecommendation(BaseModel):
     premium_per_contract: float
     total_premium: float
     return_on_capital_pct: float
+    # ``return_on_capital_pct`` over a 30-day month, which the return rule checks.
+    monthly_return_pct: Optional[float] = None
     annualized_return_pct: float
     distance_from_price_pct: float
     distance_from_basis_pct: Optional[float] = None
@@ -295,6 +299,7 @@ class OptionScanRequest(BaseModel):
     # Entry-rule fields — None means "resolve from rules_config" (issue #156).
     min_dte: Optional[int] = None
     max_dte: Optional[int] = None
+    # Whole-percent return per 30 days, like ``entry.min_monthly_return_pct``.
     min_return_pct: Optional[float] = None
     max_return_pct: Optional[float] = None
     min_call_distance_pct: Optional[float] = None
@@ -307,7 +312,9 @@ class OptionScanRequest(BaseModel):
     min_iv_rank: Optional[float] = None
     # Covered-call cost-basis floor toggle. When True (default), a CC strike
     # below the cost-basis floor is flagged with a ``below_cost_basis``
-    # rejection reason; the candidate is never dropped.
+    # rejection reason; the candidate is never dropped. ``below_cost_basis`` is
+    # suppressed when ``fails_10pct_rule`` already fired for the strike, unless
+    # the floor is configured stricter than the margin.
     cost_basis_floor_enabled: bool = True
     # Covered-call at-or-above-cost-basis floor margin, whole-percent — None
     # means resolve from rules_config (entry.min_call_distance_from_cost_basis_pct).
@@ -829,13 +836,15 @@ class DashboardCacheStatus(BaseModel):
     # New in v1.9.0 (#417, PRD #415 R5) — the displayed-quote freshness signal
     # the dashboard pill switches to. ``fresh`` / ``stale`` / ``very_stale`` above
     # remain the research/data cache buckets (FRED / earnings, aged in days) used
-    # by the action engine + Settings; these four describe the live per-symbol
+    # by the action engine + Settings; these describe the live per-symbol
     # quotes actually shown. ``displayed_total`` counts assessable rows,
-    # ``displayed_stale`` those past the market-hours-aware budget, and
+    # ``displayed_stale`` and ``displayed_last_session`` those with that
+    # ``price_status``, and
     # ``stalest_symbol`` / ``stalest_age_seconds`` name the oldest shown quote for
     # the pill hover. All additive/defaulted so older payloads still validate.
     displayed_total: int = 0
     displayed_stale: int = 0
+    displayed_last_session: int = 0
     stalest_symbol: Optional[str] = None
     stalest_age_seconds: Optional[int] = None
 
@@ -949,15 +958,16 @@ class DashboardPositionRow(BaseModel):
     day_change_pct: Optional[float] = None
     day_state: DASHBOARD_DAY_STATE = "no_prior_close"
     # New in v1.9.0 (#417, PRD #415 R5) — per-symbol quote freshness. ``quote_age_
-    # seconds`` is the market-hours-aware age of the price shown in ``current_price``
-    # (measured against ``now`` during RTH, else the most recent session close, so
-    # weekends/after-hours don't false-positive). ``quote_stale`` is True once that
-    # age exceeds the intraday budget; ``quote_fetched_at`` is the quote's absolute
-    # ISO timestamp for the exact-time hover. All null/false when the quote carried
+    # seconds`` is the real elapsed age of the price shown in ``current_price``.
+    # ``price_status`` says how to read it (see ``app.services.quote_freshness``), so
+    # weekends and holidays don't false-positive. ``quote_stale`` is True only when
+    # that status is "stale"; ``quote_fetched_at`` is the quote's absolute ISO
+    # timestamp for the exact-time hover. All null/false when the quote carried
     # no timestamp (freshness unassessable → never falsely flagged). Additive/defaulted.
     quote_age_seconds: Optional[int] = None
     quote_stale: bool = False
     quote_fetched_at: Optional[str] = None
+    price_status: Optional[PriceStatus] = None
     # New in v1.9.0 (#422, PRD #415 R6 / ADR #416 Option B) — raw broker-basis
     # P&L, rendered as the muted secondary line beneath the adjusted headline in
     # each P&L cell. ``unrealized_pl`` / ``pl_pct`` (above) stay the ADJUSTED
