@@ -10,6 +10,7 @@ import requests
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import settings
+from app.services import provider_status
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,23 @@ def _write_db_cache(symbol: str, earnings_date: Optional[str], fetched_at: datet
             db.close()
     except (ImportError, SQLAlchemyError) as e:
         logger.debug("Failed to write earnings cache to DB for %s: %s", symbol, e)
+
+
+def _record_error_body(body: dict) -> None:
+    """Record an HTTP-200 error body for the trading-readiness check (#507).
+
+    ``Note`` and ``Information`` mean the key or the quota was refused. ``Error
+    Message`` is about one request, usually a bad symbol, so it says nothing about
+    the provider.
+    """
+    if body.get("Note") or body.get("Information"):
+        provider_status.record_failure(provider_status.ALPHA_VANTAGE, "refused")
+
+
+def _record_exception(exc: Exception) -> None:
+    """Record a failed request. Errors in our own parsing are not the provider's."""
+    if isinstance(exc, requests.RequestException):
+        provider_status.record_failure(provider_status.ALPHA_VANTAGE, "unreachable")
 
 
 @dataclass(frozen=True)
@@ -151,6 +169,7 @@ def lookup_next_earnings_date(symbol: str, *, save: bool = True) -> EarningsLook
                     or body.get("Information")
                 )
                 if error_msg:
+                    _record_error_body(body)
                     logger.warning("Alpha Vantage returned error for %s: %s", symbol, error_msg)
                     return EarningsLookup("unavailable")
             except ValueError:
@@ -161,6 +180,7 @@ def lookup_next_earnings_date(symbol: str, *, save: bool = True) -> EarningsLook
 
         # Validate CSV header contains expected field
         if reader.fieldnames is None or "reportDate" not in reader.fieldnames:
+            provider_status.record_failure(provider_status.ALPHA_VANTAGE, "refused")
             logger.warning("Alpha Vantage CSV missing 'reportDate' header for %s", symbol)
             return EarningsLookup("unavailable")
 
@@ -179,6 +199,7 @@ def lookup_next_earnings_date(symbol: str, *, save: bool = True) -> EarningsLook
         result = min(future_dates).strftime("%Y-%m-%d") if future_dates else None
 
         # Cache successful result
+        provider_status.record_success(provider_status.ALPHA_VANTAGE)
         _cache[symbol] = (result, now)
         if save:
             _write_db_cache(symbol, result, now)
@@ -186,6 +207,7 @@ def lookup_next_earnings_date(symbol: str, *, save: bool = True) -> EarningsLook
 
     except Exception as e:
         logger.warning("Alpha Vantage earnings lookup failed for %s: %s", symbol, type(e).__name__)
+        _record_exception(e)
         # Don't cache transient failures — allow retry on next call
         return EarningsLookup("unavailable")
 
@@ -230,11 +252,13 @@ def clear_cache() -> None:
     and the historical-earnings hot cache. Both worker A (income
     statement) and worker B (historical earnings) attached their own
     in-memory caches to this module; ``clear_cache`` is the single test
-    entry point for resetting them all between tests.
+    entry point for resetting them all between tests. The recorded provider
+    status (#507) is reset too, so one test's failure cannot leak into another.
     """
     _cache.clear()
     _income_cache.clear()
     _earnings_history_cache.clear()
+    provider_status.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +395,7 @@ def get_income_statement(symbol: str, n: int = 8) -> Optional[list[dict]]:
         try:
             body = resp.json()
         except ValueError:
+            provider_status.record_failure(provider_status.ALPHA_VANTAGE, "refused")
             logger.warning(
                 "Alpha Vantage returned non-JSON income statement for %s",
                 symbol,
@@ -380,6 +405,7 @@ def get_income_statement(symbol: str, n: int = 8) -> Optional[list[dict]]:
         # The documented rate-limit / error envelope
         for key in _AV_ERROR_KEYS:
             if key in body:
+                _record_error_body(body)
                 logger.warning(
                     "Alpha Vantage INCOME_STATEMENT %s for %s: %s",
                     key,
@@ -400,6 +426,7 @@ def get_income_statement(symbol: str, n: int = 8) -> Optional[list[dict]]:
             )
             return None
 
+        provider_status.record_success(provider_status.ALPHA_VANTAGE)
         # AV returns quarters newest-first. Cache the FULL list (not the
         # [:n] slice) so a later request with a larger ``n`` can still
         # satisfy from cache without re-fetching (CR #2).
@@ -413,6 +440,7 @@ def get_income_statement(symbol: str, n: int = 8) -> Optional[list[dict]]:
             symbol,
             e,
         )
+        _record_exception(e)
         # Don't cache transient failures — allow retry on next call
         return None
 
@@ -565,6 +593,7 @@ def get_historical_earnings(symbol: str, since: Optional[str] = None) -> list[st
         try:
             body = resp.json()
         except ValueError:
+            provider_status.record_failure(provider_status.ALPHA_VANTAGE, "refused")
             logger.warning(
                 "Alpha Vantage EARNINGS returned non-JSON body for %s", symbol
             )
@@ -576,6 +605,7 @@ def get_historical_earnings(symbol: str, since: Optional[str] = None) -> list[st
             or body.get("Information")
         )
         if error_msg:
+            _record_error_body(body)
             logger.warning(
                 "Alpha Vantage EARNINGS returned error for %s: %s",
                 symbol,
@@ -607,6 +637,7 @@ def get_historical_earnings(symbol: str, since: Optional[str] = None) -> list[st
                 continue
             dates.append(raw)
 
+        provider_status.record_success(provider_status.ALPHA_VANTAGE)
         dates.sort()
         _earnings_history_cache[symbol] = (dates, now)
         _write_earnings_history_db_cache(symbol, dates, now)
@@ -616,6 +647,7 @@ def get_historical_earnings(symbol: str, since: Optional[str] = None) -> list[st
         logger.warning(
             "Alpha Vantage EARNINGS lookup failed for %s: %s", symbol, e
         )
+        _record_exception(e)
         return []
 
 

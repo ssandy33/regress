@@ -1656,6 +1656,101 @@ class FinancialsResponse(BaseModel):
     fetched_at: str
 
 
+# --- trading readiness (issue #507) ---
+
+HealthLevel = Literal["green", "yellow", "red"]
+
+
+class HealthReason(BaseModel):
+    """Why one check is not green."""
+
+    code: str = Field(description="Stable identifier, e.g. 'quotes_stale'.")
+    severity: Literal["red", "yellow"]
+    message: str
+
+
+class SchwabHealthCheck(BaseModel):
+    status: HealthLevel = Field(
+        description=(
+            "red: not connected, expired, failing to refresh, or 6 hours or less left. "
+            "yellow: 48 hours or less left, or expiry unknown. green: more than 48 hours left."
+        )
+    )
+    connection: Literal["connected", "expired", "refresh_failed", "not_connected"]
+    expires_at: Optional[str] = Field(
+        default=None, description="Recorded sign-in expiry (UTC, ISO 8601)."
+    )
+    hours_remaining: Optional[float] = Field(
+        default=None, description="Hours until expires_at; negative when already expired."
+    )
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class QuotesHealthCheck(BaseModel):
+    status: HealthLevel = Field(
+        description=(
+            "red: any open position's stock quote is stale, missing or has no quote time. "
+            "green: all are live or last_session, or there are no open positions."
+        )
+    )
+    tickers_checked: int = Field(description="Distinct tickers with an open position.")
+    live: int
+    last_session: int
+    stale_tickers: list[str]
+    unavailable_tickers: list[str] = Field(description="No price was returned.")
+    unknown_age_tickers: list[str] = Field(description="A price with no quote time.")
+
+
+class ProviderHealth(BaseModel):
+    name: str
+    status: HealthLevel
+    state: Literal["ok", "degraded", "outage", "not_configured", "no_record"] = Field(
+        description=(
+            "outage: at least 2 calls in a row could not reach the provider, the latest within "
+            "the last hour. degraded: the latest call failed in any other way. no_record: "
+            "nothing has called it since Regress last started."
+        )
+    )
+    last_success_at: Optional[str] = None
+    last_failure_at: Optional[str] = None
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class ProvidersHealthCheck(BaseModel):
+    status: HealthLevel = Field(description="The worst status among providers.")
+    providers: list[ProviderHealth]
+
+
+class TradingHealthChecks(BaseModel):
+    schwab: SchwabHealthCheck
+    quotes: QuotesHealthCheck
+    providers: ProvidersHealthCheck
+
+
+class TradingReadinessResponse(BaseModel):
+    """The red-light signal to check before issuing a trade ticket.
+
+    Returned by both ``GET /api/health/trading-readiness`` and the MCP tool
+    ``get_health_status``, so the two cannot differ.
+    """
+
+    as_of: str = Field(description="When this response was built (UTC, ISO 8601).")
+    source: str = Field(description="Where the data came from.")
+    notes: list[str] = Field(default_factory=list, description="Limits to keep in mind.")
+    null_reasons: dict[str, str] = Field(
+        default_factory=dict, description="Why each null field on this object is null."
+    )
+    status: HealthLevel = Field(description="The worst status among the checks.")
+    safe_to_issue_tickets: bool = Field(
+        description="False when status is red: issue no trade ticket. True on yellow or green."
+    )
+    market_open: bool = Field(description="Whether the NYSE regular session is open now.")
+    reasons: list[HealthReason] = Field(
+        description="At least one entry for every check that is not green, red ones first."
+    )
+    checks: TradingHealthChecks
+
+
 # --- watchlist ---
 
 

@@ -94,6 +94,7 @@ async def test_tool_annotations_match_their_side_effects():
         "get_rules",
         "get_watchlist",
         "get_connection_status",
+        "get_health_status",
     }
     write = {"set_rules", "add_to_watchlist", "remove_from_watchlist"}
     assert set(tools) == read_only | write

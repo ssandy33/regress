@@ -49,7 +49,7 @@ from app.mcp_server.schemas import (
     WatchlistResponse,
 )
 from app.models.database import AppSetting, Position, Trade, WatchlistTicker
-from app.models.schemas import OptionScanRequest
+from app.models.schemas import OptionScanRequest, TradingReadinessResponse
 from app.routers.options import _resolve_scan_rules
 from app.services import journal
 from app.services.alpha_vantage_client import lookup_next_earnings_date
@@ -75,6 +75,13 @@ from app.services.rules_config import (
     load_rules_config,
 )
 from app.services.schwab_client import SchwabClientError
+from app.services.schwab_connection import (
+    EXPIRING_SOON_HOURS,
+    REFRESH_TOKEN_LIFETIME,
+    parse_iso,
+    read_connection_facts,
+)
+from app.services.trading_health import get_trading_readiness
 from app.services.watchlist import add_ticker, list_watchlist, normalize_ticker, remove_ticker
 
 from pydantic import ValidationError
@@ -103,7 +110,6 @@ def _now() -> str:
 
 # --- Schwab connection status ---
 
-EXPIRING_SOON_HOURS = 48
 SCHWAB_CONNECTION_NAME = "Schwab"
 _SETTINGS_PATH = "/settings"
 _ISSUED_AT_UNKNOWN = (
@@ -115,26 +121,6 @@ _ISSUED_AT_UNKNOWN = (
 def _reconnect_url() -> str:
     base = public_url()
     return f"{base}{_SETTINGS_PATH}" if base else _SETTINGS_PATH
-
-
-def _read_setting(db: Session, key: str) -> str | None:
-    entry = db.query(AppSetting).filter(AppSetting.key == key).first()
-    return entry.value if entry and entry.value else None
-
-
-def _schwab_connection_facts(db: Session) -> dict:
-    """Pull the raw refresh-token timestamps once; shared by every caller.
-
-    Reads through the tool's read-only session rather than opening a fresh
-    SessionLocal, so these fields never trigger the writeable engine.
-    """
-    return {
-        # Match SchwabTokenManager.is_configured(): the access token is the
-        # canonical "Schwab has been set up" flag.
-        "configured": bool(_read_setting(db, "schwab_access_token")),
-        "issued_at": _read_setting(db, "schwab_refresh_token_issued_at"),
-        "expires_at": _read_setting(db, "schwab_refresh_token_expires"),
-    }
 
 
 def _schwab_status(expires_at: datetime | None) -> SchwabConnectionState:
@@ -149,19 +135,9 @@ def _schwab_status(expires_at: datetime | None) -> SchwabConnectionState:
     return "ok"
 
 
-def _parse_iso(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
     """The compact block embedded in get_cash and get_positions."""
-    facts = _schwab_connection_facts(db)
+    facts = read_connection_facts(db)
     if not facts["configured"]:
         return SchwabConnectionSummary(
             status="not_connected",
@@ -169,10 +145,10 @@ def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
                 "expires_at": "not_connected: Schwab has not been set up in Regress."
             },
         )
-    issued_dt = _parse_iso(facts["issued_at"])
+    issued_dt = parse_iso(facts["issued_at"])
     # Derive expires_at = issued_at + 7d when issued_at is recorded; the two
     # are written in the same transaction so both sides agree going forward.
-    expires_dt = issued_dt + timedelta(days=7) if issued_dt else None
+    expires_dt = issued_dt + REFRESH_TOKEN_LIFETIME if issued_dt else None
     status = _schwab_status(expires_dt)
     reasons: dict[str, str] = {}
     if expires_dt is None:
@@ -185,7 +161,7 @@ def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
 
 
 def get_connection_status(db: Session) -> ConnectionStatusResponse:
-    facts = _schwab_connection_facts(db)
+    facts = read_connection_facts(db)
     reconnect = _reconnect_url()
     if not facts["configured"]:
         not_connected_reason = "not_connected: Schwab has not been set up in Regress."
@@ -209,8 +185,8 @@ def get_connection_status(db: Session) -> ConnectionStatusResponse:
             connections=[connection],
         )
 
-    issued_dt = _parse_iso(facts["issued_at"])
-    expires_dt = issued_dt + timedelta(days=7) if issued_dt else None
+    issued_dt = parse_iso(facts["issued_at"])
+    expires_dt = issued_dt + REFRESH_TOKEN_LIFETIME if issued_dt else None
     status = _schwab_status(expires_dt)
     reasons: dict[str, str] = {}
     hours_remaining = None
@@ -239,6 +215,13 @@ def get_connection_status(db: Session) -> ConnectionStatusResponse:
         ],
         connections=[connection],
     )
+
+
+# --- get_health_status ---
+
+
+def get_health_status(db: Session) -> TradingReadinessResponse:
+    return get_trading_readiness(db)
 
 
 # --- Prices ---

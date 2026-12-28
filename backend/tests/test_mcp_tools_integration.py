@@ -28,6 +28,7 @@ READ_ONLY_TOOLS = {
     "get_rules": {},
     "get_watchlist": {},
     "get_connection_status": {},
+    "get_health_status": {},
 }
 WRITE_TOOLS = {
     # ``set_rules`` runs the same code path as the web Settings page PUT; the
