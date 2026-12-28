@@ -70,6 +70,22 @@ A commit whose QA verification failed can't be promoted to prod until it passes.
 the cause wasn't the code, re-run the `verify-qa` job itself, not "failed jobs":
 the verify job reports failure as an output, so GitHub shows it as green.
 
+### QA gate before production (#505)
+
+A full release, or a manual production deploy, first runs the same checks against the
+live QA site (`gate-qa-before-prod`). Nothing is promoted or deployed until it is done.
+
+| Gate result | Effect |
+|---|---|
+| `passed` | Promotion goes ahead |
+| `skipped` | Promotion goes ahead, with a warning in the run summary |
+| `failed` or empty | **Promotion is blocked**, prod is untouched, alert and red run |
+
+The gate checks whatever QA is running now, which may be newer than the release. When
+it blocks, fix QA (or replace an expired QA credential), then re-run the
+`gate-qa-before-prod` job itself; the jobs after it follow. As above, "failed jobs"
+won't do, because GitHub shows the gate job as green.
+
 ### Secrets
 
 All are optional. Set the first four per GitHub Environment (`qa`, `production`),
@@ -82,7 +98,8 @@ because each site has its own sign-ins.
 
 **An expired credential counts as a failure, so it rolls prod back.** MCP access
 tokens last one hour: set a fresh one just before a release and delete it after. An
-expired Schwab sign-in also fails the MCP smoke.
+expired Schwab sign-in also fails the MCP smoke. An expired QA credential blocks
+production promotion.
 
 ### What a rollback does
 
@@ -99,3 +116,7 @@ Run the Deploy workflow with `environment: production` and `ref` set to the olde
 release tag.
 That deploy is verified too, so if its checks also fail, prod moves back one more
 release. Remove an expired credential first.
+
+The QA gate applies here too: while QA is failing, this deploy is blocked. If prod
+can't wait for QA to be fixed, deploy the older tag over SSH on the box, following the
+steps in `_deploy-ssh.yml` (the compose file needs both image digests exported).

@@ -1,4 +1,4 @@
-"""Post-deploy verification, rollback and alert wiring (issue #504).
+"""Post-deploy verification, rollback, alerts (issue #504) and the QA gate (issue #505).
 
 The workflows are parsed as YAML, and the shell that decides whether and where to
 roll back is run for real against stubbed ``gh`` and ``curl`` commands.
@@ -138,6 +138,162 @@ def test_rolled_back_site_is_checked_again():
     job = JOBS["verify-rollback"]
     assert job["uses"] == VERIFY_WORKFLOW
     assert "needs.rollback-prod.result == 'success'" in _condition("verify-rollback")
+
+
+# --- QA gate before production (#505) ---
+
+GATE = "gate-qa-before-prod"
+RELEASE = {"event_name": "release", "event": {"release": {"prerelease": False}}}
+PRERELEASE = {"event_name": "release", "event": {"release": {"prerelease": True}}}
+DISPATCH = {"event_name": "workflow_dispatch"}
+PUSH = {"event_name": "push"}
+
+
+def _evaluate(expression: str, needs: dict, github: dict, environment: str = "") -> bool:
+    """Evaluate the small part of the GitHub expression syntax that deploy.yml uses."""
+    context = {"needs": needs, "github": github, "inputs": {"environment": environment}}
+
+    def value(match):
+        node = context
+        for key in match.group(0).split("."):
+            node = node.get(key, "") if isinstance(node, dict) else ""
+        return repr(node)
+
+    python = re.sub(r"\b(?:needs|github|inputs)(?:\.[\w-]+)+", value, " ".join(expression.split()))
+    for old, new in {
+        "&&": " and ", "||": " or ", "always()": "True",
+        "== true": "== True", "== false": "== False",
+    }.items():
+        python = python.replace(old, new)
+    return bool(eval(python, {"__builtins__": {}}))  # noqa: S307 - our own workflow file
+
+
+def _simulate(github: dict, environment: str = "", **finished) -> dict:
+    """Walk deploy.yml and return each job's result.
+
+    ``finished`` overrides how a job ends if it runs, as (result, overall_status).
+    """
+    done: dict[str, dict] = {}
+    while len(done) < len(JOBS):
+        ready = [
+            name for name, job in JOBS.items()
+            if name not in done and set(job.get("needs", [])) <= set(done)
+        ]
+        assert ready, "deploy.yml has a dependency cycle or an unknown job"
+        for name in ready:
+            needs = {dep: done[dep] for dep in JOBS[name].get("needs", [])}
+            condition = JOBS[name].get("if", "")
+            # Without always(), GitHub adds an implicit success().
+            runs = "always()" in condition or all(
+                need["result"] == "success" for need in needs.values()
+            )
+            if runs and condition:
+                runs = _evaluate(condition, needs, github, environment)
+            result, status = finished.get(name.replace("-", "_"), ("success", ""))
+            done[name] = {
+                "result": result if runs else "skipped",
+                "outputs": {"overall_status": status} if runs else {},
+            }
+    return {name: job["result"] for name, job in done.items()}
+
+
+@pytest.mark.unit
+def test_gate_checks_qa_with_the_shared_workflow():
+    gate = JOBS[GATE]
+    assert gate["uses"] == VERIFY_WORKFLOW
+    assert gate["secrets"] == "inherit"
+    inputs = gate["with"]
+    assert (inputs["environment"], inputs["base_url"], inputs["run_mcp_smoke"]) == (
+        "qa", "https://qa.regression.shawnjsandy.com", "false",
+    )
+
+
+@pytest.mark.unit
+def test_gate_runs_before_promotion_and_deploy():
+    assert GATE in JOBS["promote-prod"]["needs"]
+    assert "promote-prod" in JOBS["deploy-prod"]["needs"]
+    assert not {"promote-prod", "deploy-prod"} & set(JOBS[GATE]["needs"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("github", "environment", "gated"),
+    [
+        (RELEASE, "", True),
+        (DISPATCH, "production", True),
+        (PRERELEASE, "", False),
+        (DISPATCH, "qa", False),
+        (PUSH, "", False),
+    ],
+)
+def test_gate_runs_only_on_the_production_path(github, environment, gated):
+    results = _simulate(github, environment, gate_qa_before_prod=("success", "passed"))
+    expected = "success" if gated else "skipped"
+    for job in (GATE, "promote-prod", "deploy-prod", "verify-prod"):
+        assert results[job] == expected, job
+    assert results["deploy-qa"] == ("skipped" if gated else "success")
+    assert results["notify-failure"] == "skipped"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("github", "environment"), [(RELEASE, ""), (DISPATCH, "production")])
+@pytest.mark.parametrize(
+    ("gate", "promoted", "alerted"),
+    [
+        (("success", "passed"), True, False),
+        (("success", "skipped"), True, False),
+        (("success", "failed"), False, True),
+        (("failure", ""), False, True),  # the checks could not be run
+        (("success", ""), False, False),
+        (("cancelled", ""), False, False),
+    ],
+)
+def test_gate_result_decides_the_promotion(github, environment, gate, promoted, alerted):
+    results = _simulate(github, environment, gate_qa_before_prod=gate)
+    for job in ("promote-prod", "deploy-prod", "verify-prod"):
+        assert results[job] == ("success" if promoted else "skipped"), job
+    assert results["notify-failure"] == ("success" if alerted else "skipped")
+    assert results["rollback-prod"] == "skipped"
+
+
+@pytest.mark.unit
+def test_failed_ci_stops_the_gate_and_the_promotion():
+    results = _simulate(RELEASE, ci=("failure", ""), gate_qa_before_prod=("success", "passed"))
+    assert {results[job] for job in (GATE, "promote-prod", "deploy-prod")} == {"skipped"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("gate_status", ["passed", "skipped"])
+@pytest.mark.parametrize(
+    ("verify", "rolled_back", "alerted"),
+    [
+        (("success", "passed"), False, False),
+        (("success", "skipped"), False, False),
+        (("success", "failed"), True, True),
+        (("failure", ""), False, True),
+    ],
+)
+def test_prod_verification_and_rollback_remain_the_backup(gate_status, verify, rolled_back, alerted):
+    results = _simulate(
+        RELEASE, gate_qa_before_prod=("success", gate_status), verify_prod=verify,
+    )
+    assert results["verify-prod"] == verify[0]
+    for job in ("resolve-rollback", "rollback-prod", "verify-rollback"):
+        assert results[job] == ("success" if rolled_back else "skipped"), job
+    assert results["notify-failure"] == ("success" if alerted else "skipped")
+
+
+@pytest.mark.unit
+def test_promoting_without_signed_in_checks_is_flagged(tmp_path):
+    step = JOBS["promote-prod"]["steps"][0]
+    for status in ("passed", "skipped"):
+        needs = {GATE: {"outputs": {"overall_status": status}}}
+        assert _evaluate(step["if"], needs, RELEASE) == (status == "skipped")
+    result, files = _run(tmp_path, step["run"], {})
+    assert result.returncode == 0, result.stderr
+    assert "::warning::" in result.stdout
+    assert "without signed-in checks" in files["GITHUB_STEP_SUMMARY"]
+    assert "`LIVE_SESSION_COOKIE`" in files["GITHUB_STEP_SUMMARY"]
 
 
 # --- Overall status ---
@@ -320,6 +476,49 @@ def test_alert_text(tmp_path, changes, expected):
     assert expected in rollback
     for part in (env["ENVIRONMENT"], "v1.3.0", "https://run.test/1"):
         assert part in text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("gate_overall", "verification"),
+    [
+        ("failed", "failed (MCP: skipped, Playwright: failed)"),
+        ("", "could not run (MCP: skipped, Playwright: failed)"),
+    ],
+)
+def test_alert_text_when_the_gate_blocks_a_promotion(tmp_path, gate_overall, verification):
+    env = {
+        "ENVIRONMENT": "qa", "REF": "v1.3.0", "RUN_URL": "https://run.test/1",
+        "OVERALL": "", "MCP": "", "PLAYWRIGHT": "",
+        "RESOLVE_RESULT": "skipped", "ROLLBACK_RESULT": "skipped", "ROLLBACK_TAG": "", "RECHECK": "",
+        "GATE_BLOCKED": "true", "GATE_OVERALL": gate_overall,
+        "GATE_MCP": "skipped", "GATE_PLAYWRIGHT": "failed",
+    }
+    result, files = _run(tmp_path, _script(NOTIFY_STEPS, "Write the alert"), env)
+    assert result.returncode == 0, result.stderr
+    text = files["GITHUB_ENV"]
+    assert "ALERT_TITLE=Production promotion blocked by QA checks\n" in text
+    assert "- Blocked ref: v1.3.0\n" in text
+    assert f"- Verification: {verification}\n" in text
+    assert "nothing was promoted or deployed to production" in text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("result", "status", "blocked"),
+    [
+        ("success", "failed", True),
+        ("failure", "", True),
+        ("success", "passed", False),
+        ("success", "skipped", False),
+        ("skipped", "", False),
+    ],
+)
+def test_alert_knows_when_the_gate_blocked(result, status, blocked):
+    env = next(step["env"] for step in NOTIFY_STEPS if step["name"] == "Write the alert")
+    expression = env["GATE_BLOCKED"].removeprefix("${{").removesuffix("}}")
+    needs = {GATE: {"result": result, "outputs": {"overall_status": status}}}
+    assert _evaluate(expression, needs, RELEASE) == blocked
 
 
 @pytest.mark.unit

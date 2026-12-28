@@ -1,11 +1,12 @@
 name: _post-deploy-verify
 
 # Reusable, read-only check of a live stack (#504). Called by deploy.yml after a
-# QA or production deploy.
+# QA or production deploy, and against QA before a production promotion (#505).
 #
 # A failed check does NOT fail this workflow. It is reported through the
 # `overall_status` output, so the caller can always read it: deploy.yml rolls
-# production back on 'failed', then turns the run red in `notify-failure`.
+# production back on 'failed' (the pre-promotion QA gate blocks instead), then turns
+# the run red in `notify-failure`.
 #
 # The job itself fails only when the checks could not be run (checkout, npm or a
 # browser install broke). `overall_status` is then EMPTY: that says nothing about
