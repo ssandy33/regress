@@ -38,6 +38,7 @@ from app.mcp_auth.config import (
     public_url,
     redirect_uri_matches_registered,
     resource_url,
+    without_ignored_redirect_uris,
 )
 from app.models.database import get_db
 
@@ -236,7 +237,8 @@ async def register(request: Request, db: Session = Depends(get_db)) -> Response:
     uris = body.get("redirect_uris")
     if not isinstance(uris, list) or not uris or not all(isinstance(u, str) for u in uris):
         return _oauth_error("invalid_redirect_uri", "redirect_uris is required.")
-    if not all(is_redirect_uri_allowed(uri) for uri in uris):
+    uris = without_ignored_redirect_uris(uris)
+    if not uris or not all(is_redirect_uri_allowed(uri) for uri in uris):
         return _oauth_error("invalid_redirect_uri", "That redirect URI is not allowed.")
 
     name = body.get("client_name")
@@ -398,7 +400,7 @@ async def github_callback(request: Request) -> Response:
         "positions, open options, cash, trade history, option scans and trading rules.</p>"
         f"<p>Signed in to GitHub as <strong>{html.escape(login)}</strong>. Approving sends you to "
         f"<strong>{html.escape(target.netloc)}</strong>.</p>"
-        "<p>Only approve this if you just started connecting from Claude yourself.</p>"
+        "<p>Only approve this if you just started this connection yourself.</p>"
         '<form method="post" action="/oauth/approve">'
         f'<input type="hidden" name="token" value="{html.escape(form_token)}">'
         '<button name="decision" value="approve">Approve</button>'

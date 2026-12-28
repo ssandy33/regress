@@ -478,9 +478,11 @@ and let it register itself via RFC 7591 dynamic client registration. The server
 accepts RFC 8252 §7.3 loopback redirect URIs out of the box — `http://localhost:<port>/<path>`,
 `http://127.0.0.1:<port>/<path>` and `http://[::1]:<port>/<path>`, with any port
 and any path — so a client that listens on an ephemeral local port can complete
-the OAuth flow without any per-client allowlist entry. The only hosted redirect
-accepted is the Claude Web one above; other non-loopback `http` and `https`
-redirects are refused unless added to `MCP_ALLOWED_REDIRECT_URIS`.
+the OAuth flow without any per-client allowlist entry. Two hosted redirects are
+accepted by default: Claude's, and the `www.cursor.com` one that Grok Bot signs in
+through. Other non-loopback `http` and `https` redirects are refused unless added to
+`MCP_ALLOWED_REDIRECT_URIS`; setting it replaces both defaults. Grok Bot also registers
+a `cursor://` app link, which the server ignores and never redirects to.
 
 **When a value is null**
 
