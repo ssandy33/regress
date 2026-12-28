@@ -221,7 +221,7 @@ def test_grok_bot_can_sign_in_with_its_real_registration(mcp):
     page = h.github_callback(
         client, h.authorize(client, client_id, redirect_uri=h.GROK_CALLBACK)
     )
-    assert "www.cursor.com" in page.text
+    assert "Approving sends you to <strong>www.cursor.com</strong>." in page.text
     approved = h.approve(client, page)
     assert approved.headers["location"].startswith(f"{h.GROK_CALLBACK}?code=")
     code = h.query_of(approved)["code"]
