@@ -19,7 +19,12 @@ from app.mcp_server import readonly
 from app.mcp_server.server import scan_limiter
 from app.models import database
 from app.models.database import AppSetting, Base, Position, Trade, WatchlistTicker
-from app.services import alpha_vantage_client, schwab_account_value
+from app.services import (
+    alpha_vantage_client,
+    realized_pnl_demo,
+    realized_pnl_schwab,
+    schwab_account_value,
+)
 from app.services.schwab_auth import SchwabTokenManager
 
 BASE_URL = "https://testserver"
@@ -67,6 +72,7 @@ def mcp_app(tmp_path, monkeypatch):
         monkeypatch.setattr(settings, name, value)
     SchwabTokenManager().invalidate_token()
     schwab_account_value.clear_cache()
+    realized_pnl_schwab.clear_cache()
     alpha_vantage_client.clear_cache()
     scan_limiter._buckets.clear()
 
@@ -82,6 +88,7 @@ def mcp_app(tmp_path, monkeypatch):
         yield client, session_factory
     SchwabTokenManager().invalidate_token()
     schwab_account_value.clear_cache()
+    realized_pnl_schwab.clear_cache()
     alpha_vantage_client.clear_cache()
     engine.dispose()
     readonly_engine.dispose()
@@ -279,4 +286,25 @@ def fake_accounts(_self):
                 "currentBalances": {"liquidationValue": 30000.0, "cashBalance": 10000.0},
             }
         }
+    ]
+
+
+def fake_account_numbers(_self):
+    return [{"accountNumber": ACCOUNT_NUMBER, "hashValue": "HASH1"}]
+
+
+def fake_transactions(_self, _account_hash, start, end):
+    """The QA transactions in Schwab's raw shape, real account number included."""
+    return [
+        {**raw, "accountNumber": ACCOUNT_NUMBER}
+        for raw in realized_pnl_demo.transactions()
+        if start <= raw["tradeDate"] <= end
+    ]
+
+
+def fake_positions(_self, _account_hash):
+    return [
+        {"longQuantity": shares, "shortQuantity": 0,
+         "instrument": {"assetType": "EQUITY", "symbol": symbol}}
+        for symbol, shares in realized_pnl_demo.SHARES_HELD.items()
     ]

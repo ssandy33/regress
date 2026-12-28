@@ -590,6 +590,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pnl/realized": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Realized
+         * @description Return estimated realized gains and losses for a tax year.
+         *
+         *     Short-term and long-term, each split into stock and options. When Schwab is not
+         *     connected the figures are null, with the reason in ``null_reasons``.
+         */
+        get: operations["get_realized_api_pnl_realized_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/positions/{position_id}/covered-call": {
         parameters: {
             query?: never;
@@ -3207,6 +3230,252 @@ export interface components {
             /** Min */
             min: number;
         };
+        /** RealizedDataWindow */
+        RealizedDataWindow: {
+            /** End */
+            end: string;
+            /** Start */
+            start: string;
+        };
+        /** RealizedFigures */
+        RealizedFigures: {
+            /** Cost Basis */
+            cost_basis?: number | null;
+            /**
+             * Excluded Rows
+             * @description Rows left out of these figures because their cost is unknown.
+             * @default 0
+             */
+            excluded_rows: number;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Proceeds */
+            proceeds?: number | null;
+            /** Realized Pnl */
+            realized_pnl?: number | null;
+        };
+        /** RealizedGroup */
+        RealizedGroup: {
+            /** Cost Basis */
+            cost_basis?: number | null;
+            /**
+             * Excluded Rows
+             * @description Rows left out of these figures because their cost is unknown.
+             * @default 0
+             */
+            excluded_rows: number;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Proceeds */
+            proceeds?: number | null;
+            /** Realized Pnl */
+            realized_pnl?: number | null;
+            /** Rows */
+            rows?: components["schemas"]["RealizedRow"][];
+        };
+        /** RealizedOption */
+        RealizedOption: {
+            /** Expiration */
+            expiration?: string | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Put Or Call
+             * @enum {string}
+             */
+            put_or_call: "put" | "call";
+            /** Strike */
+            strike: number;
+        };
+        /**
+         * RealizedPnlResponse
+         * @description Realized gains and losses for one tax year. An estimate, not a 1099-B.
+         *
+         *     Returned by both ``GET /api/pnl/realized`` and the MCP tool ``get_realized_pnl``, so
+         *     the two cannot differ.
+         */
+        RealizedPnlResponse: {
+            /**
+             * As Of
+             * @description When this response was built (UTC, ISO 8601).
+             */
+            as_of: string;
+            /** By Ticker */
+            by_ticker?: components["schemas"]["RealizedTicker"][];
+            /**
+             * Data Source
+             * @enum {string}
+             */
+            data_source: "schwab_transactions" | "synthetic";
+            /** @description The transaction dates that were read. */
+            data_window?: components["schemas"]["RealizedDataWindow"] | null;
+            /**
+             * Estimated
+             * @default true
+             * @constant
+             */
+            estimated: true;
+            long_term: components["schemas"]["RealizedTerm"];
+            /** Method */
+            method: string;
+            /**
+             * Notes
+             * @description Limits to keep in mind.
+             */
+            notes?: string[];
+            /**
+             * Null Reasons
+             * @description Why each null field is null, and what is incomplete.
+             */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            short_term: components["schemas"]["RealizedTerm"];
+            /**
+             * Source
+             * @description Where the data came from.
+             */
+            source: string;
+            totals: components["schemas"]["RealizedTotals"];
+            /**
+             * Unknown Term
+             * @description Closed lots with no known opening date. In no total.
+             */
+            unknown_term?: components["schemas"]["RealizedRow"][];
+            /** Year */
+            year: number;
+        };
+        /**
+         * RealizedRow
+         * @description One closed lot. A sale that closes several lots gives several rows.
+         */
+        RealizedRow: {
+            /** Close Date */
+            close_date: string;
+            /** Close Reason */
+            close_reason?: ("sale" | "buy_to_close" | "expired" | "assigned" | "exercised") | null;
+            /**
+             * Cost Basis
+             * @description Dollars, including fees.
+             */
+            cost_basis?: number | null;
+            /** Holding Days */
+            holding_days?: number | null;
+            /**
+             * Instrument Type
+             * @enum {string}
+             */
+            instrument_type: "stock" | "option";
+            /** Notes */
+            notes?: string[];
+            /**
+             * Null Reasons
+             * @description Why each null field on this object is null.
+             */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Open Date */
+            open_date?: string | null;
+            option?: components["schemas"]["RealizedOption"] | null;
+            /**
+             * Proceeds
+             * @description Dollars, after fees.
+             */
+            proceeds?: number | null;
+            /**
+             * Quantity
+             * @description Shares, or contracts for options.
+             */
+            quantity: number;
+            /** Realized Pnl */
+            realized_pnl?: number | null;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "long" | "short";
+            /**
+             * Symbol
+             * @description The ticker, or the full OCC symbol of an option.
+             */
+            symbol: string;
+            /** Term */
+            term?: ("short_term" | "long_term") | null;
+            /** Underlying */
+            underlying: string;
+            /**
+             * Wash Sale
+             * @description True: a loss, and the same stock was bought within 30 days before or after. Null: possible, or not known yet; see null_reasons. The basis is not adjusted.
+             */
+            wash_sale?: boolean | null;
+        };
+        /** RealizedTerm */
+        RealizedTerm: {
+            options: components["schemas"]["RealizedGroup"];
+            stock: components["schemas"]["RealizedGroup"];
+            total: components["schemas"]["RealizedFigures"];
+        };
+        /** RealizedTicker */
+        RealizedTicker: {
+            /**
+             * Excluded Rows
+             * @default 0
+             */
+            excluded_rows: number;
+            /** Long Term Pnl */
+            long_term_pnl?: number | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Short Term Pnl */
+            short_term_pnl?: number | null;
+            /** Total Pnl */
+            total_pnl?: number | null;
+            /** Underlying */
+            underlying: string;
+            /**
+             * Wash Sale Flags
+             * @description Rows whose wash_sale is true.
+             */
+            wash_sale_flags: number;
+        };
+        /** RealizedTotals */
+        RealizedTotals: {
+            /** Cost Basis */
+            cost_basis?: number | null;
+            /**
+             * Excluded Rows
+             * @description Rows left out of these figures because their cost is unknown.
+             * @default 0
+             */
+            excluded_rows: number;
+            /**
+             * Gains
+             * @description The sum of the winning rows.
+             */
+            gains?: number | null;
+            /**
+             * Losses
+             * @description The sum of the losing rows, as a negative number.
+             */
+            losses?: number | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Proceeds */
+            proceeds?: number | null;
+            /** Realized Pnl */
+            realized_pnl?: number | null;
+        };
         /**
          * ReconcilePositionDiff
          * @description Per-position before/after snapshot for the reconcile result.
@@ -5166,6 +5435,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RelaxPreviewResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_realized_api_pnl_realized_get: {
+        parameters: {
+            query?: {
+                /** @description Tax year. Defaults to the current year in Arizona. */
+                year?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RealizedPnlResponse"];
                 };
             };
             /** @description Validation Error */

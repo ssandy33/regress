@@ -449,7 +449,7 @@ Basic auth covers the whole site, so it also blocks the Claude connector below.
 ### Connect Claude
 
 Regress can act as a custom connector, so you can ask Claude about your positions,
-open options, cash, trade history, option scans, trading rules, watchlist, the
+open options, cash, trade history, realized gains by tax year, option scans, trading rules, watchlist, the
 Schwab sign-in status and whether it is safe to issue trade tickets. If you allow it, it can also edit your saved trading rules — the
 same set the web **Settings → Trading Rules** page edits, through the same validation —
 and add tickers to or remove them from your watchlist. It cannot place, change or cancel
@@ -457,8 +457,8 @@ an order, change anything at Schwab, or change your journal or trade data. The o
 it saves outside the trading rules and the watchlist is a refreshed Schwab token, the
 same way the app does.
 
-The twelve tools are `get_positions`, `get_open_options`, `get_cash`,
-`get_trade_history`, `scan_option_chain`, `get_rules`, `get_watchlist`,
+The thirteen tools are `get_positions`, `get_open_options`, `get_cash`,
+`get_trade_history`, `get_realized_pnl`, `scan_option_chain`, `get_rules`, `get_watchlist`,
 `get_connection_status`, `get_health_status` (all read-only), `set_rules` (edits the saved trading rules
 only, supports `dry_run` for a validate-only preview), and `add_to_watchlist` /
 `remove_from_watchlist` (edit the watchlist only; `add_to_watchlist` checks the ticker
@@ -478,7 +478,7 @@ Scopes the server advertises in its OAuth metadata:
 
 | Scope | What it allows | Default on the approval screen |
 |-------|----------------|--------------------------------|
-| `regress:read` | The nine read tools (positions, options, cash, trades, scans, rules, watchlist, connection status, health status). | Always granted on a successful sign-in. |
+| `regress:read` | The ten read tools (positions, options, cash, trades, realized gains, scans, rules, watchlist, connection status, health status). | Always granted on a successful sign-in. |
 | `rules:write` | `set_rules` (edits your saved trading rules). | **Unchecked** — you tick it to grant. |
 | `watchlist:write` | `add_to_watchlist` and `remove_from_watchlist` (edit your Regress watchlist). | **Unchecked** — you tick it to grant. |
 | `offline_access` | Standard refresh-token hint. | Passed through unchanged. |
@@ -544,6 +544,23 @@ It returns `ok`, `expiring_soon` (two days or less), `expired` or `not_connected
 at Regress settings. The same `schwab_connection` block (status and expiry) is also
 embedded in `get_cash` and `get_positions`, so a caller sees expiry without an extra
 call. No tokens are ever returned or logged.
+
+**Realized gains by tax year**
+
+`get_realized_pnl` takes an optional `year` (the current one by default, up to six back) and
+returns the same data as `GET /api/pnl/realized?year=YYYY` and the dashboard's **Realized P&L**
+card: closed lots split into short-term and long-term, and within each into stock and options.
+It is an estimate, computed first in, first out from your live Schwab transactions, and can
+differ from Schwab's 1099-B. Things to know:
+
+- It reads the tax year plus the two years before it. A lot opened earlier has no known cost:
+  its row is listed with a null result, left out of the totals and counted in `excluded_rows`.
+- The premium of an assigned option moves into the stock's cost (puts) or proceeds (calls).
+- A loss is flagged as a wash sale when the same stock was bought within 30 days either side.
+  The basis is never adjusted.
+- Without a Schwab sign-in every figure is null, with the reason. The journal is not used.
+- Schwab's transactions are kept in memory for 15 minutes, so a new trade can take that long
+  to appear.
 
 **Checking before a trade ticket**
 

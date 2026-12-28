@@ -303,6 +303,40 @@ class SchwabClient:
         retry=retry_if_exception(_should_retry_schwab),
         reraise=True,
     )
+    def get_account_positions(self, account_hash: str) -> list[dict]:
+        """Get the positions one account holds now from Trader API."""
+        if not account_hash or not re.fullmatch(r'[A-Za-z0-9_\-]+', account_hash):
+            raise SchwabClientError("Invalid account hash")
+
+        url = f"{self.TRADER_BASE_URL}/accounts/{account_hash}"
+        try:
+            resp = httpx.get(
+                url, params={"fields": "positions"}, headers=self._headers(), timeout=15
+            )
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 401:
+                SchwabTokenManager().invalidate_token()
+                raise SchwabAuthError("Schwab API returned 401 — token may be invalid", code=SchwabAuthCode.API_401) from e
+            # Neither the body (account numbers) nor the URL (account hash) is logged.
+            logger.error("Schwab positions API error: %s", type(e).__name__)
+            raise SchwabClientError("Schwab positions API error", status_code=e.response.status_code) from e
+        except httpx.RequestError as e:
+            logger.error("Schwab positions request error: %s", type(e).__name__)
+            raise SchwabClientError(SCHWAB_TRANSPORT_ERROR_MSG) from e
+
+        account = resp.json().get("securitiesAccount")
+        if account is None:
+            raise SchwabClientError("No account data returned")
+        # Schwab leaves the key out when the account holds nothing.
+        return account.get("positions", [])
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=2, min=2, max=10),
+        retry=retry_if_exception(_should_retry_schwab),
+        reraise=True,
+    )
     def get_transactions(self, account_hash: str, start_date: str, end_date: str) -> list[dict]:
         """Get transactions for an account from Trader API.
 

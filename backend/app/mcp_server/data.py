@@ -49,9 +49,13 @@ from app.mcp_server.schemas import (
     WatchlistResponse,
 )
 from app.models.database import AppSetting, Position, Trade, WatchlistTicker
-from app.models.schemas import OptionScanRequest, TradingReadinessResponse
+from app.models.schemas import (
+    OptionScanRequest,
+    RealizedPnlResponse,
+    TradingReadinessResponse,
+)
 from app.routers.options import _resolve_scan_rules
-from app.services import journal
+from app.services import journal, realized_pnl_schwab
 from app.services.alpha_vantage_client import lookup_next_earnings_date
 from app.services.dashboard import (
     QuoteView,
@@ -222,6 +226,16 @@ def get_connection_status(db: Session) -> ConnectionStatusResponse:
 
 def get_health_status(db: Session) -> TradingReadinessResponse:
     return get_trading_readiness(db)
+
+
+# --- get_realized_pnl ---
+
+
+def get_realized_pnl(db: Session, year: Optional[int]) -> RealizedPnlResponse:
+    try:
+        return realized_pnl_schwab.get_realized_pnl(db, year)
+    except realized_pnl_schwab.InvalidYearError as exc:
+        raise InvalidInputError(str(exc)) from None
 
 
 # --- Prices ---
