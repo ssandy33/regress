@@ -23,6 +23,10 @@ name: Deploy
 # failed verification alerts and turns the run red. That matters twice: a commit
 # that failed on QA can't be promoted (promote-prod needs a successful QA run), and
 # a bad release is never picked as a rollback target. See deploy/RUNBOOK.md.
+#
+# QA gate (#505): a production release or dispatch first re-runs the same live
+# checks against QA (gate-qa-before-prod). If they fail, or can't be run, nothing
+# is promoted or deployed. verify-prod and rollback-prod stay on as the backup.
 
 permissions:
   contents: read
@@ -123,6 +127,22 @@ jobs:
           path: qa-deployed-digests.txt
           if-no-files-found: error
 
+  # Check the live QA stack before anything on the production path moves (#505).
+  # QA tracks main, so it may be running a newer commit than the release. The commit
+  # itself is covered by promote-prod, which needs a successful QA run for it.
+  gate-qa-before-prod:
+    needs: [ci]
+    if: >
+      (github.event_name == 'release' && github.event.release.prerelease == false) ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
+    uses: ./.github/workflows/_post-deploy-verify.yml
+    secrets: inherit
+    with:
+      environment: qa
+      base_url: https://qa.regression.shawnjsandy.com
+      run_mcp_smoke: false     # Caddy routes /mcp on prod only
+      deployed_ref: current QA stack (gate for ${{ github.event.release.tag_name || inputs.ref }})
+
   # Promote the QA-tested digest to the release tag in GHCR (#342 / SUB-3,
   # ADR #338 §3). This is a REGISTRY-SIDE RE-TAG of the RECORDED digest —
   # `docker buildx imagetools create` copies the existing manifest under a new
@@ -140,11 +160,17 @@ jobs:
   # rebuild still runs (wired as `needs: [ci]`) but its digest outputs are no
   # longer consumed by the prod path. If no QA artifact exists for the commit
   # we FAIL CLOSED — never silently fall back to the rebuild.
+  #
+  # #505: only an explicit 'passed' or 'skipped' from the QA gate lets this run.
+  # 'failed' and the empty status (checks could not be run) both block it, and
+  # deploy-prod with it.
   promote-prod:
-    needs: [ci]
+    needs: [ci, gate-qa-before-prod]
     if: >
-      (github.event_name == 'release' && github.event.release.prerelease == false) ||
-      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
+      ((github.event_name == 'release' && github.event.release.prerelease == false) ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')) &&
+      (needs.gate-qa-before-prod.outputs.overall_status == 'passed' ||
+      needs.gate-qa-before-prod.outputs.overall_status == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -167,6 +193,16 @@ jobs:
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.ref }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Warn that the QA gate ran without signed-in checks
+        if: needs.gate-qa-before-prod.outputs.overall_status == 'skipped'
+        run: |
+          echo "::warning::Promoting to production without signed-in QA checks: only the public QA checks passed."
+          {
+            echo "### ⚠️ QA gate incomplete: promoting without signed-in checks"
+            echo "Only the public QA checks passed. No signed-in check ran, because the QA credentials or the live Playwright suite (#503) are not set up yet."
+            echo "To close the gap, add \`LIVE_SESSION_COOKIE\` or \`LIVE_STORAGE_STATE_B64\` to the \`qa\` GitHub Environment (see deploy/RUNBOOK.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -513,11 +549,14 @@ jobs:
       deployed_ref: ${{ needs.resolve-rollback.outputs.tag }}
 
   # Alert on a failed verification, or on one that could not run (job failure with
-  # no status). Any rollback implies the former.
+  # no status). Any rollback implies the former. The same goes for the QA gate, where
+  # it means a production promotion was blocked.
   notify-failure:
-    needs: [verify-qa, verify-prod, resolve-rollback, rollback-prod, verify-rollback]
+    needs: [gate-qa-before-prod, verify-qa, verify-prod, resolve-rollback, rollback-prod, verify-rollback]
     if: >
       always() && (
+        needs.gate-qa-before-prod.outputs.overall_status == 'failed' ||
+        needs.gate-qa-before-prod.result == 'failure' ||
         needs.verify-qa.outputs.overall_status == 'failed' ||
         needs.verify-prod.outputs.overall_status == 'failed' ||
         needs.verify-qa.result == 'failure' ||
@@ -539,9 +578,21 @@ jobs:
           ROLLBACK_RESULT: ${{ needs.rollback-prod.result }}
           ROLLBACK_TAG: ${{ needs.resolve-rollback.outputs.tag }}
           RECHECK: ${{ needs.verify-rollback.outputs.overall_status }}
+          GATE_BLOCKED: ${{ needs.gate-qa-before-prod.outputs.overall_status == 'failed' || needs.gate-qa-before-prod.result == 'failure' }}
+          GATE_OVERALL: ${{ needs.gate-qa-before-prod.outputs.overall_status }}
+          GATE_MCP: ${{ needs.gate-qa-before-prod.outputs.mcp_status }}
+          GATE_PLAYWRIGHT: ${{ needs.gate-qa-before-prod.outputs.playwright_status }}
         run: |
           set -euo pipefail
-          if [ "${ENVIRONMENT}" = "qa" ]; then
+          title="Post-deploy verification failed: ${ENVIRONMENT}"
+          ref_label="Failed ref"
+          if [ "${GATE_BLOCKED:-false}" = "true" ]; then
+            # Nothing after the gate ran, so its results are the only ones.
+            title="Production promotion blocked by QA checks"
+            ref_label="Blocked ref"
+            OVERALL="${GATE_OVERALL}" MCP="${GATE_MCP}" PLAYWRIGHT="${GATE_PLAYWRIGHT}"
+            rollback="not needed (nothing was promoted or deployed to production)"
+          elif [ "${ENVIRONMENT}" = "qa" ]; then
             rollback="not applicable (QA is never rolled back)"
           elif [ "${OVERALL}" != "failed" ]; then
             rollback="not attempted (the checks could not be run, so the release may be fine)"
@@ -559,10 +610,10 @@ jobs:
           fi
 
           {
-            echo "ALERT_TITLE=Post-deploy verification failed: ${ENVIRONMENT}"
+            echo "ALERT_TITLE=${title}"
             echo "ALERT_BODY<<ALERT_EOF"
             echo "- Environment: ${ENVIRONMENT}"
-            echo "- Failed ref: ${REF}"
+            echo "- ${ref_label}: ${REF}"
             echo "- Verification: ${OVERALL:-could not run} (MCP: ${MCP:-unknown}, Playwright: ${PLAYWRIGHT:-unknown})"
             echo "- Rollback: ${rollback}"
             echo "- Run: ${RUN_URL}"
@@ -585,7 +636,7 @@ jobs:
               -H 'Content-Type: application/json' --data @- "${SLACK_WEBHOOK_URL}" ||
             echo "::warning::Could not post the alert to Slack."
 
-      # One open issue per environment: later failures become comments on it. The
+      # One open issue per alert title: later failures become comments on it. The
       # repository owner is assigned so that GitHub notifies them.
       - name: Open or update the alert issue
         if: ${{ !cancelled() }}
