@@ -45,19 +45,22 @@ from app.mcp_server.schemas import (
     WatchlistResponse,
 )
 from app.models import database
+from app.models.schemas import TradingReadinessResponse
 
 logger = logging.getLogger(__name__)
 
 _INSTRUCTIONS = (
-    "Access to one trader's wheel-strategy data in Regress. Eight tools read live and journal "
+    "Access to one trader's wheel-strategy data in Regress. Nine tools read live and journal "
     "data (positions, open options, cash, trade history, option scans, saved trading rules, "
-    "watchlist, Schwab connection status); three tools, set_rules, add_to_watchlist and remove_from_watchlist, edit the "
+    "watchlist, Schwab connection status, trading health); three tools, set_rules, add_to_watchlist and remove_from_watchlist, edit the "
     "saved trading rules or the watchlist only. Nothing here can place, change or cancel an "
     "order, touch Schwab beyond quotes and chain lookups, or change journal or trade data. A "
     "null value means the data is missing: report the matching null_reasons entry and never "
     "estimate it. Prices are returned even when they are old, so check price_status: live, "
     "last_session (the market is closed and the price is from the most recent session) or "
-    "stale (older). Give the quote time with any price that is not live."
+    "stale (older). Give the quote time with any price that is not live. Before issuing a "
+    "trade ticket, call get_health_status: if safe_to_issue_tickets is not true, or the call "
+    "fails, issue no ticket and report the reasons."
 )
 _TOKEN_QUERY_KEYS = {"access_token", "token", "bearer", "authorization", "api_key", "apikey"}
 
@@ -201,7 +204,7 @@ async def _dispatch(name: str, work: Callable):
 
 
 def build_server() -> FastMCP:
-    """Create the server with its eight read-only tools and three write tools."""
+    """Create the server with its nine read-only tools and three write tools."""
     server = FastMCP("regress", instructions=_INSTRUCTIONS)
 
     def read_only(title: str, live: bool = False):
@@ -467,6 +470,28 @@ def build_server() -> FastMCP:
         other tools until the owner reconnects at reconnect_url.
         """
         return await _run("get_connection_status", data.get_connection_status)
+
+    @read_only("Get health status", live=True)
+    async def get_health_status() -> TradingReadinessResponse:
+        """Red-light check: call this before issuing any trade ticket.
+
+        Issue no ticket unless safe_to_issue_tickets is true. If this call fails,
+        treat that as red.
+
+        Returns:
+        - status: red if any check is red, else yellow if any is yellow, else green.
+        - safe_to_issue_tickets: false when status is red, true on yellow or green.
+        - market_open: whether the NYSE regular session is open now.
+        - reasons: one {code, severity, message} or more for every check that is not green.
+        - checks.schwab: the sign-in. Red when not connected, expired, failing to refresh
+          or with 6 hours or less left; yellow with 48 hours or less, or unknown expiry.
+        - checks.quotes: the stock quote for each open position. Red when any is stale,
+          missing or has no quote time. Option contract quotes are not checked.
+        - checks.providers: Alpha Vantage, from calls Regress already made. This never
+          calls Alpha Vantage, so polling uses none of its daily quota.
+        - as_of, source, notes, null_reasons: as in every other tool.
+        """
+        return await _run("get_health_status", data.get_health_status)
 
     return server
 

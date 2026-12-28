@@ -1,10 +1,15 @@
 import logging
 
 import requests as _requests
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
 
+from app.auth import get_current_user
 from app.config import get_fred_api_key
+from app.models.database import get_db
+from app.models.schemas import TradingReadinessResponse
 from app.services.slack_notifier import get_slack_notifier
+from app.services.trading_health import get_trading_readiness
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +55,21 @@ def health_check() -> dict:
     timestamps so frontend/operator consumers see a stable schema.
     """
     return {"status": "ok", "logging": _build_logging_stats()}
+
+
+@router.get(
+    "/trading-readiness",
+    response_model=TradingReadinessResponse,
+    # The rest of this router is public; this route reveals held tickers.
+    dependencies=[Depends(get_current_user)],
+)
+def trading_readiness(db: Session = Depends(get_db)) -> TradingReadinessResponse:
+    """Say whether it is safe to issue trade tickets now (issue #507).
+
+    Same payload as the MCP tool ``get_health_status``. A client should treat a
+    failed request as red.
+    """
+    return get_trading_readiness(db)
 
 
 def _get_axiom_handler():

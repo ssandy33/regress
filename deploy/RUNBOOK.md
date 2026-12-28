@@ -120,3 +120,19 @@ release. Remove an expired credential first.
 The QA gate applies here too: while QA is failing, this deploy is blocked. If prod
 can't wait for QA to be fixed, deploy the older tag over SSH on the box, following the
 steps in `_deploy-ssh.yml` (the compose file needs both image digests exported).
+
+## Synthetic monitoring (#509)
+
+`synthetic-monitor.yml` runs the same production checks every 2 hours, Mon–Fri during
+US market hours (7am–1pm AZ), or on demand from the Actions tab. It only alerts, and
+only on `failed`: Slack, one open GitHub issue labeled `synthetic-monitor-alert`
+(repeat failures become comments; close it once fixed), and a red run. It never rolls
+prod back.
+
+It uses the `production` secrets above, so the one-hour life of
+`MCP_LIVE_ACCESS_TOKEN` matters here too:
+
+- **Not set:** the Schwab, price and provider checks don't run. The result is
+  `skipped`, with no alert.
+- **Set but expired:** every run fails and alerts until the token is replaced or
+  deleted.

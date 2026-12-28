@@ -62,6 +62,13 @@ def read_quote_time_ms(node: object) -> Optional[int]:
     return None
 
 
+def is_market_open(now: Optional[datetime] = None) -> bool:
+    """Say whether the NYSE regular session is open. The close itself counts as closed."""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    opens, closes = _sessions(now.year)
+    return now < closes[bisect_right(opens, now) - 1]
+
+
 def assess_quote(quote_time_ms: Optional[int], now: Optional[datetime] = None) -> QuoteFreshness:
     """Return a quote's time, real age and status.
 
@@ -76,10 +83,10 @@ def assess_quote(quote_time_ms: Optional[int], now: Optional[datetime] = None) -
     quoted = datetime.fromtimestamp(quote_time_ms / 1000, tz=timezone.utc)
     age_seconds = max(0, int((now - quoted).total_seconds()))
 
-    opens, closes = _sessions(now.year)
+    opens, _closes = _sessions(now.year)
     latest = bisect_right(opens, now) - 1
     status: PriceStatus = "stale"
-    if now < closes[latest]:
+    if is_market_open(now):
         if age_seconds <= QUOTE_FRESH_BUDGET_SECONDS:
             status = "live"
     elif quoted >= opens[latest]:
