@@ -2,7 +2,7 @@
 
 from urllib.parse import urlsplit
 
-from app.auth import _get_allowed_users
+from app.auth import get_effective_allowed_users
 from app.config import settings
 
 SCOPE_READ = "regress:read"
@@ -157,11 +157,11 @@ def redirect_uri_matches_registered(uri: str, registered: list[str]) -> bool:
 
 
 def is_user_allowed(username: str) -> bool:
-    """True only for a listed login.
+    """True only for a login in ``ALLOWED_USERS`` or ``READONLY_USERS``.
 
-    Unlike the web app, an empty ``ALLOWED_USERS`` allows nobody here.
+    Unlike the web app, two empty lists allow nobody here.
     """
-    return bool(username) and username.lower() in _get_allowed_users()
+    return bool(username) and username.lower() in get_effective_allowed_users()
 
 
 def is_mcp_enabled() -> bool:
@@ -175,5 +175,5 @@ def is_mcp_enabled() -> bool:
         and not parts.path
         and settings.mcp_github_client_id
         and settings.mcp_github_client_secret
-        and _get_allowed_users()
+        and get_effective_allowed_users()
     )

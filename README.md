@@ -568,7 +568,7 @@ limit. The connector keeps the date in memory and does not save it.
 
 - Everything at once, on the server:
   `docker compose -f docker-compose.prod.yml exec backend python -m app.cli mcp-revoke`
-- One person: remove them from `ALLOWED_USERS` and redeploy. Their tokens stop
+- One person: remove them from `ALLOWED_USERS` and `READONLY_USERS`, then redeploy. Their tokens stop
   working right away.
 - Turn the connector off: delete both GitHub Actions secrets, clear
   `MCP_GITHUB_CLIENT_ID` in the server's `.env`, and redeploy.
