@@ -1856,6 +1856,7 @@ class RealizedTotals(RealizedFigures):
     losses: Optional[float] = Field(
         default=None, description="The sum of the losing rows, as a negative number."
     )
+    complete: bool = Field(description="False: these totals are partial. See warnings.")
 
 
 class RealizedTicker(BaseModel):
@@ -1865,12 +1866,55 @@ class RealizedTicker(BaseModel):
     total_pnl: Optional[float] = None
     wash_sale_flags: int = Field(description="Rows whose wash_sale is true.")
     excluded_rows: int = 0
+    complete: bool = Field(
+        description=(
+            "False when a warning about missing or unusable trades names this ticker. "
+            "Problems that affect every ticker only show in the top-level complete."
+        )
+    )
     null_reasons: dict[str, str] = Field(default_factory=dict)
 
 
 class RealizedDataWindow(BaseModel):
     start: str
     end: str
+
+
+class RealizedDiagnosticsYear(BaseModel):
+    """What Schwab returned for one calendar year, and what became of it."""
+
+    year: int
+    raw_transactions: int = 0
+    transactions_by_type: dict[str, int] = Field(default_factory=dict)
+    items_by_asset_type: dict[str, int] = Field(
+        default_factory=dict, description="Transfer items by asset type, fee items left out."
+    )
+    position_effects: dict[str, int] = Field(
+        default_factory=dict, description="positionEffect values on stock and option items."
+    )
+    options_missing_metadata: int = Field(
+        default=0,
+        description=(
+            "Option items sent without a put/call or strike. These are read from the option "
+            "symbol instead; any that could not be are in dropped."
+        ),
+    )
+    earliest_raw_date: Optional[str] = None
+    latest_raw_date: Optional[str] = None
+    normalized_legs: int = Field(default=0, description="Stock and option legs that were used.")
+    dropped: dict[str, int] = Field(
+        default_factory=dict, description="Transactions or items that were not used, by reason."
+    )
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedDiagnostics(BaseModel):
+    """Counts only: no account numbers, hashes or amounts."""
+
+    accounts_read: int
+    years: list[RealizedDiagnosticsYear] = Field(description="Newest first.")
+    schwab_closes: int = Field(description="Instruments closed in the tax year, per Schwab.")
+    journal_closes: int = Field(description="Instruments closed in the tax year, per the journal.")
 
 
 class RealizedPnlResponse(BaseModel):
@@ -1896,6 +1940,22 @@ class RealizedPnlResponse(BaseModel):
         description="Closed lots with no known opening date. In no total.",
     )
     totals: RealizedTotals
+    complete: bool = Field(
+        description=(
+            "False when trades are missing or have no known cost, so the totals are partial. "
+            "Do not present them as the year's result."
+        )
+    )
+    warnings: list[str] = Field(
+        default_factory=list,
+        description=(
+            "What is missing or does not agree with the journal, by contract and date. Can "
+            "be non-empty when complete is true: the journal may lack trades Schwab has."
+        ),
+    )
+    diagnostics: Optional[RealizedDiagnostics] = Field(
+        default=None, description="What Schwab returned. Null when nothing could be read."
+    )
     by_ticker: list[RealizedTicker] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list, description="Limits to keep in mind.")
     null_reasons: dict[str, str] = Field(

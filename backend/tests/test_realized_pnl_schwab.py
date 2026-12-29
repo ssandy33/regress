@@ -146,6 +146,10 @@ def test_failed_older_year_shortens_the_history():
     client = FakeClient(fails={2024})
     history = service._fetch_history(client, 2026, NOW)
     assert (history.start, history.truncated_before) == (date(2025, 1, 1), 2024)
+    body = service.build_response(2026, [], history)
+    assert body.complete is False
+    assert body.warnings[0].startswith("history_incomplete")
+    assert [year.year for year in body.diagnostics.years] == [2026, 2025]
 
 
 @pytest.mark.unit
@@ -166,6 +170,7 @@ def test_missing_holdings_are_reported_and_not_cached(monkeypatch):
         history = service._load_history(client, service.current_tax_year())
     body = service.build_response(2026, [], history)
     assert body.null_reasons["shares_held"].startswith("holdings_unavailable")
+    assert body.complete is False
     # The next request tries again, and that answer is kept.
     first = service._load_history(client, service.current_tax_year())
     assert first.shares_held == {}
