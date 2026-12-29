@@ -295,6 +295,10 @@ def build_server() -> FastMCP:
         one row per closed lot, plus totals and a per-ticker summary. This is an estimate
         (first in, first out), not Schwab's 1099-B: say so when reporting it, and read notes.
 
+        - Check complete first. When it is false the totals are partial: never report them as
+          the year's result, and pass on the warnings, which name what is missing. The
+          warnings come from comparing Schwab's transactions with the Regress journal.
+        - diagnostics counts what Schwab sent per year and what was skipped, for debugging.
         - Rows with an unknown cost have a null realized_pnl, are left out of the totals and
           are counted in excluded_rows. Mention them whenever excluded_rows is not 0.
         - wash_sale true means the same stock was bought within 30 days of a loss. Null means
