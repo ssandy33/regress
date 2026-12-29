@@ -7,6 +7,7 @@ import pytest
 from app.auth import get_current_user
 from app.config import settings
 from app.main import app
+from app.models.database import Position, Trade, get_db
 from app.services import realized_pnl_schwab as service
 from app.services.realized_pnl_demo import option, stock
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError, SchwabTokenManager
@@ -75,8 +76,65 @@ def test_year_split_by_term_and_instrument(client, schwab):
     tickers = {t["underlying"]: t for t in body["by_ticker"]}
     assert tickers["SOFI"]["wash_sale_flags"] == 1
     assert tickers["NVDA"]["total_pnl"] is None
+    assert (body["complete"], tickers["NVDA"]["complete"]) == (False, False)
+    assert any(warning.startswith("no_opening_lot: NVDA") for warning in body["warnings"])
     assert tickers["NVDA"]["null_reasons"]["total_pnl"]
     assert h.ACCOUNT_NUMBER not in response.text
+
+
+def _journal(*trades, first=0):
+    """Save journal rows: (ticker, type, day, quantity, strike, expiration)."""
+    db = next(app.dependency_overrides[get_db]())
+    for number, (ticker, kind, day, quantity, strike, expiration) in enumerate(trades, first):
+        db.add(
+            Position(id=f"p{number}", ticker=ticker, broker_cost_basis=0, strategy="csp",
+                     opened_at=day)
+        )
+        db.add(
+            Trade(id=f"t{number}", position_id=f"p{number}", trade_type=kind, premium=0,
+                  opened_at=day, quantity=quantity, strike=strike, expiration=expiration)
+        )
+    db.commit()
+
+
+# Every close in RAW except the NVDA sale, whose cost is unknown.
+KNOWN = [
+    ("NOK", "sell_stock", f"{LAST}-05-01", 100, None, None),
+    ("SOFI", "assignment", f"{LAST}-06-20", 1, 20.0, EXPIRES.isoformat()),
+    ("SOFI", "sell_stock", f"{LAST}-08-03", 100, None, None),
+]
+
+
+@pytest.mark.integration
+def test_completeness_and_diagnostics(client, schwab, monkeypatch):
+    monkeypatch.setitem(globals(), "RAW", RAW[:-1])
+    _journal(*KNOWN)
+    body = client.get("/api/pnl/realized", params={"year": LAST}).json()
+    assert (body["complete"], body["totals"]["complete"], body["warnings"]) == (True, True, [])
+    assert "complete" not in body["null_reasons"]
+    assert all(ticker["complete"] for ticker in body["by_ticker"])
+    diagnostics = body["diagnostics"]
+    assert diagnostics["accounts_read"] == 1
+    assert (diagnostics["schwab_closes"], diagnostics["journal_closes"]) == (3, 3)
+    years = {y["year"]: y for y in diagnostics["years"]}
+    assert sorted(years) == list(range(LAST - 2, YEAR + 1))
+    assert years[LAST]["raw_transactions"] == years[LAST]["normalized_legs"] == 6
+    assert years[LAST]["transactions_by_type"] == {"TRADE": 5, "RECEIVE_AND_DELIVER": 1}
+    assert years[LAST]["items_by_asset_type"] == {"EQUITY": 4, "OPTION": 2}
+    assert years[LAST]["earliest_raw_date"] == f"{LAST}-05-01"
+
+    # A close that only the journal has. The transactions are cached, the journal is not.
+    _journal(("MARA", "buy_put_close", f"{LAST}-02-05", 1, 15.0, f"{LAST}-02-20"), first=9)
+    body = client.get("/api/pnl/realized", params={"year": LAST}).json()
+    assert (body["complete"], body["totals"]["complete"]) == (False, False)
+    assert body["null_reasons"]["complete"].startswith("incomplete")
+    assert body["totals"]["realized_pnl"] == -0.66  # kept, but marked
+    (warning,) = body["warnings"]
+    assert f"MARA put 15 exp {LAST}-02-20" in warning and f"{LAST}-02-05" in warning
+    tickers = {t["underlying"]: t for t in body["by_ticker"]}
+    assert {name for name, t in tickers.items() if not t["complete"]} == {"MARA"}
+    assert tickers["MARA"]["total_pnl"] is None
+    assert tickers["MARA"]["null_reasons"]["total_pnl"].startswith("closes_missing")
 
 
 @pytest.mark.integration
@@ -137,6 +195,9 @@ def test_without_schwab_every_figure_is_null_with_a_reason(
         assert item["realized_pnl"] is None
         assert item["null_reasons"]["realized_pnl"].startswith(reason)
     assert body["data_window"] is None
+    assert body["complete"] is False
+    assert body["null_reasons"]["complete"].startswith(reason)
+    assert body["diagnostics"] is None
     assert body["null_reasons"]["data_window"].startswith(reason)
     assert schwab == []
 
@@ -162,6 +223,8 @@ def test_tool_works_with_only_the_read_scope(tool):
     assert body["totals"]["realized_pnl"] == -0.66
     assert body["long_term"]["stock"]["realized_pnl"] == 100.0
     assert body["totals"]["excluded_rows"] == 1
+    assert body["complete"] is False and body["warnings"]
+    assert len(body["diagnostics"]["years"]) == 4
 
 
 @pytest.mark.integration

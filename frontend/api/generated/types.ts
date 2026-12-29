@@ -3131,6 +3131,87 @@ export interface components {
             /** Start */
             start: string;
         };
+        /**
+         * RealizedDiagnostics
+         * @description Counts only: no account numbers, hashes or amounts.
+         */
+        RealizedDiagnostics: {
+            /** Accounts Read */
+            accounts_read: number;
+            /**
+             * Journal Closes
+             * @description Instruments closed in the tax year, per the journal.
+             */
+            journal_closes: number;
+            /**
+             * Schwab Closes
+             * @description Instruments closed in the tax year, per Schwab.
+             */
+            schwab_closes: number;
+            /**
+             * Years
+             * @description Newest first.
+             */
+            years: components["schemas"]["RealizedDiagnosticsYear"][];
+        };
+        /**
+         * RealizedDiagnosticsYear
+         * @description What Schwab returned for one calendar year, and what became of it.
+         */
+        RealizedDiagnosticsYear: {
+            /**
+             * Dropped
+             * @description Transactions or items that were not used, by reason.
+             */
+            dropped?: {
+                [key: string]: number;
+            };
+            /** Earliest Raw Date */
+            earliest_raw_date?: string | null;
+            /**
+             * Items By Asset Type
+             * @description Transfer items by asset type, fee items left out.
+             */
+            items_by_asset_type?: {
+                [key: string]: number;
+            };
+            /** Latest Raw Date */
+            latest_raw_date?: string | null;
+            /**
+             * Normalized Legs
+             * @description Stock and option legs that were used.
+             * @default 0
+             */
+            normalized_legs: number;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Options Missing Metadata
+             * @description Option items sent without a put/call or strike. These are read from the option symbol instead; any that could not be are in dropped.
+             * @default 0
+             */
+            options_missing_metadata: number;
+            /**
+             * Position Effects
+             * @description positionEffect values on stock and option items.
+             */
+            position_effects?: {
+                [key: string]: number;
+            };
+            /**
+             * Raw Transactions
+             * @default 0
+             */
+            raw_transactions: number;
+            /** Transactions By Type */
+            transactions_by_type?: {
+                [key: string]: number;
+            };
+            /** Year */
+            year: number;
+        };
         /** RealizedFigures */
         RealizedFigures: {
             /** Cost Basis */
@@ -3203,12 +3284,19 @@ export interface components {
             /** By Ticker */
             by_ticker?: components["schemas"]["RealizedTicker"][];
             /**
+             * Complete
+             * @description False when trades are missing or have no known cost, so the totals are partial. Do not present them as the year's result.
+             */
+            complete: boolean;
+            /**
              * Data Source
              * @enum {string}
              */
             data_source: "schwab_transactions" | "synthetic";
             /** @description The transaction dates that were read. */
             data_window?: components["schemas"]["RealizedDataWindow"] | null;
+            /** @description What Schwab returned. Null when nothing could be read. */
+            diagnostics?: components["schemas"]["RealizedDiagnostics"] | null;
             /**
              * Estimated
              * @default true
@@ -3242,6 +3330,11 @@ export interface components {
              * @description Closed lots with no known opening date. In no total.
              */
             unknown_term?: components["schemas"]["RealizedRow"][];
+            /**
+             * Warnings
+             * @description What is missing or does not agree with the journal, by contract and date. Can be non-empty when complete is true: the journal may lack trades Schwab has.
+             */
+            warnings?: string[];
             /** Year */
             year: number;
         };
@@ -3319,6 +3412,11 @@ export interface components {
         /** RealizedTicker */
         RealizedTicker: {
             /**
+             * Complete
+             * @description False when a warning about missing or unusable trades names this ticker. Problems that affect every ticker only show in the top-level complete.
+             */
+            complete: boolean;
+            /**
              * Excluded Rows
              * @default 0
              */
@@ -3343,6 +3441,11 @@ export interface components {
         };
         /** RealizedTotals */
         RealizedTotals: {
+            /**
+             * Complete
+             * @description False: these totals are partial. See warnings.
+             */
+            complete: boolean;
             /** Cost Basis */
             cost_basis?: number | null;
             /**

@@ -182,6 +182,15 @@ function TickerTable({ data }) {
                           Wash sale ×{ticker.wash_sale_flags}
                         </Badge>
                       )}
+                      {ticker.complete === false && (
+                        <Badge
+                          tone="amber"
+                          testid={`realized-pnl-incomplete-${name}`}
+                          title="Some trades of this ticker are missing. See the warnings."
+                        >
+                          Incomplete
+                        </Badge>
+                      )}
                       {ticker.excluded_rows > 0 && (
                         <Badge tone="slate" title="Lots left out because their cost is unknown.">
                           {ticker.excluded_rows} not counted
@@ -219,6 +228,47 @@ function TickerTable({ data }) {
   );
 }
 
+const WARNINGS_SHOWN = 3;
+
+/** What is missing or does not agree. Loud when the totals are partial, quiet otherwise. */
+function Warnings({ warnings, incomplete }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!incomplete && warnings.length === 0) return null;
+  const hidden = warnings.length - WARNINGS_SHOWN;
+  const tone = incomplete
+    ? 'border-2 border-amber-500 bg-amber-50 text-amber-900 dark:bg-amber-900/30 dark:text-amber-200'
+    : 'bg-slate-50 text-slate-600 dark:bg-slate-900/40 dark:text-slate-300';
+  return (
+    <div
+      role={incomplete ? 'alert' : undefined}
+      data-testid={incomplete ? 'realized-pnl-incomplete' : undefined}
+      className={`text-sm rounded-lg px-3 py-2 space-y-1 ${tone}`}
+    >
+      {incomplete && (
+        <p className="font-semibold">
+          Incomplete: these totals leave out some trades. Do not use them as the year&apos;s result.
+        </p>
+      )}
+      <ul data-testid="realized-pnl-warnings" className="space-y-1 list-disc pl-5">
+        {(expanded ? warnings : warnings.slice(0, WARNINGS_SHOWN)).map((warning) => (
+          <li key={warning}>{plainText(warning)}</li>
+        ))}
+      </ul>
+      {hidden > 0 && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-testid="realized-pnl-warnings-toggle"
+          onClick={() => setExpanded(!expanded)}
+          className="font-medium underline"
+        >
+          {expanded ? 'Show fewer' : `Show ${hidden} more`}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function Figures({ data }) {
   const { totals } = data;
   const unavailable = data.null_reasons?.data_window ?? totals.null_reasons?.realized_pnl;
@@ -229,33 +279,27 @@ function Figures({ data }) {
       </p>
     );
   }
-  const warnings = Object.values(data.null_reasons ?? {});
+  const incomplete = data.complete === false;
+  const warnings = [...(data.warnings ?? [])];
   if (totals.excluded_rows > 0) {
-    warnings.push(
+    warnings.unshift(
       `${totals.excluded_rows} closed ${totals.excluded_rows === 1 ? 'lot is' : 'lots are'} ` +
         'not counted because the cost is unknown.'
     );
   }
   return (
     <div className="space-y-4">
+      {incomplete && <Warnings warnings={warnings} incomplete />}
       <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1">
         <span className="text-2xl font-semibold" data-testid="realized-pnl-total">
           <Money value={totals.realized_pnl} reason={totals.null_reasons?.realized_pnl} />
         </span>
+        {incomplete && <Badge tone="amber">Partial total</Badge>}
         <span className="text-sm text-slate-500 dark:text-slate-400">
           Gains <Money value={totals.gains} /> · Losses <Money value={totals.losses} />
         </span>
       </div>
-      {warnings.length > 0 && (
-        <ul
-          data-testid="realized-pnl-warnings"
-          className="text-sm rounded-lg px-3 py-2 bg-amber-50 text-amber-800 dark:bg-amber-900/20 dark:text-amber-300"
-        >
-          {warnings.map((warning) => (
-            <li key={warning}>{plainText(warning)}</li>
-          ))}
-        </ul>
-      )}
+      {!incomplete && <Warnings warnings={warnings} />}
       <div className="grid gap-3 sm:grid-cols-2">
         <TermPanel title="Short-term" term={data.short_term} testid="realized-pnl-short-term" />
         <TermPanel title="Long-term" term={data.long_term} testid="realized-pnl-long-term" />

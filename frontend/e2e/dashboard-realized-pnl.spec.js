@@ -81,7 +81,16 @@ function payload(year, shortStock = -100.66) {
       total: figures(250),
     },
     unknown_term: [],
-    totals: { ...figures(shortStock + 290), excluded_rows: 1, gains: 290, losses: shortStock },
+    complete: true,
+    warnings: [],
+    diagnostics: null,
+    totals: {
+      ...figures(shortStock + 290),
+      excluded_rows: 1,
+      gains: 290,
+      losses: shortStock,
+      complete: true,
+    },
     by_ticker: [
       {
         underlying: 'SOFI',
@@ -90,6 +99,7 @@ function payload(year, shortStock = -100.66) {
         total_pnl: shortStock + 290,
         wash_sale_flags: 1,
         excluded_rows: 1,
+        complete: true,
         null_reasons: {},
       },
     ],
@@ -106,11 +116,42 @@ function disconnected(year) {
   return {
     ...payload(year),
     data_window: null,
+    complete: false,
+    warnings: [NOT_CONNECTED],
     short_term: term,
     long_term: term,
-    totals: { ...figures(null, NOT_CONNECTED), gains: null, losses: null },
+    totals: { ...figures(null, NOT_CONNECTED), gains: null, losses: null, complete: false },
     by_ticker: [],
-    null_reasons: { data_window: NOT_CONNECTED },
+    null_reasons: { data_window: NOT_CONNECTED, complete: NOT_CONNECTED },
+  };
+}
+
+/** Schwab left out closes the journal has: one ticker has no rows at all. */
+function incomplete(year) {
+  const full = payload(year);
+  const missing = (ticker) =>
+    `schwab_close_missing: ${ticker} put 15 exp ${year}-02-20: the journal has 1 closed ` +
+    `(${year}-02-05), Schwab's transactions have 0. The difference is not in the totals.`;
+  const reason = "closes_missing: Schwab's transactions have no close. See warnings.";
+  return {
+    ...full,
+    complete: false,
+    warnings: ['MARA', 'NOK', 'BB', 'AAL'].map(missing),
+    totals: { ...full.totals, excluded_rows: 0, complete: false },
+    by_ticker: [
+      {
+        underlying: 'MARA',
+        short_term_pnl: null,
+        long_term_pnl: null,
+        total_pnl: null,
+        wash_sale_flags: 0,
+        excluded_rows: 0,
+        complete: false,
+        null_reasons: { short_term_pnl: reason, long_term_pnl: reason, total_pnl: reason },
+      },
+      ...full.by_ticker,
+    ],
+    null_reasons: { complete: 'incomplete: trades are missing. See warnings.' },
   };
 }
 
@@ -139,11 +180,28 @@ test.describe('Realized P&L card @e2e', () => {
     await expect(shortTerm).toContainText('Options$40.00');
     await expect(page.getByTestId('realized-pnl-long-term')).toContainText('$250.00');
     await expect(page.getByTestId('realized-pnl-warnings')).toContainText('1 closed lot is not counted');
+    await expect(page.getByTestId('realized-pnl-incomplete')).toHaveCount(0);
     await expect(page.getByTestId('realized-pnl-wash-SOFI')).toBeVisible();
 
     await expect(page.getByTestId('realized-pnl-lot')).toHaveCount(0);
     await page.getByTestId('realized-pnl-ticker-SOFI').click();
     await expect(page.getByTestId('realized-pnl-lot')).toContainText('$199.34 of option premium');
+  });
+
+  test('warns that the totals are partial and lists what is missing', async ({ page }) => {
+    await open(page, incomplete);
+    const banner = page.getByTestId('realized-pnl-incomplete');
+    await expect(banner).toContainText('Incomplete: these totals leave out some trades');
+    await expect(banner).toContainText(`MARA put 15 exp ${YEAR}-02-20`);
+    await expect(page.getByTestId('realized-pnl-estimated')).toBeVisible();
+    await expect(page.getByTestId('realized-pnl-total')).toHaveText('$189.34');
+    await expect(page.getByTestId('realized-pnl-incomplete-MARA')).toBeVisible();
+    await expect(page.getByTestId('realized-pnl-incomplete-SOFI')).toHaveCount(0);
+
+    await expect(banner.getByRole('listitem')).toHaveCount(3);
+    await page.getByTestId('realized-pnl-warnings-toggle').click();
+    await expect(banner.getByRole('listitem')).toHaveCount(4);
+    await expect(banner).toContainText('AAL put 15');
   });
 
   test('the year picker loads another year', async ({ page }) => {
@@ -159,5 +217,6 @@ test.describe('Realized P&L card @e2e', () => {
       'Connect Schwab in Regress settings.'
     );
     await expect(page.getByTestId('realized-pnl-total')).toHaveCount(0);
+    await expect(page.getByTestId('realized-pnl-incomplete')).toHaveCount(0);
   });
 });

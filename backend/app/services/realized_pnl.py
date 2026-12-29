@@ -33,6 +33,8 @@ _QUANTITY_TOLERANCE = Decimal("0.0001")
 WASH_SALE_DAYS = 30
 # An assignment on a Friday can post its share delivery the next business day.
 _DELIVERY_MAX_GAP = timedelta(days=5)
+# An option that expires on a Friday can be posted after a long weekend.
+POSTING_LAG = timedelta(days=4)
 
 Kind = Literal["trade", "removal", "expiration", "assignment", "exercise", "split", "transfer"]
 CloseReason = Literal["sale", "buy_to_close", "expired", "assigned", "exercised"]
@@ -175,7 +177,48 @@ def _take(total: Optional[Decimal], part: Decimal, whole: Decimal) -> Optional[D
     return (total * part / whole).quantize(_CENT)
 
 
+@dataclass(frozen=True)
+class UnmatchedOpen:
+    """An opening trade whose close is not in the transactions, though there must be one."""
+
+    underlying: str
+    symbol: str
+    opened: date
+    quantity: Optional[Decimal]  # None for stock: only the ticker's total is known to be off
+
+
+@dataclass(frozen=True)
+class Realized:
+    rows: list[ClosedLot]
+    unmatched_opens: list[UnmatchedOpen]
+
+
+def _event_order(t: Transaction):
+    # An option expires or is assigned after the day's trading.
+    at = t.at if t.kind == "trade" else datetime.combine(t.at.date(), time.max)
+    return (at, t.effect != "open", t.id)
+
+
 # --- Assignment and exercise: pair each option with the shares it delivered ---
+
+
+def _orient_removals(transactions: Iterable[Transaction]) -> list[Transaction]:
+    """Point every option removal against the position it removes.
+
+    A removal can only shrink a position. Schwab sometimes sends its quantity unsigned,
+    which would make an expiring long option look like a short one.
+    """
+    held: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    result = []
+    swapped: dict[str, Kind] = {"assignment": "exercise", "exercise": "assignment"}
+    for t in sorted(transactions, key=_event_order):
+        if t.is_option:
+            key = (t.account, t.symbol)
+            if t.kind != "trade" and held[key] * t.quantity > 0:
+                t = replace(t, quantity=-t.quantity, kind=swapped.get(t.kind, t.kind))
+            held[key] += t.quantity
+        result.append(t)
+    return result
 
 
 def _delivered_shares(option: Transaction) -> Decimal:
@@ -303,6 +346,8 @@ class _Ledger:
         # Symbols known to have had no position before the data starts. A sale with nothing
         # to sell is then a short sale, even when Schwab does not mark it as opening.
         self.started_empty: set[tuple[str, str]] = set()
+        # An opening trade of each symbol, for its underlying and expiration.
+        self.instruments: dict[tuple[str, str], Transaction] = {}
         # Closing transaction id -> opening transaction id -> quantity it used up.
         self._consumed: dict[str, dict[Optional[str], Decimal]] = defaultdict(
             lambda: defaultdict(Decimal)
@@ -355,8 +400,10 @@ class _Ledger:
         if not left:
             return
 
+        # An unmarked option trade with nothing to close is an opening trade. If that is
+        # wrong, the lot outlives its contract and is reported by ``unmatched_opens``.
         opens = t.effect == "open" or (
-            t.effect is None and (bought or key in self.started_empty)
+            t.effect is None and (t.is_option or bought or key in self.started_empty)
         )
         if not opens:
             missing = _Lot(closes, left, None, None, None, unknown=NO_OPENING_LOT)
@@ -368,6 +415,7 @@ class _Ledger:
         self.lots[key].append(
             _Lot(side, left, amount, t.at.date(), t.id, unknown=unknown, notes=notes)
         )
+        self.instruments[key] = t
         if bought and (not t.is_option or t.put_call == "call"):
             self.acquisitions.append(
                 _Acquisition(t.id, t.underlying, t.at.date(), left, t.is_option)
@@ -486,6 +534,22 @@ class _Ledger:
             if not lots[0].quantity:
                 lots.pop(0)
 
+    def unmatched_opens(self, year: int, data_end: date) -> list[UnmatchedOpen]:
+        """Lots still open that should be gone, if the missing close can fall in ``year``."""
+        result = []
+        for key, t in self.instruments.items():
+            lots = [lot for lot in self.lots[key] if lot.opened and lot.opened.year <= year]
+            if t.is_option:
+                gone = t.expiration and t.expiration < data_end - POSTING_LAG
+                if gone and year <= t.expiration.year:
+                    result += [
+                        UnmatchedOpen(t.underlying, t.symbol, lot.opened, lot.quantity)
+                        for lot in lots
+                    ]
+            elif key in self.untrusted and lots:
+                result.append(UnmatchedOpen(t.underlying, t.symbol, lots[0].opened, None))
+        return result
+
     def flag_wash_sales(self, data_start: date, data_end: date) -> None:
         window = timedelta(days=WASH_SALE_DAYS)
         by_underlying = defaultdict(list)
@@ -537,15 +601,15 @@ def compute_realized(
     data_start: date,
     data_end: date,
     shares_held: Optional[Mapping[tuple[str, str], Decimal]] = None,
-) -> list[ClosedLot]:
-    """Return every lot closed in ``year``, oldest first.
+) -> Realized:
+    """Return every lot closed in ``year``, oldest first, and the opens with a lost close.
 
     ``shares_held`` is what Schwab says each account holds at ``data_end``, keyed by
     (account, symbol). With it, shares owned before ``data_start`` are recognized: first
     in, first out sells those first, and their cost is unknown. Without it (``None``),
     such shares cannot be noticed and a later purchase is matched instead.
     """
-    stream, links = _link_deliveries(transactions)
+    stream, links = _link_deliveries(_orient_removals(transactions))
     ledger = _Ledger()
 
     stock_moves: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
@@ -570,12 +634,7 @@ def compute_realized(
             else:
                 ledger.started_empty.add(key)
 
-    def order(t: Transaction):
-        # An option expires or is assigned after the day's trading.
-        at = t.at if t.kind == "trade" else datetime.combine(t.at.date(), time.max)
-        return (at, t.effect != "open", t.id)
-
-    for t in sorted(stream, key=order):
+    for t in sorted(stream, key=_event_order):
         if t.id in links:
             ledger.settle_option(t, links[t.id])
         elif t.kind == "expiration":
@@ -593,4 +652,7 @@ def compute_realized(
 
     ledger.flag_wash_sales(data_start, data_end)
     rows = [row for row in ledger.closed if row.close_date.year == year]
-    return sorted(rows, key=lambda r: (r.close_date, r.symbol))
+    return Realized(
+        rows=sorted(rows, key=lambda r: (r.close_date, r.symbol)),
+        unmatched_opens=ledger.unmatched_opens(year, data_end),
+    )

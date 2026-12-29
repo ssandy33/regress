@@ -41,9 +41,12 @@ class Book:
             multiplier=D(100), **extra,
         )
 
-    def rows(self, year=2026, start=START, end=END, held=None):
+    def realized(self, year=2026, start=START, end=END, held=None):
         held = None if held is None else {("0", k): D(str(v)) for k, v in held.items()}
         return compute_realized(self.transactions, year, start, end, held)
+
+    def rows(self, **options):
+        return self.realized(**options).rows
 
 
 def pnls(rows):
@@ -97,9 +100,9 @@ def test_one_year_boundary(opened, closed, expected):
 def test_only_closes_in_the_year_count_but_earlier_sales_use_up_lots():
     book = Book().add("2024-05-01", "NOK", 100, 1).add("2024-06-01", "NOK", 100, 2)
     book.add("2025-12-31", "NOK", -100, 3).add("2026-01-01", "NOK", -100, 3)
-    assert pnls(book.rows(2025)) == [200.0]
-    assert pnls(book.rows(2026)) == [100.0]
-    assert book.rows(2024) == []
+    assert pnls(book.rows(year=2025)) == [200.0]
+    assert pnls(book.rows(year=2026)) == [100.0]
+    assert book.rows(year=2024) == []
 
 
 @pytest.mark.unit

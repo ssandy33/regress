@@ -557,7 +557,15 @@ differ from Schwab's 1099-B. Things to know:
 - The premium of an assigned option moves into the stock's cost (puts) or proceeds (calls).
 - A loss is flagged as a wash sale when the same stock was bought within 30 days either side.
   The basis is never adjusted.
-- Without a Schwab sign-in every figure is null, with the reason. The journal is not used.
+- Without a Schwab sign-in every figure is null, with the reason. The journal is never used
+  for the figures.
+- The result is compared with the journal. `complete` is false when the journal has a close
+  that Schwab's transactions lack, when a close has no opening trade (or the reverse), when
+  Schwab sent something that could not be read, or when history or holdings could not be read
+  in full. The totals are then partial, and `warnings` names the contracts and dates. Closes
+  only Schwab has are listed too, but do not make the result incomplete.
+- `diagnostics` counts, per year read, what Schwab returned and what was skipped and why. It
+  holds no account numbers.
 - Schwab's transactions are kept in memory for 15 minutes, so a new trade can take that long
   to appear.
 

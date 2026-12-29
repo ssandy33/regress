@@ -7,7 +7,10 @@ works on, and builds the response. The lot matching itself is in that module.
 Why live transactions and not the journal: the journal only holds what was imported or
 typed in, from one account, with fees rounded and no lot history, and its assignments
 carry no share price. A tax figure needs the broker's own record. So there is no journal
-fallback: without Schwab the figures are null, with a reason.
+fallback: without Schwab the figures are null, with a reason. The journal is only compared
+with the result (:mod:`app.services.realized_pnl_check`): a close it has and Schwab's data
+lacks means the totals are partial, and the response says so. ``diagnostics`` counts what
+Schwab sent and what was skipped, because the raw records cannot be seen in production.
 
 Caching: the transactions are kept in memory for 15 minutes, like the first tier of
 :mod:`app.services.schwab_account_value`. They are not written to the database cache,
@@ -23,8 +26,8 @@ import logging
 import re
 import threading
 import time
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Optional
@@ -34,8 +37,11 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.mcp_server.readonly import NOT_CONNECTED, auth_failure_reason, get_readonly_client
+from app.models.database import Position, Trade
 from app.models.schemas import (
     RealizedDataWindow,
+    RealizedDiagnostics,
+    RealizedDiagnosticsYear,
     RealizedFigures,
     RealizedGroup,
     RealizedOption,
@@ -47,6 +53,7 @@ from app.models.schemas import (
 )
 from app.services.market_client import StubSchwabClient
 from app.services.realized_pnl import ZERO, ClosedLot, Transaction, compute_realized
+from app.services.realized_pnl_check import Issue, JournalTrade, find_issues
 from app.services.schwab_auth import SchwabAuthError
 from app.services.schwab_client import SchwabClientError
 from app.services.schwab_connection import read_connection_facts
@@ -84,6 +91,8 @@ NOTES = [
     "purchases elsewhere (an IRA, a spouse's account) are not seen.",
     "Rows whose cost is unknown are listed, left out of every total, and counted in "
     "excluded_rows.",
+    "The result is compared with the Regress journal. When complete is false, warnings say "
+    "which trades are missing or have no known cost, and the totals are partial.",
     "An option that expires is realized on its expiration date. Dates are Arizona time.",
 ]
 
@@ -99,8 +108,64 @@ def current_tax_year() -> int:
 # --- Normalizing Schwab's JSON ---
 
 _STOCK_TYPES = {"EQUITY", "COLLECTIVE_INVESTMENT", "ETF", "MUTUAL_FUND"}
+_CASH_TYPES = {"CURRENCY", "CASH_EQUIVALENT"}
+_UNNAMED_TYPES = {"", "UNKNOWN"}
+_DELIVERY_TYPES = {"RECEIVE_AND_DELIVER", "RECEIVE_DELIVER"}
 _LEGACY_FEE_KEYS = ("commission", "secFee", "optRegFee", "rFee", "cdscFee", "otherCharges")
-_OCC_RE = re.compile(r"^(?P<root>[A-Z0-9./]+?)\s*(\d{6})[CP]\d{8}$")
+_OCC_RE = re.compile(
+    r"^(?P<root>[A-Z0-9./$-]+?)\s*(?P<date>\d{6})(?P<side>[CP])(?P<strike>\d{8})$"
+)
+# "FORD MTR CO DEL 09/18/2026 $15 Call", or the same in a symbol: "F 09/18/2026 15.00 C".
+_WORDS_RE = re.compile(
+    r"(?P<date>\d{2}/\d{2}/(?:\d{4}|\d{2}))\s+\$?(?P<strike>\d+(?:\.\d+)?)\s*"
+    r"(?P<side>CALL|PUT|C|P)\b"
+)
+_TICKER_RE = re.compile(r"^[A-Z][A-Z0-9./]*$")
+_OPEN_RE = re.compile(r"\bto open\b|\bopening\b")
+_CLOSE_RE = re.compile(r"\bto close\b|\bclosing\b")
+
+
+@dataclass
+class YearTally:
+    """Counts what Schwab sent for one year, and what became of it."""
+
+    raw: int = 0
+    types: Counter = field(default_factory=Counter)
+    asset_types: Counter = field(default_factory=Counter)
+    position_effects: Counter = field(default_factory=Counter)
+    options_missing_metadata: int = 0
+    dates: list[date] = field(default_factory=list)
+    legs: int = 0
+    dropped: Counter = field(default_factory=Counter)
+    # Stock, options and other instruments that had to be skipped: (symbol, date, reason).
+    unusable: list[tuple[str, Optional[date], str]] = field(default_factory=list)
+
+    def drop(self, reason: str, symbol: str = "", on: Optional[datetime] = None) -> None:
+        """Count something skipped. With a symbol it is a hole in the result, and reported."""
+        self.dropped[reason] += 1
+        if symbol:
+            self.unusable.append((symbol, on.date() if on else None, reason))
+
+
+@dataclass(frozen=True)
+class _Contract:
+    symbol: str
+    underlying: str
+    put_call: str
+    strike: Decimal
+    expiration: Optional[date]
+
+
+@dataclass
+class _Leg:
+    item: dict
+    symbol: str
+    underlying: str
+    contract: Optional[_Contract]
+    multiplier: Decimal
+    quantity: Decimal
+    price: Optional[Decimal]
+    all_in: bool = False  # the price came from the net amount, so it includes the fees
 
 
 def _number(value: Any) -> Optional[Decimal]:
@@ -133,25 +198,117 @@ def _local_time(raw: Any) -> Optional[datetime]:
     return moment.astimezone(TRADER_TZ).replace(tzinfo=None)
 
 
-def _signed_quantity(item: dict) -> Optional[Decimal]:
-    quantity = _number(item.get("amount"))
-    if quantity and str(item.get("instruction", "")).startswith("SELL"):
-        return -abs(quantity)
-    return quantity
+def _date(text: str, *formats: str) -> Optional[date]:
+    for form in formats:
+        try:
+            return datetime.strptime(text, form).date()
+        except ValueError:
+            continue
+    return None
 
 
-def _effect(item: dict):
-    """OPENING / CLOSING, or the older ``*_TO_OPEN`` instruction. Anything else is unknown."""
-    text = f"{item.get('positionEffect', '')} {item.get('instruction', '')}"
-    if "OPEN" in text:
-        return "open"
-    return "close" if "CLOS" in text else None
+def _symbol(instrument: dict) -> str:
+    return " ".join(str(instrument.get("symbol") or "").split()).upper()
 
 
-def _multiplier(item: dict) -> Decimal:
-    if item["instrument"]["assetType"] != "OPTION":
-        return Decimal(1)
-    return _number(item["instrument"].get("optionPremiumMultiplier")) or Decimal(100)
+def _read_contract(instrument: dict) -> Optional[_Contract]:
+    """The option's terms: from its OCC symbol, else its fields, else its description.
+
+    Schwab leaves put/call, strike and the rest out for many expired contracts, but the
+    symbol always has them. Both legs of a round trip get the same symbol either way.
+    """
+    symbol = _symbol(instrument)
+    underlying = str(instrument.get("underlyingSymbol") or "").strip().upper()
+    put_call = str(instrument.get("putCall") or "").lower()
+    strike = _number(instrument.get("strikePrice"))
+    expires = _local_time(instrument.get("expirationDate"))
+    expiration = expires.date() if expires else None
+
+    occ = _OCC_RE.match(symbol)
+    if occ and (day := _date(occ["date"], "%y%m%d")):
+        root = occ["root"]
+        return _Contract(
+            symbol=f"{root} {occ['date']}{occ['side']}{occ['strike']}",
+            # An adjusted contract has a digit after the ticker: F1.
+            underlying=underlying or root.rstrip("0123456789") or root,
+            put_call="call" if occ["side"] == "C" else "put",
+            strike=Decimal(occ["strike"]) / 1000,
+            expiration=day,
+        )
+
+    words = _WORDS_RE.search(symbol) or _WORDS_RE.search(
+        str(instrument.get("description") or "").upper()
+    )
+    if words:
+        if put_call not in ("put", "call"):
+            put_call = "call" if words["side"].startswith("C") else "put"
+        strike = strike or Decimal(words["strike"])
+        expiration = expiration or _date(words["date"], "%m/%d/%Y", "%m/%d/%y")
+    underlying = underlying or symbol.split(" ")[0].split("_")[0]
+    if put_call not in ("put", "call") or not strike or not underlying:
+        return None
+    if expiration:
+        code = f"{expiration:%y%m%d}{put_call[0].upper()}{int(strike * 1000):08d}"
+        symbol = f"{underlying} {code}"
+    if not symbol:
+        return None
+    return _Contract(symbol, underlying, put_call, strike, expiration)
+
+
+def _kind_of_item(item: dict) -> str:
+    """``cash`` (fees included), ``option``, ``stock`` or ``other``."""
+    instrument = item["instrument"]
+    asset = str(instrument.get("assetType") or "").upper()
+    if asset in _CASH_TYPES:
+        return "cash"
+    if item.get("feeType") and (asset in _UNNAMED_TYPES or not _number(item.get("amount"))):
+        return "cash"
+    if asset == "OPTION" or instrument.get("putCall") or _OCC_RE.match(_symbol(instrument)):
+        return "option"
+    return "stock" if asset in _STOCK_TYPES | _UNNAMED_TYPES else "other"
+
+
+def _signed_quantity(
+    item: dict, multiplier: Decimal, net: Optional[Decimal], delivered: bool
+) -> Optional[Decimal]:
+    """Positive when received, negative when given.
+
+    ``net`` is the transaction's cash when this is its only leg. ``delivered`` means the item
+    moved without being traded, so its cost says nothing about its direction.
+    """
+    amount, cost = _number(item.get("amount")), _number(item.get("cost"))
+    if not amount:
+        price = _number(item.get("price"))
+        if not price or not cost:
+            return None
+        amount = abs(cost / (price * multiplier))
+    instruction = str(item.get("instruction") or "").upper()
+    if instruction.startswith("SELL"):
+        return -abs(amount)
+    if instruction.startswith("BUY") or amount < 0:
+        return abs(amount) if instruction.startswith("BUY") else amount
+    # A positive amount is a purchase, or an unsigned sale. The cash tells them apart.
+    proceeds = ZERO if delivered else cost or ZERO
+    if net:
+        # Money that went out can still be a sale: the fees were more than the proceeds.
+        sold = net > 0 or -net < proceeds
+    else:
+        sold = proceeds > 0
+    return -amount if sold else amount
+
+
+def _effect(item: dict, text: str) -> Optional[str]:
+    """``open`` or ``close``. None when Schwab does not say; the ledger then decides."""
+    for value in (item.get("positionEffect"), item.get("instruction")):
+        value = str(value or "").upper()
+        if "OPEN" in value:
+            return "open"
+        if "CLOS" in value:
+            return "close"
+    opening, closing = _OPEN_RE.search(text), _CLOSE_RE.search(text)
+    if bool(opening) == bool(closing):  # neither, or a roll that names both
+        return None
+    return "open" if opening else "close"
 
 
 def _fees(raw: dict, gross: Optional[Decimal]) -> Decimal:
@@ -161,7 +318,7 @@ def _fees(raw: dict, gross: Optional[Decimal]) -> Decimal:
     or does not fit the trade.
     """
     net = _number(raw.get("netAmount"))
-    if net and gross:
+    if net and gross is not None:  # a roll can be worth exactly 0 before fees
         gap = gross - net
         if abs(gap) <= abs(gross) / 20 + 10:
             return gap
@@ -179,103 +336,190 @@ def _fees(raw: dict, gross: Optional[Decimal]) -> Decimal:
     return listed
 
 
-def normalize_transactions(raw_transactions: Iterable[dict], account: str) -> list[Transaction]:
+def _split_fees(fees: Decimal, legs: list[_Leg]) -> list[Decimal]:
+    """Share the fees by contracts (100 shares count as one). The shares add up exactly."""
+    sizes = [abs(leg.quantity) * leg.multiplier for leg in legs]
+    total, left, shares = sum(sizes), fees, []
+    for size in sizes[:-1]:
+        shares.append((fees * size / total).quantize(Decimal("0.0001")))
+        left -= shares[-1]
+    return [*shares, left]
+
+
+def _removal_kind(text: str, quantity: Decimal) -> str:
+    expired = "expir" in text
+    delivered = "assign" in text or "exercis" in text
+    if expired and not delivered:
+        return "expiration"
+    if delivered and not expired:
+        # The wording can cover both; which side was held decides.
+        return "assignment" if quantity > 0 else "exercise"
+    return "removal"  # unnamed or ambiguous: the ledger looks at what the shares did
+
+
+def _read_legs(raw: dict, moved: bool, at: datetime, tally: YearTally) -> list[_Leg]:
+    """One leg for every stock or option item, so a roll gives two."""
+    kinds = [(item, _kind_of_item(item)) for item in raw["transferItems"]]
+    securities = [(item, kind) for item, kind in kinds if kind != "cash"]
+    if not securities:
+        tally.drop("no_security_item")
+    net = _number(raw.get("netAmount")) if len(securities) == 1 else None
+    legs = []
+    for item, kind in securities:
+        instrument = item["instrument"]
+        symbol = _symbol(instrument)
+        name = symbol or "an unnamed instrument"
+        if kind == "other":
+            tally.drop(f"unsupported_asset_type:{str(instrument['assetType'])[:40]}", name, at)
+            continue
+        tally.position_effects[str(item.get("positionEffect") or "missing")[:40]] += 1
+        contract, multiplier = None, Decimal(1)
+        if kind == "option":
+            if not instrument.get("putCall") or not _number(instrument.get("strikePrice")):
+                tally.options_missing_metadata += 1
+            contract = _read_contract(instrument)
+            if contract is None:
+                tally.drop("option_unreadable", name, at)
+                continue
+            multiplier = _number(instrument.get("optionPremiumMultiplier")) or Decimal(100)
+        elif not symbol:
+            tally.drop("no_symbol", name, at)
+            continue
+
+        delivered = moved or item.get("instruction") == "RECEIVE_DELIVER"
+        cash = None if delivered and contract else net
+        quantity = _signed_quantity(item, multiplier, cash, delivered)
+        cost = _number(item.get("cost"))
+        if quantity is None:
+            # A listed 0 that cost nothing moved nothing. Anything else is a hole.
+            harmless = _number(item.get("amount")) == 0 and not cost
+            tally.drop("no_quantity", "" if harmless else name, at)
+            continue
+
+        price = _number(item.get("price"))
+        price, all_in = None if price is None else abs(price), False
+        if not price and cost and not delivered:
+            price = abs(cost / (quantity * multiplier))
+        elif cash and (price is None or (delivered and not price)):
+            price, all_in = abs(cash / (quantity * multiplier)), True
+        legs.append(
+            _Leg(
+                item=item,
+                symbol=contract.symbol if contract else symbol,
+                underlying=contract.underlying
+                if contract
+                else str(instrument.get("underlyingSymbol") or symbol).upper(),
+                contract=contract,
+                multiplier=multiplier,
+                quantity=quantity,
+                price=price,
+                all_in=all_in,
+            )
+        )
+    return legs
+
+
+def normalize_transactions(
+    raw_transactions: Iterable[dict],
+    account: str,
+    tally: Optional[YearTally] = None,
+    seen: Optional[dict[str, list[dict]]] = None,
+) -> list[Transaction]:
     """Turn one account's Schwab transactions into :class:`Transaction` records.
 
-    Cash movements, invalid entries and instruments other than stocks, funds and options
-    are dropped. The account number is never copied.
+    Every stock, fund or option item becomes its own record. Whatever is skipped is counted
+    in ``tally``. ``seen`` carries the ids already read, to use over several calls. The
+    account number is never copied.
     """
-    result: dict[str, Transaction] = {}
-    for position, raw in enumerate(raw_transactions):
-        if raw.get("status") in ("INVALID", "PENDING"):
-            continue
-        items = [item for item in raw.get("transferItems") or [] if isinstance(item, dict)]
-        raw = {**raw, "transferItems": items}
-        at = _local_time(raw.get("tradeDate") or raw.get("transactionDate") or raw.get("time"))
-        securities = [
-            item
-            for item in items
-            if not item.get("feeType")
-            and (item.get("instrument") or {}).get("assetType") in {"OPTION", *_STOCK_TYPES}
-            and _signed_quantity(item)
+    tally = YearTally() if tally is None else tally
+    seen = {} if seen is None else seen
+    result: list[Transaction] = []
+    for raw in raw_transactions:
+        tally.raw += 1
+        tally.types[str(raw.get("type") or "missing")[:40]] += 1
+        items = [
+            {**item, "instrument": item.get("instrument") or {}}
+            for item in raw.get("transferItems") or []
+            if isinstance(item, dict)
         ]
-        if at is None or not securities:
+        for item in items:
+            if not item.get("feeType"):
+                asset = item["instrument"].get("assetType") or "missing"
+                tally.asset_types[str(asset)[:40]] += 1
+        stamps = (raw.get(name) for name in ("tradeDate", "transactionDate", "time"))
+        at = next((moment for stamp in stamps if (moment := _local_time(stamp))), None)
+        if at:
+            tally.dates.append(at.date())
+        if str(raw.get("status") or "").upper() == "INVALID":
+            tally.drop("status_invalid")
             continue
 
-        prices = [_number(item.get("price")) for item in securities]
+        key = str(raw.get("activityId") or raw.get("transactionId") or "")
+        if key:
+            earlier = seen.setdefault(key, [])
+            if raw in earlier:
+                tally.drop("duplicate")
+                continue
+            # The same id with other content is another trade, such as a second fill.
+            earlier.append(raw)
+            key = f"{key}.{len(earlier)}"
+        else:
+            unnamed = seen.setdefault("", [])
+            unnamed.append(raw)
+            key = f"unnamed.{len(unnamed)}"
+
+        if at is None:
+            names = [_symbol(i["instrument"]) for i in items if _kind_of_item(i) != "cash"]
+            tally.drop("no_date", ", ".join(filter(None, names)))
+            continue
+        moved = str(raw.get("type") or "").upper() in _DELIVERY_TYPES
+        raw = {**raw, "transferItems": items}
+        legs = _read_legs(raw, moved, at, tally)
+        if not legs:
+            continue
+        tally.legs += len(legs)
+
         gross = None
-        if None not in prices:
-            gross = sum(
-                -_signed_quantity(item) * price * _multiplier(item)
-                for item, price in zip(securities, prices)
-            )
-        fees = _fees(raw, gross)
-        fee_share = (fees / len(securities)).quantize(Decimal("0.0001"))
-        moved = raw.get("type") == "RECEIVE_AND_DELIVER"
+        if all(leg.price is not None for leg in legs):
+            gross = sum(-leg.quantity * leg.price * leg.multiplier for leg in legs)
+        fees = ZERO if any(leg.all_in for leg in legs) else _fees(raw, gross)
         text = str(raw.get("description") or "").lower()
         net = _number(raw.get("netAmount"))
 
-        for index, item in enumerate(securities):
-            instrument, quantity, price = item["instrument"], _signed_quantity(item), prices[index]
-            option = instrument["assetType"] == "OPTION"
-            symbol = " ".join(str(instrument.get("symbol") or "").split()).upper()
-            occ = _OCC_RE.match(symbol)
-            underlying = str(
-                instrument.get("underlyingSymbol") or (occ and occ["root"]) or symbol
-            ).upper()
-            if not symbol:
-                continue
-            if price is not None:
-                price = abs(price)
-            elif net and len(securities) == 1:
-                # Everything that moved, fees included, so none are added again.
-                price, fee_share = abs(net / quantity / _multiplier(item)), ZERO
-
-            kind = "trade"
-            when = at
-            put_call = strike = expiration = None
-            if option:
-                put_call = str(instrument.get("putCall") or "").lower()
-                strike = _number(instrument.get("strikePrice"))
-                expires = _local_time(instrument.get("expirationDate"))
-                expiration = expires.date() if expires else None
-                if put_call not in ("put", "call") or strike is None:
-                    continue
-                legacy_removal = item.get("instruction") == "RECEIVE_DELIVER"
-                if (moved or legacy_removal) and not price:
-                    if "expir" in text:
-                        kind = "expiration"
-                    elif "assign" in text or "exercis" in text:
-                        # The wording can cover both; which side was held decides.
-                        kind = "assignment" if quantity > 0 else "exercise"
-                    else:
-                        kind = "removal"
+        for index, (leg, fee) in enumerate(zip(legs, _split_fees(fees, legs))):
+            contract, kind, when = leg.contract, "trade", at
+            delivered = moved or leg.item.get("instruction") == "RECEIVE_DELIVER"
+            if contract:
+                free = not leg.price or (not net and not _number(leg.item.get("cost")))
+                named = _removal_kind(text, leg.quantity)
+                if (delivered and free) or (not leg.price and named != "removal"):
+                    kind = named
                     # Schwab posts these on the next business day.
-                    if expires and (kind == "expiration" or when.date() > expires.date()):
-                        when = datetime.combine(expires.date(), datetime.min.time())
+                    expires = contract.expiration
+                    if expires and (kind == "expiration" or at.date() > expires):
+                        when = datetime.combine(expires, datetime.min.time())
             elif moved and not net:
                 kind = "split" if "split" in text else "transfer"
-
-            key = raw.get("activityId") or raw.get("transactionId") or f"{at}-{position}"
-            identifier = f"{account}-{key}-{index}"
-            result[identifier] = Transaction(
-                id=identifier,
-                account=account,
-                at=when,
-                kind=kind,
-                symbol=symbol,
-                underlying=underlying,
-                quantity=quantity,
-                price=price,
-                fees=fee_share,
-                effect=_effect(item),
-                put_call=put_call,
-                strike=strike,
-                expiration=expiration,
-                multiplier=_multiplier(item),
-                delivery=moved and not option,
+            result.append(
+                Transaction(
+                    id=f"{account}-{key}-{index}",
+                    account=account,
+                    at=when,
+                    kind=kind,
+                    symbol=leg.symbol,
+                    underlying=leg.underlying,
+                    quantity=leg.quantity,
+                    price=leg.price,
+                    fees=fee,
+                    effect=_effect(leg.item, text),
+                    put_call=contract.put_call if contract else None,
+                    strike=contract.strike if contract else None,
+                    expiration=contract.expiration if contract else None,
+                    multiplier=leg.multiplier,
+                    delivery=moved and not contract,
+                )
             )
-    return list(result.values())
+    return result
 
 
 # --- Reading Schwab ---
@@ -288,6 +532,8 @@ class History:
     end: date
     shares_held: Optional[dict[tuple[str, str], Decimal]]
     truncated_before: Optional[int]  # first year of history that could not be read
+    accounts: int
+    tallies: dict[int, YearTally]  # by calendar year, newest first
 
 
 class _HistoryUnavailable(Exception):
@@ -302,14 +548,22 @@ def clear_cache() -> None:
     _cache.clear()
 
 
-def _read_year(client, account_hash: str, year: int, now: datetime) -> list[dict]:
+def _year_window(year: int, now: datetime) -> tuple[str, str]:
+    """The first and last millisecond of a year in Arizona, as the UTC stamps Schwab takes.
+
+    Ends at ``now`` for the current year. Back to back, the windows have no gap or overlap.
+    """
     start = datetime(year, 1, 1, tzinfo=TRADER_TZ)
-    end = min(datetime(year + 1, 1, 1, tzinfo=TRADER_TZ) - timedelta(seconds=1), now)
-    stamps = [
-        moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        for moment in (start, end)
-    ]
-    rows = client.get_transactions(account_hash, *stamps)
+    end = datetime(year + 1, 1, 1, tzinfo=TRADER_TZ) - timedelta(milliseconds=1)
+    first, last = (
+        moment.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="milliseconds")
+        for moment in (start, min(end, now))
+    )
+    return f"{first}Z", f"{last}Z"
+
+
+def _read_year(client, account_hash: str, year: int, now: datetime) -> list[dict]:
+    rows = client.get_transactions(account_hash, *_year_window(year, now))
     if len(rows) >= _MAX_PER_CALL:
         raise SchwabClientError("Schwab returned a cut-off transaction list")
     return rows
@@ -326,12 +580,11 @@ def _fetch_history(client, year: int, now: datetime) -> History:
     hashes = client.get_account_hashes()
     if not hashes:
         raise _HistoryUnavailable("no_accounts: Schwab returned no accounts.")
-    raw: dict[int, list[dict]] = defaultdict(list)
+    raw: dict[int, list[list[dict]]] = {}  # by year, then by account
     first_year, truncated_before = year - LOOKBACK_YEARS, None
     for wanted in range(now.year, first_year - 1, -1):
         try:
-            for index, account_hash in enumerate(hashes):
-                raw[index].extend(_read_year(client, account_hash, wanted, now))
+            raw[wanted] = [_read_year(client, h, wanted, now) for h in hashes]
         except SchwabClientError as exc:
             logger.warning(
                 "realized_pnl.chunk",
@@ -351,13 +604,18 @@ def _fetch_history(client, year: int, now: datetime) -> History:
             break
 
     start = date(first_year, 1, 1)
-    transactions = [
-        t
-        for index, rows in raw.items()
-        for t in normalize_transactions(rows, account=str(index))
-        # One account may have answered for a year that another did not.
-        if t.at.date() >= start
-    ]
+    transactions, tallies = [], {}
+    seen: list[dict] = [{} for _ in hashes]
+    for wanted, accounts in raw.items():
+        tally = tallies[wanted] = YearTally()
+        for index, rows in enumerate(accounts):
+            for t in normalize_transactions(rows, str(index), tally, seen[index]):
+                # An expiration posted in January belongs to the December before.
+                if t.at.date() >= start:
+                    transactions.append(t)
+                else:
+                    tally.legs -= 1
+                    tally.drop("before_data_window")
     shares: Optional[dict[tuple[str, str], Decimal]] = {}
     try:
         for index, account_hash in enumerate(hashes):
@@ -365,7 +623,9 @@ def _fetch_history(client, year: int, now: datetime) -> History:
                 shares[(str(index), symbol.upper())] = Decimal(str(quantity))
     except SchwabClientError:
         shares = None
-    return History(transactions, start, now.date(), shares, truncated_before)
+    return History(
+        transactions, start, now.date(), shares, truncated_before, len(hashes), tallies
+    )
 
 
 def _load_history(client, year: int) -> History:
@@ -469,8 +729,10 @@ def _term(lots: list[ClosedLot], unavailable: Optional[str]) -> RealizedTerm:
     )
 
 
-def _totals(lots: list[ClosedLot], unavailable: Optional[str]) -> RealizedTotals:
-    figures = _figures(lots, unavailable)
+def _totals(
+    lots: list[ClosedLot], unavailable: Optional[str], complete: bool
+) -> RealizedTotals:
+    figures = {**_figures(lots, unavailable), "complete": complete}
     results = [lot.realized_pnl for lot in lots if lot.realized_pnl is not None]
     if figures["realized_pnl"] is None:
         reason = figures["null_reasons"]["realized_pnl"]
@@ -483,12 +745,14 @@ def _totals(lots: list[ClosedLot], unavailable: Optional[str]) -> RealizedTotals
     )
 
 
-def _ticker(underlying: str, lots: list[ClosedLot]) -> RealizedTicker:
+def _ticker(underlying: str, lots: list[ClosedLot], complete: bool) -> RealizedTicker:
     reasons: dict[str, str] = {}
+    # A ticker without rows is only listed when its closes are missing. That is not a 0.
+    missing = None if lots else "closes_missing: Schwab's transactions have no close. See warnings."
 
     def pnl(name: str, term: Optional[str]) -> Optional[float]:
         chosen = [lot for lot in lots if term is None or lot.term == term]
-        figures = _figures(chosen, None)
+        figures = _figures(chosen, missing)
         if figures["realized_pnl"] is None:
             reasons[name] = figures["null_reasons"]["realized_pnl"]
         return figures["realized_pnl"]
@@ -500,7 +764,56 @@ def _ticker(underlying: str, lots: list[ClosedLot]) -> RealizedTicker:
         total_pnl=pnl("total_pnl", None),
         wash_sale_flags=sum(lot.wash_sale is True for lot in lots),
         excluded_rows=sum(lot.realized_pnl is None for lot in lots),
+        complete=complete,
         null_reasons=reasons,
+    )
+
+
+def _unusable_issues(history: History, year: int) -> list[Issue]:
+    """Items Schwab sent that could not be used. Later years cannot change this one."""
+    found: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for read, tally in history.tallies.items():
+        if read <= year:
+            for symbol, on, reason in tally.unusable:
+                found[(symbol, reason)].append(on.isoformat() if on else "no date")
+    return [
+        Issue(
+            f"record_unusable: {symbol}: Schwab sent records that could not be used "
+            f"({reason}; {', '.join(sorted(set(dates)))}), so they are not in the totals.",
+            ticker=symbol.replace("/", ".") if _TICKER_RE.match(symbol) else None,
+        )
+        for (symbol, reason), dates in found.items()
+    ]
+
+
+def _diagnostics(
+    history: History, schwab_closes: int, journal_closes: int
+) -> RealizedDiagnostics:
+    return RealizedDiagnostics(
+        accounts_read=history.accounts,
+        years=[
+            RealizedDiagnosticsYear(
+                year=year,
+                raw_transactions=tally.raw,
+                transactions_by_type=dict(tally.types),
+                items_by_asset_type=dict(tally.asset_types),
+                position_effects=dict(tally.position_effects),
+                options_missing_metadata=tally.options_missing_metadata,
+                earliest_raw_date=min(tally.dates).isoformat() if tally.dates else None,
+                latest_raw_date=max(tally.dates).isoformat() if tally.dates else None,
+                normalized_legs=tally.legs,
+                dropped=dict(tally.dropped),
+                null_reasons={}
+                if tally.dates
+                else dict.fromkeys(
+                    ("earliest_raw_date", "latest_raw_date"),
+                    "no_dates: Schwab sent no dated transactions for this year.",
+                ),
+            )
+            for year, tally in history.tallies.items()
+        ],
+        schwab_closes=schwab_closes,
+        journal_closes=journal_closes,
     )
 
 
@@ -510,13 +823,19 @@ def build_response(
     history: Optional[History],
     unavailable: Optional[str] = None,
     synthetic: bool = False,
+    issues: Iterable[Issue] = (),
+    schwab_closes: int = 0,
+    journal_closes: int = 0,
 ) -> RealizedPnlResponse:
     """``unavailable`` is the reason every figure is null, when nothing could be read."""
     reasons: dict[str, str] = {}
-    window = None
+    window = diagnostics = None
+    issues = list(issues)
     if history is None:
-        reasons["data_window"] = unavailable
+        reasons["data_window"] = reasons["diagnostics"] = unavailable
+        issues.append(Issue(unavailable))
     else:
+        diagnostics = _diagnostics(history, schwab_closes, journal_closes)
         window = RealizedDataWindow(start=history.start.isoformat(), end=history.end.isoformat())
         if history.truncated_before is not None:
             reasons["history"] = (
@@ -529,9 +848,22 @@ def build_response(
                 "bought before the data window cannot be noticed, so the cost of stock sales "
                 "may come from a later purchase."
             )
+        account_wide = [reasons[name] for name in ("history", "shares_held") if name in reasons]
+        issues = [*map(Issue, account_wide), *issues, *_unusable_issues(history, year)]
+    complete = not any(issue.blocking for issue in issues)
+    if not complete:
+        reasons["complete"] = unavailable or (
+            "incomplete: trades are missing or have no known cost, so the totals are partial. "
+            "See warnings."
+        )
     by_ticker: dict[str, list[ClosedLot]] = defaultdict(list)
     for lot in lots:
         by_ticker[lot.underlying].append(lot)
+    # The journal and Schwab can write a share class differently: BRK.B and BRK/B.
+    names = {name.replace("/", "."): name for name in by_ticker}
+    partial = {
+        names.get(issue.ticker, issue.ticker) for issue in issues if issue.blocking and issue.ticker
+    }
     return RealizedPnlResponse(
         year=year,
         as_of=datetime.now(timezone.utc).isoformat(),
@@ -542,11 +874,41 @@ def build_response(
         short_term=_term([lot for lot in lots if lot.term == "short_term"], unavailable),
         long_term=_term([lot for lot in lots if lot.term == "long_term"], unavailable),
         unknown_term=[_row(lot) for lot in lots if lot.term is None],
-        totals=_totals(lots, unavailable),
-        by_ticker=[_ticker(name, by_ticker[name]) for name in sorted(by_ticker)],
+        totals=_totals(lots, unavailable, complete),
+        complete=complete,
+        warnings=[issue.text for issue in sorted(issues, key=lambda i: not i.blocking)],
+        diagnostics=diagnostics,
+        by_ticker=[
+            _ticker(name, by_ticker.get(name, []), name not in partial)
+            for name in sorted(partial | set(by_ticker))
+        ],
         notes=NOTES,
         null_reasons=reasons,
     )
+
+
+def _read_journal(db: Session) -> list[JournalTrade]:
+    def day(value: Optional[str]) -> Optional[date]:
+        moment = _local_time(value)
+        return moment.date() if moment else None
+
+    rows = (
+        db.query(Trade, Position.ticker)
+        .join(Position, Trade.position_id == Position.id)
+        .filter(Trade.trade_type.not_in(("buy_stock", "dividend")))
+    )
+    return [
+        JournalTrade(
+            ticker=ticker,
+            trade_type=trade.trade_type,
+            quantity=trade.quantity,
+            strike=trade.strike,
+            expiration=day(trade.expiration),
+            on=day(trade.opened_at),
+            closed_on=day(trade.closed_at),
+        )
+        for trade, ticker in rows
+    ]
 
 
 def get_realized_pnl(db: Session, year: Optional[int] = None) -> RealizedPnlResponse:
@@ -572,7 +934,18 @@ def get_realized_pnl(db: Session, year: Optional[int] = None) -> RealizedPnlResp
         return build_response(year, [], None, unavailable=reason)
     except _HistoryUnavailable as exc:
         return build_response(year, [], None, unavailable=str(exc))
-    lots = compute_realized(
+    realized = compute_realized(
         history.transactions, year, history.start, history.end, history.shares_held
     )
-    return build_response(year, lots, history, synthetic=synthetic)
+    issues, schwab_closes, journal_closes = find_issues(
+        realized, _read_journal(db), year, history.end
+    )
+    return build_response(
+        year,
+        realized.rows,
+        history,
+        synthetic=synthetic,
+        issues=issues,
+        schwab_closes=schwab_closes,
+        journal_closes=journal_closes,
+    )

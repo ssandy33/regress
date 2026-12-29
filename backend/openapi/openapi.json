@@ -4066,6 +4066,132 @@
         "title": "RealizedDataWindow",
         "type": "object"
       },
+      "RealizedDiagnostics": {
+        "description": "Counts only: no account numbers, hashes or amounts.",
+        "properties": {
+          "accounts_read": {
+            "title": "Accounts Read",
+            "type": "integer"
+          },
+          "journal_closes": {
+            "description": "Instruments closed in the tax year, per the journal.",
+            "title": "Journal Closes",
+            "type": "integer"
+          },
+          "schwab_closes": {
+            "description": "Instruments closed in the tax year, per Schwab.",
+            "title": "Schwab Closes",
+            "type": "integer"
+          },
+          "years": {
+            "description": "Newest first.",
+            "items": {
+              "$ref": "#/components/schemas/RealizedDiagnosticsYear"
+            },
+            "title": "Years",
+            "type": "array"
+          }
+        },
+        "required": [
+          "accounts_read",
+          "years",
+          "schwab_closes",
+          "journal_closes"
+        ],
+        "title": "RealizedDiagnostics",
+        "type": "object"
+      },
+      "RealizedDiagnosticsYear": {
+        "description": "What Schwab returned for one calendar year, and what became of it.",
+        "properties": {
+          "dropped": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Transactions or items that were not used, by reason.",
+            "title": "Dropped",
+            "type": "object"
+          },
+          "earliest_raw_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Earliest Raw Date"
+          },
+          "items_by_asset_type": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Transfer items by asset type, fee items left out.",
+            "title": "Items By Asset Type",
+            "type": "object"
+          },
+          "latest_raw_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Raw Date"
+          },
+          "normalized_legs": {
+            "default": 0,
+            "description": "Stock and option legs that were used.",
+            "title": "Normalized Legs",
+            "type": "integer"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "options_missing_metadata": {
+            "default": 0,
+            "description": "Option items sent without a put/call or strike. These are read from the option symbol instead; any that could not be are in dropped.",
+            "title": "Options Missing Metadata",
+            "type": "integer"
+          },
+          "position_effects": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "positionEffect values on stock and option items.",
+            "title": "Position Effects",
+            "type": "object"
+          },
+          "raw_transactions": {
+            "default": 0,
+            "title": "Raw Transactions",
+            "type": "integer"
+          },
+          "transactions_by_type": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Transactions By Type",
+            "type": "object"
+          },
+          "year": {
+            "title": "Year",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "year"
+        ],
+        "title": "RealizedDiagnosticsYear",
+        "type": "object"
+      },
       "RealizedFigures": {
         "properties": {
           "cost_basis": {
@@ -4232,6 +4358,11 @@
             "title": "By Ticker",
             "type": "array"
           },
+          "complete": {
+            "description": "False when trades are missing or have no known cost, so the totals are partial. Do not present them as the year's result.",
+            "title": "Complete",
+            "type": "boolean"
+          },
           "data_source": {
             "enum": [
               "schwab_transactions",
@@ -4250,6 +4381,17 @@
               }
             ],
             "description": "The transaction dates that were read."
+          },
+          "diagnostics": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RealizedDiagnostics"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What Schwab returned. Null when nothing could be read."
           },
           "estimated": {
             "const": true,
@@ -4299,6 +4441,14 @@
             "title": "Unknown Term",
             "type": "array"
           },
+          "warnings": {
+            "description": "What is missing or does not agree with the journal, by contract and date. Can be non-empty when complete is true: the journal may lack trades Schwab has.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
           "year": {
             "title": "Year",
             "type": "integer"
@@ -4312,7 +4462,8 @@
           "data_source",
           "short_term",
           "long_term",
-          "totals"
+          "totals",
+          "complete"
         ],
         "title": "RealizedPnlResponse",
         "type": "object"
@@ -4515,6 +4666,11 @@
       },
       "RealizedTicker": {
         "properties": {
+          "complete": {
+            "description": "False when a warning about missing or unusable trades names this ticker. Problems that affect every ticker only show in the top-level complete.",
+            "title": "Complete",
+            "type": "boolean"
+          },
           "excluded_rows": {
             "default": 0,
             "title": "Excluded Rows",
@@ -4572,13 +4728,19 @@
         },
         "required": [
           "underlying",
-          "wash_sale_flags"
+          "wash_sale_flags",
+          "complete"
         ],
         "title": "RealizedTicker",
         "type": "object"
       },
       "RealizedTotals": {
         "properties": {
+          "complete": {
+            "description": "False: these totals are partial. See warnings.",
+            "title": "Complete",
+            "type": "boolean"
+          },
           "cost_basis": {
             "anyOf": [
               {
@@ -4650,6 +4812,9 @@
             "title": "Realized Pnl"
           }
         },
+        "required": [
+          "complete"
+        ],
         "title": "RealizedTotals",
         "type": "object"
       },
