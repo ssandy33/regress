@@ -3,7 +3,7 @@
 * Database: a separate engine whose connections run with SQLite's
   ``query_only`` pragma, so a write fails inside SQLite whatever the code does.
 * Schwab: a client that offers only quotes, option chains, cash balances, past
-  transactions and share counts. It has no order methods. Balances and share counts
+  transactions and holdings. It has no order methods. Balances and holdings
   come back without account numbers; transactions are Schwab's raw records, which
   :mod:`app.services.realized_pnl_schwab` strips. Nothing it reads is saved.
 
@@ -13,6 +13,7 @@ connection, exactly as it does for the web app.
 """
 
 from dataclasses import dataclass
+from decimal import Decimal
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import settings
 from app.services.market_client import StubSchwabClient
+from app.services.realized_pnl import Holding
 from app.services.schwab_account_value import _extract_cash
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError, SchwabTokenManager
 from app.services.schwab_client import SchwabClient
@@ -54,6 +56,9 @@ _AUTH_REASONS = {
 }
 
 
+TRANSACTION_TYPES = "TRADE,RECEIVE_AND_DELIVER,JOURNAL"
+
+
 @dataclass(frozen=True)
 class CashBalance:
     account_type: str | None
@@ -61,7 +66,7 @@ class CashBalance:
 
 
 class ReadOnlySchwabClient:
-    """Quotes, option chains, balances, past transactions and share counts. Only reads."""
+    """Quotes, option chains, balances, past transactions and holdings. Only reads."""
 
     def __init__(self) -> None:
         self._client = SchwabClient()
@@ -85,17 +90,28 @@ class ReadOnlySchwabClient:
         return [account["hashValue"] for account in self._client.get_account_numbers()]
 
     def get_transactions(self, account_hash: str, start: str, end: str) -> list[dict]:
-        return self._client.get_transactions(account_hash, start, end)
+        """Trades, deliveries and journaled positions: everything that can move a security."""
+        return self._client.get_transactions(account_hash, start, end, TRANSACTION_TYPES)
 
-    def get_share_counts(self, account_hash: str) -> dict[str, float]:
-        """Net shares held now, by symbol. Options are left out."""
+    def get_holdings(self, account_hash: str) -> dict[str, Holding]:
+        """What the account holds now, by Schwab's symbol. Everything else is dropped here."""
         return {
-            position["instrument"]["symbol"]: (
-                position.get("longQuantity", 0) - position.get("shortQuantity", 0)
-            )
+            position["instrument"]["symbol"]: _holding(position)
             for position in self._client.get_account_positions(account_hash)
-            if position["instrument"].get("assetType") != "OPTION"
         }
+
+
+def _holding(position: dict) -> Holding:
+    quantity = Decimal(str(position.get("longQuantity") or 0)) - Decimal(
+        str(position.get("shortQuantity") or 0)
+    )
+    side = "averageLongPrice" if quantity > 0 else "averageShortPrice"
+    average = position.get("averagePrice") or position.get(side)
+    return Holding(
+        quantity=quantity,
+        average_price=abs(Decimal(str(average))) if average else None,
+        is_option=position["instrument"].get("assetType") == "OPTION",
+    )
 
 
 def auth_failure_reason(exc: SchwabAuthError) -> str:

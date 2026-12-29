@@ -276,17 +276,21 @@ def test_an_unmarked_close_without_its_opening_trade_is_not_silent():
 NOW = datetime(2026, 12, 28, 18, tzinfo=timezone.utc)
 
 
+def stamps(year):
+    return tuple(service._stamp(moment) for moment in service._year_window(year, NOW))
+
+
 @pytest.mark.unit
 def test_a_window_is_the_whole_year_in_arizona():
-    assert service._year_window(2025, NOW) == (
+    assert stamps(2025) == (
         "2025-01-01T07:00:00.000Z", "2026-01-01T06:59:59.999Z",
     )
-    assert service._year_window(2026, NOW)[1] == "2026-12-28T18:00:00.000Z"
+    assert stamps(2026)[1] == "2026-12-28T18:00:00.000Z"
 
 
 @pytest.mark.unit
 def test_windows_have_no_gap_or_overlap():
-    windows = [service._year_window(year, NOW) for year in range(2020, 2027)]
+    windows = [stamps(year) for year in range(2020, 2027)]
     for (_, end), (start, _) in zip(windows, windows[1:]):
         gap = datetime.fromisoformat(start) - datetime.fromisoformat(end)
         assert gap == timedelta(milliseconds=1)
@@ -294,5 +298,5 @@ def test_windows_have_no_gap_or_overlap():
 
 @pytest.mark.unit
 def test_window_stamps_reach_schwab_unchanged():
-    for stamp in service._year_window(2025, NOW):
+    for stamp in stamps(2025):
         assert _to_iso8601(stamp) == stamp

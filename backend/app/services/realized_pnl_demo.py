@@ -5,9 +5,15 @@ reachable in production: see :mod:`app.services.market_client`.
 """
 
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+
+from app.services.realized_pnl import Holding
 
 # What is left after the transactions below, plus 50 NVDA bought before the history starts.
-SHARES_HELD = {"SOFI": 100}
+HOLDINGS = {
+    "SOFI": Holding(Decimal(100), Decimal(15)),
+    "BB": Holding(Decimal(60), Decimal("9.93")),
+}
 
 
 def _day(days_ago: int) -> date:
@@ -65,6 +71,13 @@ def option(
     return _record(number, on, items, net, **extra)
 
 
+def transfer(number: int, on: date, symbol: str, quantity: float, price: float, **extra) -> dict:
+    """Shares moved in: positive amount and cost, no positionEffect, and no cash."""
+    record = stock(number, on, symbol, quantity, price, **{"netAmount": 0.0, **extra})
+    record["transferItems"][0]["cost"] = round(quantity * price, 2)
+    return record
+
+
 def transactions() -> list[dict]:
     return [
         # Held for more than a year.
@@ -83,4 +96,7 @@ def transactions() -> list[dict]:
         option(11, _day(45), "NOK", "PUT", 4.0, _day(45), 2, 0, description="Expired"),
         # Bought before the history starts, so its cost is unknown.
         stock(12, _day(35), "NVDA", -50, 180.0),
+        # Moved in from another account, then partly sold.
+        transfer(13, _day(70), "BB", 100, 9.93),
+        stock(14, _day(25), "BB", -40, 11.0),
     ]

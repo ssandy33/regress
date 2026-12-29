@@ -36,7 +36,7 @@ def schwab(monkeypatch):
     """A connected Schwab account. Yields the list of transaction reads."""
     calls = []
 
-    def transactions(_self, _hash, start, end):
+    def transactions(_self, _hash, start, end, _types):
         calls.append(start)
         return [t for t in RAW if start <= t["tradeDate"] <= end]
 
@@ -83,16 +83,20 @@ def test_year_split_by_term_and_instrument(client, schwab):
 
 
 def _journal(*trades, first=0):
-    """Save journal rows: (ticker, type, day, quantity, strike, expiration)."""
+    """Save journal rows: (ticker, type, day, quantity, strike, expiration, premium, fees)."""
     db = next(app.dependency_overrides[get_db]())
-    for number, (ticker, kind, day, quantity, strike, expiration) in enumerate(trades, first):
+    for number, (ticker, kind, day, quantity, strike, expiration, *money) in enumerate(
+        trades, first
+    ):
+        premium, fees = money or (0, 0)
         db.add(
             Position(id=f"p{number}", ticker=ticker, broker_cost_basis=0, strategy="csp",
                      opened_at=day)
         )
         db.add(
-            Trade(id=f"t{number}", position_id=f"p{number}", trade_type=kind, premium=0,
-                  opened_at=day, quantity=quantity, strike=strike, expiration=expiration)
+            Trade(id=f"t{number}", position_id=f"p{number}", trade_type=kind, premium=premium,
+                  opened_at=day, quantity=quantity, strike=strike, expiration=expiration,
+                  fees=fees)
         )
     db.commit()
 
@@ -123,18 +127,32 @@ def test_completeness_and_diagnostics(client, schwab, monkeypatch):
     assert years[LAST]["items_by_asset_type"] == {"EQUITY": 4, "OPTION": 2}
     assert years[LAST]["earliest_raw_date"] == f"{LAST}-05-01"
 
-    # A close that only the journal has. The transactions are cached, the journal is not.
-    _journal(("MARA", "buy_put_close", f"{LAST}-02-05", 1, 15.0, f"{LAST}-02-20"), first=9)
+    # A close neither source has an opening for. The transactions are cached, the journal is not.
+    expires = f"{LAST}-02-20"
+    _journal(("MARA", "buy_put_close", f"{LAST}-02-05", 1, 15.0, expires, -0.33, 0.66), first=9)
     body = client.get("/api/pnl/realized", params={"year": LAST}).json()
     assert (body["complete"], body["totals"]["complete"]) == (False, False)
     assert body["null_reasons"]["complete"].startswith("incomplete")
     assert body["totals"]["realized_pnl"] == -0.66  # kept, but marked
     (warning,) = body["warnings"]
-    assert f"MARA put 15 exp {LAST}-02-20" in warning and f"{LAST}-02-05" in warning
+    assert warning.startswith("no_opening_lot: MARA") and f"{LAST}-02-05" in warning
     tickers = {t["underlying"]: t for t in body["by_ticker"]}
     assert {name for name, t in tickers.items() if not t["complete"]} == {"MARA"}
     assert tickers["MARA"]["total_pnl"] is None
-    assert tickers["MARA"]["null_reasons"]["total_pnl"].startswith("closes_missing")
+    assert tickers["MARA"]["null_reasons"]["total_pnl"].startswith("all_rows")
+
+    # With its opening trade, the journal's close counts.
+    _journal(("MARA", "sell_put", f"{LAST}-01-05", 1, 15.0, expires, 0.62, 0.66), first=10)
+    body = client.get("/api/pnl/realized", params={"year": LAST}).json()
+    assert body["complete"] is True
+    assert [w.split(":")[0] for w in body["warnings"]] == ["journal_only_close"]
+    totals = body["totals"]
+    assert (totals["realized_pnl"], totals["journal_realized_pnl"]) == (27.02, 27.68)
+    assert totals["journal_rows"] == 1
+    assert body["source"] == "Schwab transactions and the Regress journal"
+    sources = {t["underlying"]: t["sources"] for t in body["by_ticker"]}
+    assert sources == {"MARA": ["journal"], "NOK": ["schwab"], "SOFI": ["schwab"]}
+    assert client.get("/api/pnl/realized", params={"year": LAST - 1}).json()["complete"] is True
 
 
 @pytest.mark.integration
@@ -154,7 +172,7 @@ def test_error_responses(client, schwab, monkeypatch):
     def fail(*_args, **_kwargs):
         raise RuntimeError("secret detail")
 
-    monkeypatch.setattr(service, "compute_realized", fail)
+    monkeypatch.setattr(service, "realize", fail)
     response = client.get("/api/pnl/realized")
     assert response.status_code == 500
     assert "secret detail" not in response.text

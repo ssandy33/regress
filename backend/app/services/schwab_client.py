@@ -337,13 +337,20 @@ class SchwabClient:
         retry=retry_if_exception(_should_retry_schwab),
         reraise=True,
     )
-    def get_transactions(self, account_hash: str, start_date: str, end_date: str) -> list[dict]:
-        """Get transactions for an account from Trader API.
+    def get_transactions(
+        self,
+        account_hash: str,
+        start_date: str,
+        end_date: str,
+        types: str = "TRADE,RECEIVE_AND_DELIVER",
+    ) -> list[dict]:
+        """Get transactions for an account from Trader API. A call covers at most a year.
 
         Args:
             account_hash: alphanumeric account hash from get_accounts()
             start_date: date string (YYYY-MM-DD), converted to ISO 8601 for API
             end_date: date string (YYYY-MM-DD), converted to ISO 8601 for API
+            types: transaction types, separated by commas
         """
         if not account_hash or not re.fullmatch(r'[A-Za-z0-9_\-]+', account_hash):
             raise SchwabClientError("Invalid account hash")
@@ -354,7 +361,7 @@ class SchwabClient:
         params = {
             "startDate": _to_iso8601(start_date),
             "endDate": _to_iso8601(end_date),
-            "types": "TRADE,RECEIVE_AND_DELIVER",
+            "types": types,
         }
         try:
             resp = httpx.get(url, params=params, headers=self._headers(), timeout=30)
