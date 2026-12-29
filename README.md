@@ -542,7 +542,8 @@ It returns `ok`, `expiring_soon` (two days or less), `expired` or `not_connected
 `issued_at`, `expires_at`, `hours_remaining`, and an absolute `reconnect_url` pointing
 at Regress settings. The same `schwab_connection` block (status and expiry) is also
 embedded in `get_cash` and `get_positions`, so a caller sees expiry without an extra
-call. No tokens are ever returned or logged.
+call. `issued_at` is the last real Schwab login; the automatic access-token refresh does
+not extend the 7 days. No tokens are ever returned or logged.
 
 **Realized gains by tax year**
 

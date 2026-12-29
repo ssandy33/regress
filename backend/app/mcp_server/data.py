@@ -75,7 +75,7 @@ from app.services.rules_config import (
     load_rules_config,
 )
 from app.services.schwab_client import SchwabClientError
-from app.services.schwab_connection import read_connection_facts
+from app.services.schwab_connection import parse_iso, read_connection_facts
 from app.services.watchlist import add_ticker, list_watchlist, normalize_ticker, remove_ticker
 
 from pydantic import ValidationError
@@ -130,16 +130,6 @@ def _schwab_status(expires_at: datetime | None) -> SchwabConnectionState:
     return "ok"
 
 
-def _parse_iso(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
     """The compact block embedded in get_cash and get_positions."""
     facts = read_connection_facts(db)
@@ -150,10 +140,7 @@ def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
                 "expires_at": "not_connected: Schwab has not been set up in Regress."
             },
         )
-    issued_dt = _parse_iso(facts["issued_at"])
-    # Derive expires_at = issued_at + 7d when issued_at is recorded; the two
-    # are written in the same transaction so both sides agree going forward.
-    expires_dt = issued_dt + timedelta(days=7) if issued_dt else None
+    expires_dt = parse_iso(facts["expires_at"])
     status = _schwab_status(expires_dt)
     reasons: dict[str, str] = {}
     if expires_dt is None:
@@ -190,13 +177,15 @@ def get_connection_status(db: Session) -> ConnectionStatusResponse:
             connections=[connection],
         )
 
-    issued_dt = _parse_iso(facts["issued_at"])
-    expires_dt = issued_dt + timedelta(days=7) if issued_dt else None
+    issued_dt = parse_iso(facts["issued_at"])
+    expires_dt = parse_iso(facts["expires_at"])
     status = _schwab_status(expires_dt)
     reasons: dict[str, str] = {}
     hours_remaining = None
+    if issued_dt is None:
+        reasons["issued_at"] = _ISSUED_AT_UNKNOWN
     if expires_dt is None:
-        for field in ("issued_at", "expires_at", "hours_remaining"):
+        for field in ("expires_at", "hours_remaining"):
             reasons[field] = _ISSUED_AT_UNKNOWN
     else:
         delta = expires_dt - datetime.now(timezone.utc)
