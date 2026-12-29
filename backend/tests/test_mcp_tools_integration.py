@@ -977,9 +977,12 @@ def test_set_rules_logs_an_audit_event_with_only_paths(mcp, caplog):
         "risk.max_consecutive_rolls",
     ]
     # The audit line never carries the actual values.
-    text = str(vars(record))
+    # Only look at custom attributes: standard ones (msecs, thread, ...) can match by chance.
+    standard = set(vars(logging.LogRecord("x", 0, "", 0, "", (), None))) | {"message", "asctime"}
+    text = str({k: v for k, v in vars(record).items() if k not in standard})
     assert "2.5" not in text
     assert ": 3" not in text
+    assert record.getMessage() == "mcp.rules_updated"
 
 
 @pytest.mark.integration
