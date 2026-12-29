@@ -31,8 +31,13 @@ SECRET = "test-secret-that-is-long-enough-for-hs256"
 
 
 def facts(hours_left, now):
-    issued = now + timedelta(hours=hours_left) - timedelta(days=7)
-    return {"configured": True, "issued_at": issued.isoformat(), "expires_at": None}
+    expires = now + timedelta(hours=hours_left)
+    issued = expires - timedelta(days=7)
+    return {
+        "configured": True,
+        "issued_at": issued.isoformat(),
+        "expires_at": expires.isoformat(),
+    }
 
 
 def view(quoted):
@@ -154,7 +159,7 @@ def test_schwab_token_that_does_not_work_is_red_despite_time_left(error, code, c
 
 
 @pytest.mark.unit
-def test_schwab_expiry_falls_back_to_saved_expiry_then_to_yellow():
+def test_schwab_expiry_without_issued_at_is_used_and_unknown_expiry_is_yellow():
     saved = (OPEN + timedelta(hours=100)).isoformat()
     result = evaluate(schwab={"configured": True, "issued_at": None, "expires_at": saved})
     assert_result(result, "green")

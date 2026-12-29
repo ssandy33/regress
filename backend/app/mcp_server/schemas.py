@@ -84,7 +84,10 @@ class SchwabConnectionSummary(WithReasons):
     )
     expires_at: Optional[str] = Field(
         default=None,
-        description="When the Schwab refresh token expires (UTC, ISO 8601).",
+        description=(
+            "When the Schwab refresh token expires (UTC, ISO 8601). Same value as "
+            "expires_at on get_connection_status."
+        ),
     )
 
 
@@ -250,11 +253,17 @@ class SchwabConnection(WithReasons):
     )
     issued_at: Optional[str] = Field(
         default=None,
-        description="When Schwab last issued the refresh token (UTC, ISO 8601).",
+        description=(
+            "When the current refresh token was issued, i.e. the last real Schwab login "
+            "(UTC, ISO 8601). Refreshing the access token does not change it."
+        ),
     )
     expires_at: Optional[str] = Field(
         default=None,
-        description="When the refresh token expires, 7 days after issued_at (UTC, ISO 8601).",
+        description=(
+            "When the current refresh token expires, 7 days after it was issued "
+            "(UTC, ISO 8601). Only a new Schwab login moves it."
+        ),
     )
     hours_remaining: Optional[float] = Field(
         default=None,
