@@ -17,6 +17,7 @@ import { getSession as getAuthSession } from 'next-auth/react';
 /** @typedef {import('./types').MultiFactorRegressionResponse} MultiFactorRegressionResponse */
 /** @typedef {import('./types').RollingRegressionResponse} RollingRegressionResponse */
 /** @typedef {import('./types').CompareRegressionResponse} CompareRegressionResponse */
+/** @typedef {import('./types').RealizedPnlResponse} RealizedPnlResponse */
 
 const api = axios.create({
   baseURL: process.env.NEXT_PUBLIC_API_URL || '',
@@ -412,6 +413,18 @@ export async function executeSchwabCsvImport(file) {
 
 export async function getDashboard() {
   const { data } = await api.get('/api/dashboard');
+  return data;
+}
+
+// --- Realized P&L ---
+
+/**
+ * @param {number} year
+ * @returns {Promise<RealizedPnlResponse>}
+ */
+export async function getRealizedPnl(year) {
+  // The first read of a year fetches several years of Schwab transactions.
+  const { data } = await api.get('/api/pnl/realized', { params: { year }, timeout: 90000 });
   return data;
 }
 

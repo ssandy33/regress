@@ -6,6 +6,7 @@ import pytest
 from app.services.alpha_vantage_client import (
     get_cached_next_earnings_date,
     get_next_earnings_date,
+    lookup_next_earnings_date,
     clear_cache,
 )
 
@@ -354,3 +355,29 @@ class TestGetIncomeStatementCacheNPoisoning:
         # Exactly one upstream request — the second call was a cache hit.
         assert mock_get.call_count == 1
         clear_income_cache()
+
+
+@pytest.mark.unit
+@patch("app.services.alpha_vantage_client.settings")
+@patch("app.services.alpha_vantage_client.requests.get")
+def test_lookup_without_saving_stays_in_memory(mock_get, mock_settings):
+    mock_settings.alpha_vantage_api_key = "test_key"
+    future = (datetime.now().date() + timedelta(days=10)).strftime("%Y-%m-%d")
+    mock_get.return_value = _mock_resp(_make_csv_response([future]))
+    with patch("app.services.alpha_vantage_client._write_db_cache") as write:
+        assert lookup_next_earnings_date("AAPL", save=False).date == future
+        assert lookup_next_earnings_date("AAPL", save=False).status == "found"
+    write.assert_not_called()
+    mock_get.assert_called_once()
+
+
+@pytest.mark.unit
+@patch("app.services.alpha_vantage_client.get_alpha_vantage_api_key", return_value="test_key")
+@patch("app.services.alpha_vantage_client.requests.get")
+def test_lookup_says_why_there_is_no_date(mock_get, mock_key):
+    mock_get.return_value = _mock_resp(_make_csv_response([]))
+    assert lookup_next_earnings_date("NONE").status == "none_scheduled"
+    mock_get.side_effect = TimeoutError
+    assert lookup_next_earnings_date("DOWN").status == "unavailable"
+    mock_key.return_value = ""
+    assert lookup_next_earnings_date("NOKEY").status == "no_api_key"

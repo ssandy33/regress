@@ -362,8 +362,8 @@ function DayCell({ dayChange, dayChangePct, dayState }) {
 /**
  * QuoteAgeFlag — per-symbol quote-freshness flag under the Current price (#417 R5).
  *
- * Renders a muted compact age ("2m") when fresh and an amber "3h ⚠" when the
- * backend flags the quote stale (``quote_stale``). The exact quote timestamp is
+ * Renders the quote's real age: muted ("2m") when live or from the last session,
+ * and amber ("3h ⚠") when the backend flags the quote stale (``quote_stale``). The exact quote timestamp is
  * on hover. Renders nothing when freshness is unassessable (``quote_age_seconds``
  * null — the quote carried no timestamp), so the cell never shows a bare flag it
  * can't justify.
@@ -373,9 +373,10 @@ function QuoteAgeFlag({ position }) {
   if (age == null) return null;
   const stale = position.quote_stale === true;
   const fetchedAt = position.quote_fetched_at;
+  const lastSession = position.price_status === 'last_session' ? ' · last session' : '';
   const title = fetchedAt
-    ? `Quote as of ${formatRelativeTime(fetchedAt)} · ${formatQuoteAge(age)} ago`
-    : `${formatQuoteAge(age)} ago`;
+    ? `Quote as of ${formatRelativeTime(fetchedAt)} · ${formatQuoteAge(age)} ago${lastSession}`
+    : `${formatQuoteAge(age)} ago${lastSession}`;
   const cls = stale
     ? 'text-yellow-600 dark:text-yellow-400'
     : 'text-slate-400 dark:text-slate-500';

@@ -47,6 +47,15 @@ on:
       # rollback; rotate ahead of expiry.
       GHCR_PULL_TOKEN:
         required: true
+      # GitHub OAuth App for the Claude connector (#480). Passed for production
+      # only. Optional: without them the box's .env is left as it is.
+      MCP_GITHUB_CLIENT_ID:
+        required: false
+      MCP_GITHUB_CLIENT_SECRET:
+        required: false
+      # Earnings dates for the option scanner (#491). Production only, optional.
+      ALPHA_VANTAGE_API_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -76,7 +85,7 @@ jobs:
             echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
             chmod 600 ~/.ssh/deploy_key
             # Pass the digests, GHCR actor + pull token as POSITIONAL ARGS to the
-            # remote `bash -s` ($1..$4). This keeps the heredoc SINGLE-QUOTED
+            # remote `bash -s` ($1..$7). This keeps the heredoc SINGLE-QUOTED
             # (<<'ENDSSH') so the existing $(...) / $VAR expressions still run on
             # the BOX, not the runner — the build->pull swap must not change that.
             # Actions masks the secret token in logs.
@@ -93,8 +102,29 @@ jobs:
               '${{ inputs.backend_image_digest }}' \
               '${{ inputs.frontend_image_digest }}' \
               '${{ github.actor }}' \
-              '${{ secrets.GHCR_PULL_TOKEN }}' 2>&1 <<'ENDSSH' | tee /tmp/deploy_ssh.out
+              '${{ secrets.GHCR_PULL_TOKEN }}' \
+              '${{ secrets.MCP_GITHUB_CLIENT_ID }}' \
+              '${{ secrets.MCP_GITHUB_CLIENT_SECRET }}' \
+              '${{ secrets.ALPHA_VANTAGE_API_KEY }}' 2>&1 <<'ENDSSH' | tee /tmp/deploy_ssh.out
             set -e
+            # Pre-deploy disk reclaim: must run before anything below writes to
+            # disk. On a full / the registry login, git reset and image pull all
+            # fail, so the prune at the END of the deploy is never reached.
+            # Docker-only by design: removes stopped containers, unused images and
+            # build cache. Never touches volumes, DB files, backups or running
+            # containers. Best-effort (|| true): a failed prune must not block.
+            df -h /
+            docker system df || true
+            PRE_USED_PCT=$(df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
+            if [ -n "$PRE_USED_PCT" ] && [ "$PRE_USED_PCT" -ge 85 ]; then
+              echo "::warning::Pre-deploy disk check: / at ${PRE_USED_PCT}% (>= 85%) — running safe Docker reclaim."
+              docker container prune -f || true
+              docker image prune -af || true
+              docker builder prune -af || true
+              echo "Disk usage after Docker reclaim:"
+              df -h /
+              docker system df || true
+            fi
             # Image-pinned deploy (#341/SUB-2, ADR #338): the compose files now
             # reference ghcr.io/ssandy33/regress-{backend,frontend}@${...DIGEST}.
             # Positional args from `bash -s --` above. Exported so `docker compose
@@ -114,6 +144,11 @@ jobs:
             git fetch origin --tags --prune
             git reset --hard ${{ inputs.git_ref }}
             mkdir -p data data/backups
+            # Claude connector settings (#480), before compose reads .env.
+            # </dev/null: the script must not read this heredoc as its stdin.
+            MCP_GITHUB_CLIENT_ID="${5:-}" MCP_GITHUB_CLIENT_SECRET="${6:-}" \
+              bash deploy/save-mcp-env.sh </dev/null
+            ALPHA_VANTAGE_API_KEY="${7:-}" bash deploy/save-earnings-key.sh </dev/null
             # docker-compose declares caddy_net as external (issue #330) —
             # `up -d` fails if it doesn't exist on the box yet.
             docker network create caddy_net 2>/dev/null || true
@@ -355,8 +390,12 @@ jobs:
               fi
             fi
             docker image prune -f
-            # Reclaim stale Docker build cache (#369). `docker image prune -f`
-            # above only removes dangling IMAGES; build cache accumulates
+            # Digest-pinned GHCR images are never "dangling", so the prune above
+            # keeps every past release. -a also removes images no container uses;
+            # `until` goes by image build time. Rollbacks re-pull from GHCR.
+            docker image prune -af --filter "until=24h" || true
+            # Reclaim stale Docker build cache (#369). The image prunes above
+            # only remove IMAGES; build cache accumulates
             # separately and is the dominant disk-growth source on the box.
             # `docker builder prune` removes only dangling/unreferenced cache by
             # default; the `--filter until=168h` (7-day) age bound additionally

@@ -328,6 +328,60 @@ def _set_sqlite_pragma(dbapi_conn, connection_record):
 SessionLocal = sessionmaker(bind=engine)
 
 
+class McpOAuthClient(Base):
+    """A client registered through Dynamic Client Registration (issue #480).
+
+    Every client is public (no secret). Rows that never obtained a token are
+    pruned, so open registration cannot grow the table without bound.
+    """
+
+    __tablename__ = "mcp_oauth_clients"
+
+    client_id = Column(String, primary_key=True)
+    client_name = Column(String, nullable=False)
+    redirect_uris = Column(Text, nullable=False)  # JSON array of strings
+    created_at = Column(Integer, nullable=False)  # epoch seconds
+
+
+class McpOAuthToken(Base):
+    """An access or refresh token issued to an MCP client (issue #480).
+
+    Only the SHA-256 of the token is stored. ``family_id`` ties together every
+    token descended from one sign-in, so replaying a spent refresh token can
+    revoke them all.
+    """
+
+    __tablename__ = "mcp_oauth_tokens"
+
+    token_hash = Column(String, primary_key=True)
+    kind = Column(String, nullable=False)  # "access" | "refresh"
+    family_id = Column(String, nullable=False, index=True)
+    client_id = Column(String, nullable=False, index=True)
+    username = Column(String, nullable=False)
+    scope = Column(String, nullable=False)
+    expires_at = Column(Integer, nullable=False)  # epoch seconds
+    used_at = Column(Integer, nullable=True)  # set when a refresh token is spent
+    revoked_at = Column(Integer, nullable=True)
+
+
+class McpOAuthPending(Base):
+    """A step of an MCP sign-in that is still in progress.
+
+    Kept in the database so a sign-in survives a restart and can move between
+    workers. Only the SHA-256 of the key is stored. A consumed row stays until
+    ``expires_at`` so that a replay can be told apart from an unknown key.
+    """
+
+    __tablename__ = "mcp_oauth_pending"
+
+    # SHA-256 of the GitHub state, approval form token or authorization code
+    key_hash = Column(String, primary_key=True)
+    kind = Column(String, nullable=False, index=True)  # "github_state" | "approval" | "code"
+    payload = Column(Text, nullable=False)  # JSON object
+    expires_at = Column(Integer, nullable=False, index=True)  # epoch seconds
+    used_at = Column(Integer, nullable=True)  # epoch seconds; set when consumed
+
+
 def init_db():
     """Create missing tables and run the equity-import schema migration.
 

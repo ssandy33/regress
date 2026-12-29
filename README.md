@@ -31,6 +31,7 @@ It is not broker execution, predictive AI, or a generic charting platform. It is
 - **Alpha Vantage API Key** (free, optional) — [Get one here](https://www.alphavantage.co/support/#api-key)
   - Used for earnings calendar data (25 requests/day on free tier)
   - Options scanner works without it but won't exclude earnings-adjacent expirations
+  - In production, save it as the GitHub Actions secret `ALPHA_VANTAGE_API_KEY`; the deploy copies it to the server
 
 ## Quick Start (Docker)
 
@@ -443,6 +444,162 @@ docker compose -f docker-compose.prod.yml restart caddy
 
 To remove basic auth, delete those lines from `.env` and restart Caddy.
 
+Basic auth covers the whole site, so it also blocks the Claude connector below.
+
+### Connect Claude
+
+Regress can act as a custom connector, so you can ask Claude about your positions,
+open options, cash, trade history, realized gains by tax year, option scans, trading rules, watchlist, the
+Schwab sign-in status and whether it is safe to issue trade tickets. If you allow it, it can also edit your saved trading rules — the
+same set the web **Settings → Trading Rules** page edits, through the same validation —
+and add tickers to or remove them from your watchlist. It cannot place, change or cancel
+an order, change anything at Schwab, or change your journal or trade data. The one thing
+it saves outside the trading rules and the watchlist is a refreshed Schwab token, the
+same way the app does.
+
+The thirteen tools are `get_positions`, `get_open_options`, `get_cash`,
+`get_trade_history`, `get_realized_pnl`, `scan_option_chain`, `get_rules`, `get_watchlist`,
+`get_connection_status`, `get_health_status` (all read-only), `set_rules` (edits the saved trading rules
+only, supports `dry_run` for a validate-only preview), and `add_to_watchlist` /
+`remove_from_watchlist` (edit the watchlist only; `add_to_watchlist` checks the ticker
+with Schwab first).
+
+**Reading and writing are approved separately**
+
+Each kind of writing is gated by its own OAuth scope (`rules:write` for the trading
+rules, `watchlist:write` for the watchlist) and is off by default. To let an already
+connected client write, disconnect the connector, reconnect it, and on the Regress
+approval screen tick the **Change your saved trading rules** box, the **Change the
+Regress watchlist** box, or both. Neither one grants the other. A read-only token keeps
+working for every read tool, including `get_watchlist`; a write tool whose scope is
+missing refuses with a clear re-authorization message.
+
+Scopes the server advertises in its OAuth metadata:
+
+| Scope | What it allows | Default on the approval screen |
+|-------|----------------|--------------------------------|
+| `regress:read` | The ten read tools (positions, options, cash, trades, realized gains, scans, rules, watchlist, connection status, health status). | Always granted on a successful sign-in. |
+| `rules:write` | `set_rules` (edits your saved trading rules). | **Unchecked** — you tick it to grant. |
+| `watchlist:write` | `add_to_watchlist` and `remove_from_watchlist` (edit your Regress watchlist). | **Unchecked** — you tick it to grant. |
+| `offline_access` | Standard refresh-token hint. | Passed through unchanged. |
+
+The approval screen offers every write box to anyone in `ALLOWED_USERS`, even when
+the client asked only for `regress:read`. Approving without ticking a box issues a
+read-only token, whatever the client asked for. A `READONLY_USERS` login sees no
+write boxes and cannot be granted a write scope, even by a crafted form. Unknown
+scopes submitted on the form are ignored for everyone.
+
+**Turn off every MCP write at once**
+
+Set `MCP_WRITES_ENABLED=false` in the server `.env` and restart the backend.
+Every MCP write tool then refuses (with a message that names the env var), even
+for a client that already holds `rules:write` or `watchlist:write`. Reads are unaffected and no
+token is revoked. Flip it back to `true` and existing write-scoped tokens
+resume working — no re-authorization round is needed.
+
+**Set it up once**
+
+1. Create a [GitHub OAuth App](https://github.com/settings/developers) just for
+   this, with the callback URL `https://<your-domain>/oauth/github/callback`.
+2. Save its client ID and secret as the GitHub Actions secrets
+   `MCP_GITHUB_CLIENT_ID` and `MCP_GITHUB_CLIENT_SECRET`. The production deploy
+   copies them into the server's `.env`. If you don't deploy with GitHub Actions, set
+   them in `.env` yourself. Make sure `ALLOWED_USERS` holds only your GitHub
+   username: everyone listed there can connect, and if it is empty nobody can.
+3. Deploy, then restart Caddy so it picks up the new routes:
+   `docker compose -f docker-compose.prod.yml restart caddy`
+
+**Add it to Claude**
+
+1. In Claude, open **Settings → Connectors** and add a custom connector.
+2. Enter `https://<your-domain>/mcp`. Leave the client ID and secret empty.
+3. Select **Connect**, sign in to GitHub, and approve the request.
+
+**Other MCP clients (Grok Bot, MCP Inspector, Claude Desktop, …)**
+
+Any standards-compliant MCP client works too. Point it at `https://<your-domain>/mcp`
+and let it register itself via RFC 7591 dynamic client registration. The server
+accepts RFC 8252 §7.3 loopback redirect URIs out of the box — `http://localhost:<port>/<path>`,
+`http://127.0.0.1:<port>/<path>` and `http://[::1]:<port>/<path>`, with any port
+and any path — so a client that listens on an ephemeral local port can complete
+the OAuth flow without any per-client allowlist entry. Two hosted redirects are
+accepted by default: Claude's, and the `www.cursor.com` one that Grok Bot signs in
+through. Other non-loopback `http` and `https` redirects are refused unless added to
+`MCP_ALLOWED_REDIRECT_URIS`; setting it replaces both defaults. Grok Bot also registers
+a `cursor://` app link, which the server ignores and never redirects to.
+
+**When a value is null**
+
+Claude gets a reason with every missing value. An old price is not missing: it comes with
+its quote time, its age and a `price_status` of `live`, `last_session` (the market is
+closed) or `stale`. The usual reason for a null is the Schwab sign-in, which lasts 7 days.
+After that, prices and cash balances stay null until you reconnect Schwab in Regress
+settings.
+
+**Checking the Schwab sign-in**
+
+Ask the connector `get_connection_status` to see how long the Schwab sign-in has left.
+It returns `ok`, `expiring_soon` (two days or less), `expired` or `not_connected` with
+`issued_at`, `expires_at`, `hours_remaining`, and an absolute `reconnect_url` pointing
+at Regress settings. The same `schwab_connection` block (status and expiry) is also
+embedded in `get_cash` and `get_positions`, so a caller sees expiry without an extra
+call. No tokens are ever returned or logged.
+
+**Realized gains by tax year**
+
+`get_realized_pnl` takes an optional `year` (the current one by default, up to six back) and
+returns the same data as `GET /api/pnl/realized?year=YYYY` and the dashboard's **Realized P&L**
+card: closed lots split into short-term and long-term, and within each into stock and options.
+It is an estimate, computed first in, first out from your live Schwab transactions, and can
+differ from Schwab's 1099-B. Things to know:
+
+- It reads the tax year plus the two years before it. A lot opened earlier has no known cost:
+  its row is listed with a null result, left out of the totals and counted in `excluded_rows`.
+- The premium of an assigned option moves into the stock's cost (puts) or proceeds (calls).
+- A loss is flagged as a wash sale when the same stock was bought within 30 days either side.
+  The basis is never adjusted.
+- Without a Schwab sign-in every figure is null, with the reason. The journal is never used
+  for the figures.
+- The result is compared with the journal. `complete` is false when the journal has a close
+  that Schwab's transactions lack, when a close has no opening trade (or the reverse), when
+  Schwab sent something that could not be read, or when history or holdings could not be read
+  in full. The totals are then partial, and `warnings` names the contracts and dates. Closes
+  only Schwab has are listed too, but do not make the result incomplete.
+- `diagnostics` counts, per year read, what Schwab returned and what was skipped and why. It
+  holds no account numbers.
+- Schwab's transactions are kept in memory for 15 minutes, so a new trade can take that long
+  to appear.
+
+**Checking before a trade ticket**
+
+`get_health_status` is a red light for anything that issues trade tickets. Issue none
+unless `safe_to_issue_tickets` is `true`, and treat a failed call as red. `status` is the
+worst of three checks, and `reasons` explains every check that is not green:
+
+| Check | Red | Yellow |
+|-------|-----|--------|
+| `schwab` | Not connected, expired, failing to refresh, or 6 hours or less left | 48 hours or less left, or expiry unknown |
+| `quotes` | Any open position's stock quote is stale, missing or has no quote time | – |
+| `providers` | Alpha Vantage unreachable twice in a row, the latest within the last hour | Its latest call failed in any other way (such as quota used up), or it has no API key |
+
+Yellow still allows tickets. Alpha Vantage is never called by this check: its state comes
+from calls Regress already made, and is forgotten when the backend restarts. Signed-in
+users get the same answer from `GET /api/health/trading-readiness`.
+
+Scans look up a missing earnings date from Alpha Vantage, which counts toward its daily
+limit. The connector keeps the date in memory and does not save it.
+
+**Revoke access**
+
+- Everything at once, on the server:
+  `docker compose -f docker-compose.prod.yml exec backend python -m app.cli mcp-revoke`
+- One person: remove them from `ALLOWED_USERS` and `READONLY_USERS`, then redeploy. Their tokens stop
+  working right away.
+- Turn the connector off: delete both GitHub Actions secrets, clear
+  `MCP_GITHUB_CLIENT_ID` in the server's `.env`, and redeploy.
+- Removing the connector in Claude, or the OAuth App's access in GitHub, does not
+  by itself cancel tokens already issued. Run the command above as well.
+
 ### DNS setup
 
 Create an **A record** in your DNS provider:
@@ -458,6 +615,7 @@ Caddy will automatically obtain and renew HTTPS certificates from Let's Encrypt 
 ```
 Internet → Caddy (HTTPS, :80/:443)
               ├── /api/*  → Backend (FastAPI, internal only)
+              ├── /mcp, /oauth/*, /.well-known/oauth-* → Backend (Claude connector)
               └── /*      → Frontend (nginx, internal only)
 ```
 

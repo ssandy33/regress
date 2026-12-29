@@ -684,7 +684,41 @@ class TestHumanReasonsPopulated:
         assert return_below, "Fixture should have produced a return_below_target rejection"
         for r in return_below:
             assert len(r.human_reasons) == len(r.rejection_reasons)
-            assert any("target return" in s for s in r.human_reasons)
+            assert any("target monthly return" in s for s in r.human_reasons)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "dte,mark,monthly,passes",
+    [
+        (28, 0.20, 2.14, True),  # 2.0% in 28 days
+        (28, 0.18, 1.93, False),
+        (45, 0.25, 1.67, False),  # 2.5% to expiration, but under 2% a month
+        (45, 0.31, 2.07, True),
+    ],
+)
+def test_return_rule_compares_the_monthly_return(scanner, csp_request, dte, mark, monthly, passes):
+    csp_request.min_return_pct = 2.0
+    contract = _make_schwab_contract(
+        strike=10.0, bid=mark, ask=mark, mark=mark, delta=-0.25, oi=500, dte=dte
+    )
+    client = MagicMock()
+    client.get_option_chain.return_value = _make_schwab_chain_response(
+        underlying_price=14.0, contracts=[contract], contract_type="put", dte=dte
+    )
+    client.get_quote.return_value = {"lastPrice": 14.0}
+    scanner = OptionScanner(client=client, earnings_lookup=lambda _ticker: None)
+
+    result = scanner.scan(csp_request)
+
+    if passes:
+        (strike,) = result["recommendations"]
+        assert strike.monthly_return_pct == pytest.approx(monthly, abs=0.01)
+        assert strike.return_on_capital_pct == pytest.approx(mark * 10)
+        assert strike.rule_compliance.passes_return_target
+    else:
+        (rejected,) = result["rejected"]
+        assert rejected.rejection_reasons == [f"return_below_target: {monthly:.2f}% < 2.0%"]
 
 
 # --- Watchlist gate (issue #322 / PRD #213 R5) ---

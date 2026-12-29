@@ -11,8 +11,8 @@ ADR #359 / #360. The auto-seed runs on every QA deploy and performs an
 authoritative full reset (wipes positions/trades/stub rows, leaves
 auth/config/watchlist intact, then inserts the 7 v1.7 archetypes). Restoring a
 prod snapshot to QA is **retired** (see the deprecation note below). Observability
-is Axiom-only, routed to a dedicated dataset
-(`AXIOM_DATASET=regression-tool-qa`); `docker logs qa-backend` (json-file
+is Axiom-only, in the dataset QA shares with prod
+(`regression-tool`, filter on `env == "qa"`); `docker logs qa-backend` (json-file
 driver) is the fallback.
 
 This is the same-VPS precursor to #324 — every artifact here is forward-portable
@@ -30,7 +30,7 @@ to a dedicated host.
 | Loki + Grafana | ✅ | ❌ |
 | TLS for | `<domain>` | `qa.<domain>` (via prod Caddy) |
 | Volume | `regress_sqlite_data` | `regress-qa_qa_sqlite_data` |
-| Axiom dataset | `regression-tool` | `regression-tool-qa` |
+| Axiom dataset | `regression-tool` (`env` = `production`) | `regression-tool` (`env` = `qa`) |
 | Schwab | ✅ | ❌ degraded mode |
 | Memory cap | backend 512M / frontend 256M | backend 384M / frontend 192M |
 
@@ -85,7 +85,7 @@ possible.
    cp /root/regress-qa/deploy/qa/.env.template /root/regress-qa/.env
    chmod 600 /root/regress-qa/.env
    # then edit .env: QA OAuth creds, a FRESH NEXTAUTH_SECRET (openssl rand -base64 32),
-   # reused FRED/AV/Axiom token, AXIOM_DATASET=regression-tool-qa, NO Schwab key.
+   # reused FRED/AV/Axiom token, NO Schwab key.
    ```
 
 5. **Deploy prod once** to activate the `qa.{$DOMAIN}` Caddy block + the
@@ -144,7 +144,7 @@ cd /root/regress-qa && docker compose -p regress-qa -f docker-compose.qa.yml \
 cd /root/regress-qa && bash deploy/qa-deploy.sh
 ```
 
-**Logs** (Axiom dataset `regression-tool-qa`, or local):
+**Logs** (Axiom dataset `regression-tool`, filtered on `env == "qa"`, or local):
 
 ```bash
 docker compose -p regress-qa -f docker-compose.qa.yml logs -f

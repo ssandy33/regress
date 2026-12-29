@@ -1,0 +1,1174 @@
+"""Builds each MCP tool's response from the app's existing services (#480).
+
+Most functions take a read-only session and only read. There are two
+deliberate exceptions: ``set_rules`` takes a writable session and persists
+edits to the ``rules_config`` app_settings row through the same Pydantic
+validation and persistence path the web Settings page uses, and the watchlist
+add / remove tools take a writable session and mutate the single ``watchlist``
+table through the same persistence path the web UI uses.
+"""
+
+import logging
+import re
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal, Optional
+
+from sqlalchemy import and_, func, or_
+from sqlalchemy.orm import Session
+
+from app.mcp_server.readonly import (
+    CashBalance,
+    ReadOnlySchwabClient,
+    get_readonly_client,
+    market_source,
+)
+from app.mcp_server.schemas import (
+    CashAccountItem,
+    CashResponse,
+    ConnectionStatusResponse,
+    OpenOptionItem,
+    OpenOptionsResponse,
+    PositionItem,
+    PositionsResponse,
+    RuleChange,
+    RulesResponse,
+    ScanCandidate,
+    ScanResponse,
+    ScanTickerResult,
+    SchwabConnection,
+    SchwabConnectionState,
+    SchwabConnectionSummary,
+    SetRulesResponse,
+    TradeHistoryResponse,
+    TradeItem,
+    TradeStatus,
+    WatchlistItem,
+    WatchlistResponse,
+)
+from app.models.database import AppSetting, Position, Trade, WatchlistTicker
+from app.models.schemas import (
+    OptionScanRequest,
+    RealizedPnlResponse,
+    TradingReadinessResponse,
+)
+from app.routers.options import _resolve_scan_rules
+from app.services import journal, realized_pnl_schwab
+from app.services.alpha_vantage_client import lookup_next_earnings_date
+from app.services.dashboard import (
+    QuoteView,
+    _fetch_option_chains_parallel,
+    _fetch_quotes_parallel,
+)
+from app.services.dashboard_legs import (
+    OPTION_MULTIPLIER,
+    build_option_leg_index,
+    compute_dte,
+    derive_open_legs,
+)
+from app.services.options_scanner import OptionScanner, evaluate_watchlist_gate
+from app.mcp_auth.config import public_url
+from app.models.database import AppSetting
+from app.services.quote_freshness import assess_quote
+from app.services.rules_config import (
+    RULES_CONFIG_KEY,
+    RULES_CONFIG_SCHEMA_VERSION,
+    RulesConfig,
+    load_rules_config,
+)
+from app.services.schwab_client import SchwabClientError
+from app.services.schwab_connection import (
+    EXPIRING_SOON_HOURS,
+    REFRESH_TOKEN_LIFETIME,
+    parse_iso,
+    read_connection_facts,
+)
+from app.services.trading_health import get_trading_readiness
+from app.services.watchlist import add_ticker, list_watchlist, normalize_ticker, remove_ticker
+
+from pydantic import ValidationError
+
+logger = logging.getLogger(__name__)
+
+JOURNAL = "Regress journal"
+WATCHLIST_SOURCE = "Regress watchlist"
+MAX_TRADES = 500
+MAX_SCAN_TICKERS = 20
+# One watchlist entry per scanned ticker, so the cap matches the scan cap.
+MAX_WATCHLIST_TICKERS = MAX_SCAN_TICKERS
+SCAN_WORKERS = 4
+_TICKER_RE = re.compile(r"[A-Z][A-Z0-9./-]{0,9}")
+
+Strategy = Literal["cash_secured_put", "covered_call"]
+
+
+class InvalidInputError(ValueError):
+    """Bad tool input. The message is safe to show to the caller."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# --- Schwab connection status ---
+
+SCHWAB_CONNECTION_NAME = "Schwab"
+_SETTINGS_PATH = "/settings"
+_ISSUED_AT_UNKNOWN = (
+    "not_recorded: Regress did not persist this timestamp on an earlier auth. "
+    "Reconnect Schwab in Regress settings to record it."
+)
+
+
+def _reconnect_url() -> str:
+    base = public_url()
+    return f"{base}{_SETTINGS_PATH}" if base else _SETTINGS_PATH
+
+
+def _schwab_status(expires_at: datetime | None) -> SchwabConnectionState:
+    """Map an expiry to the four-state status enum (connected branch)."""
+    if expires_at is None:
+        return "ok"
+    remaining = expires_at - datetime.now(timezone.utc)
+    if remaining.total_seconds() <= 0:
+        return "expired"
+    if remaining <= timedelta(hours=EXPIRING_SOON_HOURS):
+        return "expiring_soon"
+    return "ok"
+
+
+def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
+    """The compact block embedded in get_cash and get_positions."""
+    facts = read_connection_facts(db)
+    if not facts["configured"]:
+        return SchwabConnectionSummary(
+            status="not_connected",
+            null_reasons={
+                "expires_at": "not_connected: Schwab has not been set up in Regress."
+            },
+        )
+    issued_dt = parse_iso(facts["issued_at"])
+    # Derive expires_at = issued_at + 7d when issued_at is recorded; the two
+    # are written in the same transaction so both sides agree going forward.
+    expires_dt = issued_dt + REFRESH_TOKEN_LIFETIME if issued_dt else None
+    status = _schwab_status(expires_dt)
+    reasons: dict[str, str] = {}
+    if expires_dt is None:
+        reasons["expires_at"] = _ISSUED_AT_UNKNOWN
+    return SchwabConnectionSummary(
+        status=status,
+        expires_at=expires_dt.isoformat() if expires_dt else None,
+        null_reasons=reasons,
+    )
+
+
+def get_connection_status(db: Session) -> ConnectionStatusResponse:
+    facts = read_connection_facts(db)
+    reconnect = _reconnect_url()
+    if not facts["configured"]:
+        not_connected_reason = "not_connected: Schwab has not been set up in Regress."
+        connection = SchwabConnection(
+            name=SCHWAB_CONNECTION_NAME,
+            connected=False,
+            status="not_connected",
+            reconnect_url=reconnect,
+            null_reasons={
+                field: not_connected_reason
+                for field in ("issued_at", "expires_at", "hours_remaining")
+            },
+        )
+        return ConnectionStatusResponse(
+            as_of=_now(),
+            source="Regress Schwab connection state",
+            notes=[
+                "Schwab refresh tokens last 7 days per Schwab policy; after that, "
+                "prices and cash stay null until the owner reconnects at reconnect_url."
+            ],
+            connections=[connection],
+        )
+
+    issued_dt = parse_iso(facts["issued_at"])
+    expires_dt = issued_dt + REFRESH_TOKEN_LIFETIME if issued_dt else None
+    status = _schwab_status(expires_dt)
+    reasons: dict[str, str] = {}
+    hours_remaining = None
+    if expires_dt is None:
+        for field in ("issued_at", "expires_at", "hours_remaining"):
+            reasons[field] = _ISSUED_AT_UNKNOWN
+    else:
+        delta = expires_dt - datetime.now(timezone.utc)
+        hours_remaining = round(delta.total_seconds() / 3600, 1)
+    connection = SchwabConnection(
+        name=SCHWAB_CONNECTION_NAME,
+        connected=True,
+        status=status,
+        issued_at=issued_dt.isoformat() if issued_dt else None,
+        expires_at=expires_dt.isoformat() if expires_dt else None,
+        hours_remaining=hours_remaining,
+        reconnect_url=reconnect,
+        null_reasons=reasons,
+    )
+    return ConnectionStatusResponse(
+        as_of=_now(),
+        source="Regress Schwab connection state",
+        notes=[
+            "Schwab refresh tokens last 7 days per Schwab policy; after that, "
+            "prices and cash stay null until the owner reconnects at reconnect_url."
+        ],
+        connections=[connection],
+    )
+
+
+# --- get_health_status ---
+
+
+def get_health_status(db: Session) -> TradingReadinessResponse:
+    return get_trading_readiness(db)
+
+
+# --- get_realized_pnl ---
+
+
+def get_realized_pnl(db: Session, year: Optional[int]) -> RealizedPnlResponse:
+    try:
+        return realized_pnl_schwab.get_realized_pnl(db, year)
+    except realized_pnl_schwab.InvalidYearError as exc:
+        raise InvalidInputError(str(exc)) from None
+
+
+# --- Prices ---
+
+
+def _null_price(name: str, reason: str) -> dict:
+    """Return ``null_reasons`` entries for a price and everything that describes it."""
+    return dict.fromkeys((name, f"{name}_as_of", "price_status", "quote_age_minutes"), reason)
+
+
+def _price_fields(
+    name: str,
+    price: float | None,
+    quote_time_ms: int | None,
+    unavailable: str,
+    now: datetime | None = None,
+) -> dict:
+    """Return a price with its quote time, age and status.
+
+    An old price is still returned, marked ``last_session`` or ``stale``. It is null,
+    with ``unavailable`` as the reason, only when there is no price at all.
+    """
+    if price is None:
+        return {"null_reasons": _null_price(name, unavailable)}
+    quote = assess_quote(quote_time_ms, now)
+    fields: dict = {
+        name: price,
+        f"{name}_as_of": quote.quoted_at,
+        "price_status": quote.price_status,
+        "quote_age_minutes": None if quote.age_seconds is None else quote.age_seconds // 60,
+        "null_reasons": {},
+    }
+    if quote.quoted_at is None:
+        fields["null_reasons"] = _null_price(
+            name, "quote_time_missing: Schwab sent no time for this price, so its age is unknown."
+        )
+        del fields["null_reasons"][name]
+    return fields
+
+
+# --- get_positions ---
+
+
+def get_positions(db: Session) -> PositionsResponse:
+    positions = journal.get_positions(db, status="open")
+    client, feed_reason = get_readonly_client(db)
+    views: dict[str, QuoteView] = {}
+    if client is not None:
+        _prices, views, _failed = _fetch_quotes_parallel(
+            [p["ticker"] for p in positions], schwab_configured=True, db=db, client=client
+        )
+
+    items = []
+    for position in positions:
+        view = views.get(position["ticker"], QuoteView())
+        price = _price_fields(
+            "last_price",
+            view.last,
+            view.quote_time_ms,
+            feed_reason or "quote_unavailable: Schwab returned no price.",
+        )
+        current_basis = position["current_shares_adjusted_basis"]
+        if current_basis is None:
+            price["null_reasons"]["current_shares_adjusted_basis"] = (
+                "no_shares: no shares are held."
+                if position["shares"] <= 0
+                else "not_known: the journal's trades do not add up to the shares held."
+            )
+        items.append(
+            PositionItem(
+                ticker=position["ticker"],
+                shares=position["shares"],
+                broker_cost_basis=round(position["broker_cost_basis"], 2),
+                premiums_collected=round(position["total_premiums"], 2),
+                adjusted_cost_basis=round(position["adjusted_cost_basis"], 2),
+                current_shares_adjusted_basis=(
+                    None if current_basis is None else round(current_basis, 2)
+                ),
+                **price,
+            )
+        )
+    items.sort(key=lambda item: item.ticker)
+    return PositionsResponse(
+        as_of=_now(),
+        source=f"{JOURNAL}; prices: {market_source()}",
+        positions=items,
+        schwab_connection=_schwab_connection_summary(db),
+    )
+
+
+# --- get_open_options ---
+
+
+def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptionItem:
+    premium, mark = leg["premium"], leg["current_mid"]
+    if leg["dte"] < 0:
+        # An expired contract has no price, whatever a chain might still show.
+        mark = None
+        unavailable = "expired: this contract is past expiration but still open in the journal."
+    else:
+        unavailable = feed_reason or (
+            "no_mark: Schwab has no price for this contract."
+            if fetched
+            else "chain_unavailable: the option chain could not be loaded."
+        )
+    price = _price_fields("current_price", mark, leg["quote_time_ms"], unavailable)
+    reasons = price["null_reasons"]
+
+    captured = leg["profit_target_status"]["captured_pct"] if mark is not None else None
+    if captured is None:
+        reasons["percent_of_max_profit_captured"] = reasons.get(
+            "current_price", "no_credit: no premium was received to measure against."
+        )
+    return OpenOptionItem(
+        ticker=leg["ticker"],
+        put_or_call=leg["type"],
+        strike=leg["strike"],
+        expiration=str(leg["expiration"])[:10],
+        contracts=leg["quantity"],
+        premium_received_per_share=premium,
+        premium_received_total=round(premium * OPTION_MULTIPLIER * leg["quantity"], 2),
+        percent_of_max_profit_captured=None if captured is None else round(captured * 100, 2),
+        **price,
+    )
+
+
+def get_open_options(db: Session) -> OpenOptionsResponse:
+    positions = journal.get_positions(db, status="open")
+    tickers = {
+        position["ticker"]
+        for position in positions
+        for trade in position["trades"]
+        if trade["trade_type"] in ("sell_put", "sell_call") and not trade["closed_at"]
+    }
+    client, feed_reason = get_readonly_client(db)
+    chains: dict[str, dict] = {}
+    if client is not None:
+        chains, _failed = _fetch_option_chains_parallel(
+            tickers, schwab_configured=True, db=db, client=client
+        )
+    legs = derive_open_legs(positions, {}, option_marks=build_option_leg_index(chains))
+    return OpenOptionsResponse(
+        as_of=_now(),
+        source=f"{JOURNAL}; prices: {market_source()}",
+        notes=[
+            "Each option price is that contract's own last quote, so a thinly traded contract "
+            "can be older than its stock. Check price_status and quote_age_minutes."
+        ],
+        options=[_open_option(leg, feed_reason, leg["ticker"] in chains) for leg in legs],
+    )
+
+
+# --- get_cash ---
+
+
+def _live_balances(db: Session) -> tuple[list[CashBalance], str | None]:
+    """Read balances from Schwab now. Returns ``([], reason)`` when that fails."""
+    client, reason = get_readonly_client(db)
+    if reason:
+        return [], reason
+    if not isinstance(client, ReadOnlySchwabClient):
+        return [], "not_available: the synthetic QA feed has no account balances."
+    try:
+        balances = client.get_cash_balances()
+    except Exception as exc:  # noqa: BLE001 — the secured total is still worth returning.
+        logger.warning(
+            "mcp.balances",
+            extra={
+                "event": "mcp.balances",
+                "outcome": "failed",
+                "error_class": type(exc).__name__,
+            },
+        )
+        return [], "balances_unavailable: Schwab did not return balances. Try again later."
+    if not balances:
+        return [], "no_accounts: Schwab returned no accounts."
+    return balances, None
+
+
+def get_cash(db: Session) -> CashResponse:
+    notes = [
+        "Cash balances include the cash securing puts. Free cash is the balance less that cash.",
+        "Every short put is treated as fully cash-secured, even in a margin account.",
+    ]
+    secured, expired = 0.0, 0
+    for position in journal.get_positions(db, status="open"):
+        for trade in position["trades"]:
+            if trade["trade_type"] != "sell_put" or trade["closed_at"]:
+                continue
+            if compute_dte(trade["expiration"]) < 0:
+                expired += 1
+            else:
+                secured += trade["strike"] * OPTION_MULTIPLIER * trade["quantity"]
+    if expired:
+        notes.append(f"Left out {expired} expired put(s) still open in the journal.")
+    secured = round(secured, 2)
+
+    balances, unavailable = _live_balances(db)
+    balances_as_of = _now()
+    source = f"{JOURNAL}; balances: Schwab, read live"
+    schwab_connection = _schwab_connection_summary(db)
+    if unavailable:
+        return CashResponse(
+            as_of=_now(),
+            source=source,
+            notes=notes,
+            accounts=[],
+            total_cash_securing_puts=secured,
+            null_reasons=dict.fromkeys(
+                ("balances_as_of", "total_cash_balance", "total_free_cash"), unavailable
+            ),
+            schwab_connection=schwab_connection,
+        )
+
+    not_tracked = "not_tracked: the journal does not record which account a put is in."
+    accounts = []
+    for number, account in enumerate(balances, start=1):
+        reasons = {"cash_securing_puts": not_tracked, "free_cash": not_tracked}
+        if account.cash is None:
+            reasons["cash_balance"] = "missing: Schwab did not report cash for this account."
+        if account.account_type is None:
+            reasons["account_type"] = "missing: Schwab did not report an account type."
+        accounts.append(
+            CashAccountItem(
+                account=f"Account {number}",
+                account_type=account.account_type,
+                cash_balance=account.cash,
+                null_reasons=reasons,
+            )
+        )
+
+    if any(account.cash is None for account in balances):
+        reason = "missing: at least one account has no cash balance."
+        totals: dict = {
+            "null_reasons": {"total_cash_balance": reason, "total_free_cash": reason}
+        }
+    else:
+        total = round(sum(account.cash for account in balances), 2)
+        totals = {"total_cash_balance": total, "total_free_cash": round(total - secured, 2)}
+    return CashResponse(
+        as_of=_now(),
+        source=source,
+        notes=notes,
+        balances_as_of=balances_as_of,
+        accounts=accounts,
+        total_cash_securing_puts=secured,
+        schwab_connection=schwab_connection,
+        **totals,
+    )
+
+
+# --- get_trade_history ---
+
+
+_STOCK_TYPES = ("buy_stock", "sell_stock")
+_ASSIGNED = ("assignment", "called_away")
+_CLOSING_TYPES = ("buy_put_close", "buy_call_close", "expired", "sell_stock")
+
+
+def _trade_status(trade: Trade) -> TradeStatus:
+    if trade.trade_type in _ASSIGNED or trade.close_reason in ("assigned", "called_away"):
+        return "assigned"
+    if trade.close_reason == "rolled":
+        return "rolled"
+    if trade.closed_at or trade.trade_type in _CLOSING_TYPES:
+        return "closed"
+    return "opened"
+
+
+def _trade_item(trade: Trade, ticker: str) -> TradeItem:
+    reasons: dict[str, str] = {}
+    is_stock = trade.trade_type in _STOCK_TYPES
+    if is_stock:
+        for name in ("strike", "expiration", "premium_per_share"):
+            reasons[name] = "not_applicable: this is a stock trade."
+        if trade.unit_amount is None:
+            reasons["share_price"] = "missing: the journal has no price for this trade."
+    else:
+        reasons["share_price"] = "not_applicable: this is an option trade."
+    if not trade.closed_at:
+        reasons["closed_at"] = "not_recorded: the journal has no close date for this row."
+    if not trade.close_reason:
+        reasons["close_reason"] = "not_recorded: the journal has no close reason for this row."
+    return TradeItem(
+        ticker=ticker,
+        trade_type=trade.trade_type,
+        status=_trade_status(trade),
+        strike=None if is_stock else trade.strike,
+        expiration=None if is_stock else trade.expiration,
+        quantity=trade.quantity,
+        premium_per_share=None if is_stock else trade.premium,
+        share_price=trade.unit_amount if is_stock else None,
+        fees=trade.fees,
+        opened_at=trade.opened_at,
+        closed_at=trade.closed_at or None,
+        close_reason=trade.close_reason or None,
+        null_reasons=reasons,
+    )
+
+
+def get_trade_history(
+    db: Session,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    status: Optional[TradeStatus] = None,
+) -> TradeHistoryResponse:
+    if start_date and end_date and start_date > end_date:
+        raise InvalidInputError("start_date must not be after end_date.")
+
+    def in_range(column):
+        day = func.substr(column, 1, 10)
+        bounds = [column.is_not(None)]
+        if start_date:
+            bounds.append(day >= start_date.isoformat())
+        if end_date:
+            bounds.append(day <= end_date.isoformat())
+        return and_(*bounds)
+
+    rows = (
+        db.query(Trade, Position.ticker)
+        .join(Position, Trade.position_id == Position.id)
+        .filter(
+            Trade.trade_type != "dividend",
+            or_(in_range(Trade.opened_at), in_range(Trade.closed_at)),
+        )
+        .order_by(Trade.opened_at.desc(), Trade.id)
+        .all()
+    )
+    matching = [
+        (trade, ticker) for trade, ticker in rows if status in (None, _trade_status(trade))
+    ]
+    reasons = {}
+    if start_date is None:
+        reasons["start_date"] = "not_requested: no start date was given."
+    if end_date is None:
+        reasons["end_date"] = "not_requested: no end date was given."
+    return TradeHistoryResponse(
+        as_of=_now(),
+        source=JOURNAL,
+        notes=[
+            "A trade is included when it was opened or closed inside the date range. "
+            "Dividends are left out.",
+            "A roll shows as rolled only when the journal records it that way. Otherwise it "
+            "appears as a close and a new open.",
+        ],
+        start_date=start_date.isoformat() if start_date else None,
+        end_date=end_date.isoformat() if end_date else None,
+        total_matching=len(matching),
+        truncated=len(matching) > MAX_TRADES,
+        trades=[_trade_item(trade, ticker) for trade, ticker in matching[:MAX_TRADES]],
+        null_reasons=reasons,
+    )
+
+
+# --- scan_option_chain ---
+
+# The scan request's name for each saved rule it applies, in ``get_rules`` terms.
+_SCAN_RULES = {
+    "entry.dte_range.min": "min_dte",
+    "entry.dte_range.max": "max_dte",
+    "entry.min_monthly_return_pct": "min_return_pct",
+    "entry.earnings_buffer_days": "exclude_earnings_dte",
+    "universe.min_open_interest": "min_open_interest",
+    "universe.max_bid_ask_spread_pct": "max_bid_ask_spread_pct",
+}
+_COVERED_CALL_RULES = {
+    "entry.delta_range_cc.min": "min_delta",
+    "entry.delta_range_cc.max": "max_delta",
+    "entry.min_call_distance_pct": "min_call_distance_pct",
+    "entry.min_call_distance_from_cost_basis_pct": "min_call_distance_from_cost_basis_pct",
+}
+_CASH_SECURED_PUT_RULES = {
+    "entry.delta_range_csp.min": "min_delta",
+    "entry.delta_range_csp.max": "max_delta",
+}
+# Checks that are part of the scan itself, with no saved setting.
+_BUILT_IN_SCAN_CHECKS = [
+    "watchlist: only tickers on the Regress watchlist are scanned.",
+    "itm_put: a put strike above the stock price is rejected.",
+    "zero_bid: a contract nobody is bidding on is rejected.",
+]
+_NOT_ENFORCED = {
+    "universe.min_iv_rank": (
+        "Not applied: Regress has no source for IV rank, so no strike is rejected for it."
+    )
+}
+# ``fails_10pct_rule`` dates from when the rule was always 10%. It is a saved setting now.
+_REJECTION_NAMES = {"fails_10pct_rule": "below_min_call_distance"}
+
+_NO_EARNINGS_DATE = {
+    "none_scheduled": "none_scheduled: Alpha Vantage lists no earnings date in the next 3 months.",
+    "no_api_key": (
+        "no_api_key: no Alpha Vantage key is set in Regress, so strikes near earnings were "
+        "not filtered out."
+    ),
+    "unavailable": (
+        "earnings_unavailable: Alpha Vantage did not return a date, possibly because its daily "
+        "limit was reached. Strikes near earnings were not filtered out."
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ScanFilters:
+    """Caller overrides. ``None`` means use the saved rule."""
+
+    min_dte: Optional[int] = None
+    max_dte: Optional[int] = None
+    min_delta: Optional[float] = None
+    max_delta: Optional[float] = None
+    min_return_pct: Optional[float] = None
+    min_open_interest: Optional[int] = None
+    max_bid_ask_spread_pct: Optional[float] = None
+
+
+def _clean_tickers(tickers: list[str]) -> list[str]:
+    cleaned = list(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
+    if not cleaned:
+        raise InvalidInputError("Give at least one ticker.")
+    if len(cleaned) > MAX_SCAN_TICKERS:
+        raise InvalidInputError(f"Scan at most {MAX_SCAN_TICKERS} tickers at a time.")
+    if not all(_TICKER_RE.fullmatch(ticker) for ticker in cleaned):
+        raise InvalidInputError("One of the tickers is not valid.")
+    return cleaned
+
+
+def _not_scanned(ticker: str, reason: str) -> ScanTickerResult:
+    return ScanTickerResult(
+        ticker=ticker,
+        status="not_scanned",
+        null_reasons={
+            **_null_price("current_price", reason),
+            "scanned_at": reason,
+            "next_earnings_date": reason,
+            "cost_basis_per_share": reason,
+        },
+    )
+
+
+def _basis_per_share(positions: list[dict], ticker: str) -> float | None:
+    """Broker basis per share, the same figure the app's own covered-call links use."""
+    held = [p for p in positions if p["ticker"] == ticker and p["shares"] > 0]
+    shares = sum(p["shares"] for p in held)
+    return round(sum(p["broker_cost_basis"] for p in held) / shares, 4) if shares else None
+
+
+def _candidate(strike) -> ScanCandidate:
+    reasons: dict[str, str] = {}
+    if strike.delta is None:
+        reasons["delta"] = "missing: no delta is available, so the delta filter was not applied."
+        reasons["delta_source"] = reasons["delta"]
+    if strike.breakeven is None:
+        reasons["breakeven"] = "not_applicable: only reported for cash-secured puts."
+    if strike.mid <= 0:
+        reasons["spread_percent"] = "missing: there is no mid price to measure against."
+    return ScanCandidate(
+        rank=strike.rank,
+        strike=strike.strike,
+        expiration=strike.expiration,
+        days_to_expiration=strike.dte,
+        bid=strike.bid,
+        ask=strike.ask,
+        mid=strike.mid,
+        spread_percent=(
+            round((strike.ask - strike.bid) / strike.mid * 100, 2) if strike.mid > 0 else None
+        ),
+        delta=strike.delta,
+        delta_source=None if strike.delta is None else strike.greeks_source,
+        open_interest=strike.open_interest,
+        volume=strike.volume,
+        premium_per_contract=strike.premium_per_contract,
+        return_percent=strike.return_on_capital_pct,
+        monthly_return_percent=strike.monthly_return_pct,
+        annualized_return_percent=strike.annualized_return_pct,
+        distance_from_price_percent=strike.distance_from_price_pct,
+        breakeven=strike.breakeven,
+        null_reasons=reasons,
+    )
+
+
+def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
+    # Not saved, because the connector never writes to the database.
+    earnings = lookup_next_earnings_date(request.ticker, save=False)
+    scanner = OptionScanner(client=client, earnings_lookup=lambda _ticker: earnings.date)
+    try:
+        result = scanner.scan(request)
+    except Exception as exc:  # noqa: BLE001 — one bad ticker must not fail the rest.
+        logger.warning(
+            "mcp.scan_ticker",
+            extra={
+                "event": "mcp.scan_ticker",
+                "outcome": "failed",
+                "error_class": type(exc).__name__,
+            },
+        )
+        return _not_scanned(
+            request.ticker, "scan_failed: no option chain could be loaded for these dates."
+        )
+    price = _price_fields(
+        "current_price",
+        result["current_price"],
+        result["quote_time_ms"],
+        "quote_unavailable: Schwab returned no price.",
+    )
+    reasons = price["null_reasons"]
+    if earnings.date is None:
+        reasons["next_earnings_date"] = _NO_EARNINGS_DATE[earnings.status]
+    if request.cost_basis is None:
+        reasons["cost_basis_per_share"] = "not_applicable: only used for covered calls."
+    return ScanTickerResult(
+        ticker=request.ticker,
+        status="scanned",
+        scanned_at=result["scan_time"],
+        next_earnings_date=earnings.date,
+        cost_basis_per_share=request.cost_basis,
+        candidates=[_candidate(strike) for strike in result["recommendations"]],
+        rejection_counts=Counter(
+            _REJECTION_NAMES.get(name, name)
+            for rejected in result["rejected"]
+            for name in (reason.split(":")[0] for reason in rejected.rejection_reasons)
+        ),
+        **price,
+    )
+
+
+def scan_option_chain(
+    db: Session, tickers: list[str], strategy: Strategy, filters: ScanFilters
+) -> ScanResponse:
+    symbols = _clean_tickers(tickers)
+    rules = load_rules_config(db)
+    watchlist = list_watchlist(db)
+    client, feed_reason = get_readonly_client(db)
+    positions = journal.get_positions(db, status="open") if strategy == "covered_call" else []
+
+    def build_request(ticker: str, cost_basis: float | None) -> OptionScanRequest:
+        request = OptionScanRequest(
+            ticker=ticker,
+            strategy=strategy,
+            cost_basis=cost_basis,
+            # The scanner insists on a figure but only uses it to size a trade,
+            # and sizes are not part of this response.
+            capital_available=1.0,
+            **vars(filters),
+        )
+        _resolve_scan_rules(request, rules)
+        return request
+
+    template = build_request(symbols[0], None)
+    if template.min_dte > template.max_dte or template.min_delta > template.max_delta:
+        raise InvalidInputError(
+            "A minimum is above its maximum. Any limit you leave out comes from your saved rules."
+        )
+
+    results: dict[str, ScanTickerResult] = {}
+    requests: list[OptionScanRequest] = []
+    for ticker in symbols:
+        gate = evaluate_watchlist_gate(ticker, watchlist)
+        basis = _basis_per_share(positions, ticker)
+        if not gate.allowed:
+            results[ticker] = _not_scanned(ticker, f"not_on_watchlist: {gate.reason}")
+        elif feed_reason:
+            results[ticker] = _not_scanned(ticker, feed_reason)
+        elif strategy == "covered_call" and not basis:
+            results[ticker] = _not_scanned(
+                ticker, "no_cost_basis: the journal shows no shares with a cost basis."
+            )
+        else:
+            requests.append(build_request(ticker, basis))
+
+    if requests:
+        with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
+            for result in pool.map(lambda request: _scan_one(client, request), requests):
+                results[result.ticker] = result
+
+    names = _SCAN_RULES | (
+        _COVERED_CALL_RULES if strategy == "covered_call" else _CASH_SECURED_PUT_RULES
+    )
+    return ScanResponse(
+        as_of=_now(),
+        source=f"{market_source()}; rules, watchlist and cost basis: Regress",
+        notes=["Only tickers on your Regress watchlist are scanned."],
+        strategy=strategy,
+        filters={rule: getattr(template, name) for rule, name in names.items()},
+        rules_not_applied=_NOT_ENFORCED,
+        results=[results[ticker] for ticker in symbols],
+    )
+
+
+# --- get_rules ---
+
+
+def get_rules(db: Session) -> RulesResponse:
+    rules = load_rules_config(db)
+    # This rule can hold a masked account number, which never leaves the app.
+    account_hidden = rules.position.sizing_cap_account not in (None, "", "sum")
+    if account_hidden:
+        position = rules.position.model_copy(update={"sizing_cap_account": None})
+        rules = rules.model_copy(update={"position": position})
+    reasons = {
+        f"rules.{group}.{name}": "not_set: this limit is turned off."
+        for group, fields in rules.model_dump().items()
+        if isinstance(fields, dict)
+        for name, value in fields.items()
+        if value is None
+    }
+    if "rules.position.sizing_cap_account" in reasons:
+        reasons["rules.position.sizing_cap_account"] = (
+            "hidden: one specific account is selected, and account numbers are never returned."
+            if account_hidden
+            else "not_set: the first Schwab account is used."
+        )
+    return RulesResponse(
+        as_of=_now(),
+        source="Regress trading rules (saved settings, with defaults for anything unset)",
+        rules=rules,
+        rules_not_applied=_NOT_ENFORCED,
+        built_in_scan_checks=_BUILT_IN_SCAN_CHECKS,
+        null_reasons=reasons,
+    )
+
+
+# --- Watchlist tools ---
+
+
+def _watchlist_response(db: Session) -> WatchlistResponse:
+    rows = (
+        db.query(WatchlistTicker)
+        .order_by(WatchlistTicker.added_at, WatchlistTicker.ticker)
+        .all()
+    )
+    tickers = [WatchlistItem(ticker=row.ticker, added_at=row.added_at) for row in rows]
+    return WatchlistResponse(
+        as_of=_now(),
+        source=WATCHLIST_SOURCE,
+        count=len(tickers),
+        max_tickers=MAX_WATCHLIST_TICKERS,
+        tickers=tickers,
+    )
+
+
+def get_watchlist(db: Session) -> WatchlistResponse:
+    return _watchlist_response(db)
+
+
+def _clean_watchlist_ticker(raw: str) -> str:
+    ticker = normalize_ticker(raw)
+    if not ticker:
+        raise InvalidInputError("Give a ticker.")
+    if not _TICKER_RE.fullmatch(ticker):
+        raise InvalidInputError(f"{ticker} is not a valid ticker symbol.")
+    return ticker
+
+
+def _validate_optionable(db: Session, ticker: str) -> None:
+    """Confirm Schwab lists an option chain for ``ticker``. Raises on refusal."""
+    client, reason = get_readonly_client(db)
+    if client is None:
+        raise InvalidInputError(
+            reason
+            or "schwab_unavailable: Schwab market data is not available. "
+            "Reconnect Schwab in Regress settings and try again."
+        )
+    if not isinstance(client, ReadOnlySchwabClient):
+        # QA stub feed. It has no universe of optionable symbols, so do not
+        # second-guess the caller: any syntactically valid ticker is accepted.
+        return
+    try:
+        chain = client.get_option_chain(ticker, contract_type="ALL")
+    except SchwabClientError:
+        raise InvalidInputError(
+            f"{ticker} is not a tradable optionable symbol on Schwab."
+        ) from None
+    except Exception as exc:  # noqa: BLE001 — a transient failure is not a refusal.
+        logger.warning(
+            "mcp.watchlist_validate",
+            extra={
+                "event": "mcp.watchlist_validate",
+                "outcome": "failed",
+                "error_class": type(exc).__name__,
+            },
+        )
+        raise InvalidInputError(
+            "Could not validate the ticker with Schwab right now. Try again later."
+        ) from None
+    if not (chain.get("callExpDateMap") or chain.get("putExpDateMap")):
+        raise InvalidInputError(
+            f"{ticker} has no option chain on Schwab, so it is not optionable."
+        )
+
+
+def add_to_watchlist(db: Session, raw_ticker: str) -> WatchlistResponse:
+    """Normalize, validate, and add ``raw_ticker`` to the watchlist.
+
+    Reuses the same persistence path as the web UI (:func:`add_ticker`) so
+    the watchlist row the MCP tool writes is identical to one the UI writes.
+    """
+    ticker = _clean_watchlist_ticker(raw_ticker)
+    current = list_watchlist(db)
+    if ticker in current:
+        raise InvalidInputError(f"{ticker} is already on the watchlist.")
+    if len(current) >= MAX_WATCHLIST_TICKERS:
+        raise InvalidInputError(
+            f"The watchlist already has {MAX_WATCHLIST_TICKERS} tickers, "
+            "which is the scan cap. Remove one first."
+        )
+    _validate_optionable(db, ticker)
+    add_ticker(db, ticker)
+    return _watchlist_response(db)
+
+
+def remove_from_watchlist(db: Session, raw_ticker: str) -> WatchlistResponse:
+    """Normalize and remove ``raw_ticker`` from the watchlist.
+
+    Reuses the same persistence path as the web UI (:func:`remove_ticker`).
+    Only the ``watchlist`` row is touched; positions, trades and journal
+    entries for that ticker are never read or changed.
+    """
+    ticker = _clean_watchlist_ticker(raw_ticker)
+    if ticker not in list_watchlist(db):
+        raise InvalidInputError(f"{ticker} is not on the watchlist.")
+    remove_ticker(db, ticker)
+    return _watchlist_response(db)
+
+
+# --- set_rules ---
+
+# The five nested-group names set_rules accepts as the first segment of any
+# dotted path. ``schema_version`` is deliberately excluded — it is restamped on
+# save, never set by a caller.
+_RULE_GROUPS = ("universe", "entry", "position", "risk", "management")
+
+# Rule paths whose value may be set to null to turn the limit off. Mirrors the
+# Optional fields on the five group models in services/rules_config.py.
+_NULLABLE_RULE_PATHS = frozenset(
+    {
+        "universe.min_iv_percentile",
+        "position.sizing_cap_account",
+        "position.max_open_positions",
+        "risk.hard_max_loss_pct",
+        "risk.max_consecutive_rolls",
+    }
+)
+
+
+def _validate_updates_shape(updates: dict) -> None:
+    """Pre-validate caller input before any merge.
+
+    Rejects an empty payload, non-string keys, unknown top-level groups and
+    null values on required fields, so clear field-level errors are reported
+    before Pydantic sees the merged document.
+    """
+    if not isinstance(updates, dict) or not updates:
+        raise InvalidInputError("Give at least one rule path to update.")
+    errors: list[str] = []
+    seen: set[str] = set()
+    for raw_path, value in updates.items():
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            errors.append("Every update key must be a non-empty dotted rule path.")
+            continue
+        path = raw_path.strip()
+        if path in seen:
+            errors.append(f"{path}: this path appears more than once.")
+            continue
+        seen.add(path)
+        parts = path.split(".")
+        if len(parts) < 2 or any(not part for part in parts):
+            errors.append(f"{path}: not a dotted rule path (e.g. 'entry.min_monthly_return_pct').")
+            continue
+        if parts[0] not in _RULE_GROUPS:
+            errors.append(
+                f"{path}: unknown rule group '{parts[0]}'. "
+                f"Use one of: {', '.join(_RULE_GROUPS)}."
+            )
+            continue
+        if value is None and path not in _NULLABLE_RULE_PATHS:
+            errors.append(
+                f"{path}: this rule is required and cannot be set to null. "
+                "Only optional limits can be turned off."
+            )
+    if errors:
+        raise InvalidInputError("Invalid update: " + " ".join(errors))
+
+
+def _apply_update(merged: dict, path: str, value) -> None:
+    """Set the leaf at ``path`` to ``value``, creating empty dicts as needed.
+
+    The walk fails fast when a mid-path segment holds a non-dict value — that
+    means the caller named a leaf as if it were a group, and we want the
+    Pydantic validator (not a KeyError) to surface the mistake.
+    """
+    parts = path.split(".")
+    node = merged
+    for part in parts[:-1]:
+        existing = node.get(part)
+        if not isinstance(existing, dict):
+            # Replace with an empty dict so Pydantic can reject the shape with
+            # a clear field-level error on the group model.
+            node[part] = {}
+        node = node[part]
+    node[parts[-1]] = value
+
+
+def _format_validation_errors(exc: ValidationError) -> str:
+    """Turn a Pydantic ValidationError into one sentence per bad field.
+
+    The field path mirrors the dotted-path convention so a caller can map the
+    message straight back to the key they sent. Values are omitted — error
+    messages describe the constraint only, not what was sent.
+    """
+    pieces = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ()) if part != "schema_version")
+        message = err.get("msg", "invalid value")
+        pieces.append(f"{loc or 'rules'}: {message}")
+    return "Invalid rule values. " + " ".join(pieces)
+
+
+def _diff_rules(old: dict, new: dict, prefix: str = "") -> list[RuleChange]:
+    """Return a flat list of leaf-level changes between two rule dumps.
+
+    The two inputs have the same shape (both come from ``RulesConfig.model_dump``),
+    so a one-sided walk is enough. ``schema_version`` is deliberately excluded
+    from the diff; it is a bookkeeping field, not a rule.
+    """
+    changes: list[RuleChange] = []
+    for key in sorted(set(old) | set(new)):
+        if prefix == "" and key == "schema_version":
+            continue
+        path = f"{prefix}.{key}" if prefix else key
+        left = old.get(key)
+        right = new.get(key)
+        if isinstance(left, dict) and isinstance(right, dict):
+            changes.extend(_diff_rules(left, right, path))
+        elif left != right:
+            changes.append(RuleChange(path=path, old_value=left, new_value=right))
+    return changes
+
+
+def set_rules(
+    db: Session,
+    updates: dict,
+    dry_run: bool = False,
+) -> SetRulesResponse:
+    """Apply a partial update to the saved trading rules.
+
+    Reuses the exact same validation (``RulesConfig`` Pydantic model) and
+    persistence (``app_settings[rules_config]`` JSON row) path as the web
+    Settings page's ``PUT /api/settings/rules`` endpoint, so this tool cannot
+    save anything the UI would reject.
+    """
+    _validate_updates_shape(updates)
+
+    current = load_rules_config(db)
+    current_dump = current.model_dump()
+    merged = current.model_dump()
+    for path, value in updates.items():
+        _apply_update(merged, path.strip(), value)
+    # The schema version is bookkeeping, never a caller input — restamp it so
+    # a stale value cannot be persisted.
+    merged["schema_version"] = RULES_CONFIG_SCHEMA_VERSION
+
+    try:
+        validated = RulesConfig(**merged)
+    except ValidationError as exc:
+        raise InvalidInputError(_format_validation_errors(exc)) from None
+
+    new_dump = validated.model_dump()
+    changes = _diff_rules(current_dump, new_dump)
+
+    saved = False
+    if changes and not dry_run:
+        payload = validated.model_dump_json()
+        row = (
+            db.query(AppSetting).filter(AppSetting.key == RULES_CONFIG_KEY).first()
+        )
+        if row:
+            row.value = payload
+        else:
+            db.add(AppSetting(key=RULES_CONFIG_KEY, value=payload))
+        db.commit()
+        saved = True
+        logger.info(
+            "mcp.rules_updated",
+            extra={
+                "event": "mcp.rules_updated",
+                "tool": "set_rules",
+                "changed_paths": sorted(change.path for change in changes),
+            },
+        )
+
+    # The rules response is masked for sizing_cap_account the same way get_rules
+    # masks it, so the caller never sees a stored account number back.
+    display_rules = validated
+    account_hidden = (
+        validated.position.sizing_cap_account not in (None, "", "sum")
+    )
+    if account_hidden:
+        display_rules = validated.model_copy(
+            update={
+                "position": validated.position.model_copy(
+                    update={"sizing_cap_account": None}
+                )
+            }
+        )
+    reasons = {
+        f"rules.{group}.{name}": "not_set: this limit is turned off."
+        for group, fields in display_rules.model_dump().items()
+        if isinstance(fields, dict)
+        for name, value in fields.items()
+        if value is None
+    }
+    if "rules.position.sizing_cap_account" in reasons:
+        reasons["rules.position.sizing_cap_account"] = (
+            "hidden: one specific account is selected, and account numbers are never returned."
+            if account_hidden
+            else "not_set: the first Schwab account is used."
+        )
+
+    notes = []
+    if dry_run:
+        notes.append("dry_run: validated the change but saved nothing.")
+    if not changes:
+        notes.append(
+            "no_change: every value in updates matched the current rules, so nothing was saved."
+        )
+
+    return SetRulesResponse(
+        as_of=_now(),
+        source="Regress trading rules (saved settings)",
+        notes=notes,
+        dry_run=dry_run,
+        saved=saved,
+        changes=changes,
+        rules=display_rules,
+        null_reasons=reasons,
+    )

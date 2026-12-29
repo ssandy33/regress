@@ -1,7 +1,7 @@
 fastapi==0.115.6
 python-multipart==0.0.31
 uvicorn[standard]==0.34.0
-pydantic==2.10.4
+pydantic==2.11.10
 pydantic-settings==2.7.1
 sqlalchemy==2.0.36
 fredapi==0.5.2
@@ -20,6 +20,11 @@ pytest-cov==6.0.0
 schemathesis>=4.0,<5
 scipy==1.14.1
 PyJWT==2.15.0
-cryptography==48.0.1
+cryptography==50.0.0
 PyYAML==6.0.2
 yfinance==0.2.50
+# NYSE holidays and early closes, for judging how old a quote is.
+exchange_calendars==4.5.6
+# Official MCP SDK: streamable-HTTP transport for /mcp (#480). 2.x needs Starlette 1.x,
+# which fastapi==0.115.6 does not allow.
+mcp==1.30.0

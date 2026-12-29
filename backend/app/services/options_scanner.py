@@ -1,7 +1,7 @@
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
-from typing import Optional
+from typing import Callable, Optional
 
 from app.models.schemas import (
     MarketContext,
@@ -13,14 +13,16 @@ from app.models.schemas import (
 from app.services.schwab_client import SchwabClient, SchwabClientError
 from app.services.schwab_auth import SchwabAuthError
 from app.services.alpha_vantage_client import get_next_earnings_date
+from app.services.entry_compliance import to_monthly_return_pct
 from app.services.greeks import calculate_greeks
 from app.services.covered_call_rule import (
     fails_10pct_raw,
     meets_call_distance,
     required_call_strike,
 )
+from app.services.quote_freshness import read_quote_time_ms
 from app.services.rejection_messages import HumanizeContext, humanize_reasons
-from app.services.rules_config import DEFAULT_RULES_CONFIG
+from app.services.rules_config import DEFAULT_RULES_CONFIG, PositionRules
 from app.utils.parsing import to_float, to_int
 
 logger = logging.getLogger(__name__)
@@ -93,10 +95,49 @@ class OptionScannerError(Exception):
     pass
 
 
-class OptionScanner:
-    """Scans option chains for wheel strategy opportunities (CC and CSP)."""
+@dataclass(frozen=True)
+class PortfolioContext:
+    """Account figures that let a scan enforce the position rules (issue #506).
 
-    def scan(self, request: OptionScanRequest) -> dict:
+    ``equity`` is the account's total value in dollars and ``ticker_exposure``
+    is what is already committed to the scanned ticker (shares plus open put
+    collateral). ``rules`` carries the caps; pass the trader's saved
+    ``rules_config.position`` to use their values instead of the defaults.
+    """
+
+    equity: float
+    ticker_exposure: float = 0.0
+    rules: PositionRules = field(default_factory=PositionRules)
+
+    def __post_init__(self) -> None:
+        if not self.equity > 0:
+            raise ValueError("equity must be > 0")
+        if not self.ticker_exposure >= 0:
+            raise ValueError("ticker_exposure must be >= 0")
+
+
+class OptionScanner:
+    """Scans option chains for wheel strategy opportunities (CC and CSP).
+
+    ``client`` and ``earnings_lookup`` let a read-only caller (the MCP tools,
+    issue #480) supply versions that never write to the database. Left unset,
+    the scanner uses the normal Schwab client and Alpha Vantage lookup.
+    """
+
+    def __init__(
+        self,
+        client: Optional[SchwabClient] = None,
+        earnings_lookup: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> None:
+        self._client = client
+        self._earnings_lookup = earnings_lookup
+
+    def scan(
+        self,
+        request: OptionScanRequest,
+        *,
+        portfolio: Optional[PortfolioContext] = None,
+    ) -> dict:
         """Main entry point: fetch Schwab chain, filter strikes, rank, return.
 
         Rule fields on ``request`` are normally resolved from the persisted
@@ -104,6 +145,9 @@ class OptionScanner:
         ``None`` here — a direct caller that skipped the router — is filled
         defensively from the catalog defaults so ``scan`` never crashes on an
         unresolved rule.
+
+        ``portfolio`` turns on the ticker-concentration and sizing-cap checks.
+        Without it those two rules cannot be evaluated and are skipped.
         """
         self._validate_request(request)
         self._resolve_rule_defaults(request)
@@ -114,7 +158,7 @@ class OptionScanner:
 
         contract_type = "CALL" if request.strategy == "covered_call" else "PUT"
 
-        client = SchwabClient()
+        client = self._client or SchwabClient()
         try:
             chain_data = client.get_option_chain(
                 request.ticker,
@@ -137,15 +181,20 @@ class OptionScanner:
         # Extract underlying price from chain response
         underlying = chain_data.get("underlying", {})
         current_price = underlying.get("last", 0) or underlying.get("close", 0)
+        # The underlying's quote time does not describe a prior close.
+        quote_time_ms = read_quote_time_ms(underlying) if underlying.get("last") else None
         if not current_price or current_price <= 0:
-            current_price = self._get_current_price_fallback(client, request.ticker)
+            current_price, quote_time_ms = self._get_current_price_fallback(
+                client, request.ticker
+            )
 
         fifty_two_week_high = underlying.get("fiftyTwoWeekHigh")
         fifty_two_week_low = underlying.get("fiftyTwoWeekLow")
         daily_volume = underlying.get("totalVolume")
 
         # Earnings date from Alpha Vantage (Schwab chains don't include this)
-        earnings_date = get_next_earnings_date(request.ticker)
+        lookup = self._earnings_lookup or get_next_earnings_date
+        earnings_date = lookup(request.ticker)
 
         # Market context: VIX from Schwab, 52-week data from underlying quote
         vix = self._get_vix(client)
@@ -167,6 +216,7 @@ class OptionScanner:
             return {
                 "ticker": request.ticker,
                 "current_price": current_price,
+                "quote_time_ms": quote_time_ms,
                 "strategy": request.strategy,
                 "scan_time": datetime.now(timezone.utc).isoformat(),
                 "earnings_date": earnings_date,
@@ -262,6 +312,9 @@ class OptionScanner:
                 # IV rank is a per-scan gate; it applies uniformly to every
                 # strike. Inert today (no IV-rank data source — see above).
                 reasons = reasons + iv_rank_reasons
+                reasons = reasons + self._check_position_limits(
+                    request, strike, portfolio
+                )
 
                 if reasons:
                     rejected.append(RejectedStrike(
@@ -276,9 +329,9 @@ class OptionScanner:
                     request, strike, current_price, mid, dte,
                 )
 
-                if metrics["return_on_capital_pct"] < request.min_return_pct:
+                if metrics["monthly_return_pct"] < request.min_return_pct:
                     return_below_reasons = [
-                        f"return_below_target: {metrics['return_on_capital_pct']:.2f}% < {request.min_return_pct}%"
+                        f"return_below_target: {metrics['monthly_return_pct']:.2f}% < {request.min_return_pct}%"
                     ]
                     rejected.append(RejectedStrike(
                         strike=strike,
@@ -307,7 +360,7 @@ class OptionScanner:
                         delta is not None and request.min_delta <= abs(delta) <= request.max_delta
                     ),
                     passes_earnings_check=True,
-                    passes_return_target=metrics["return_on_capital_pct"] >= request.min_return_pct,
+                    passes_return_target=metrics["monthly_return_pct"] >= request.min_return_pct,
                 )
 
                 candidates.append(StrikeRecommendation(
@@ -328,6 +381,7 @@ class OptionScanner:
                     premium_per_contract=metrics["premium_per_contract"],
                     total_premium=metrics["total_premium"],
                     return_on_capital_pct=metrics["return_on_capital_pct"],
+                    monthly_return_pct=metrics["monthly_return_pct"],
                     annualized_return_pct=metrics["annualized_return_pct"],
                     distance_from_price_pct=metrics["distance_from_price_pct"],
                     distance_from_basis_pct=metrics.get("distance_from_basis_pct"),
@@ -344,6 +398,7 @@ class OptionScanner:
         return {
             "ticker": request.ticker,
             "current_price": current_price,
+            "quote_time_ms": quote_time_ms,
             "strategy": request.strategy,
             "scan_time": datetime.now(timezone.utc).isoformat(),
             "earnings_date": earnings_date,
@@ -437,13 +492,16 @@ class OptionScanner:
 
     # ---- Data fetching ----
 
-    def _get_current_price_fallback(self, client: SchwabClient, symbol: str) -> float:
+    def _get_current_price_fallback(
+        self, client: SchwabClient, symbol: str
+    ) -> tuple[float, Optional[int]]:
+        """Return the last price and its quote time (epoch millis)."""
         last_error = None
         try:
             quote = client.get_quote(symbol)
             price = quote.get("lastPrice")
             if price and price > 0:
-                return float(price)
+                return float(price), read_quote_time_ms(quote)
             logger.warning("Quote for '%s' returned invalid price: %s", symbol, price)
         except (SchwabClientError, SchwabAuthError) as e:
             last_error = e
@@ -592,6 +650,43 @@ class OptionScanner:
             return [f"iv_rank_below_floor: {iv_rank:.1f} < {req.min_iv_rank}"]
         return []
 
+    def _check_position_limits(
+        self,
+        req: OptionScanRequest,
+        strike: float,
+        portfolio: Optional[PortfolioContext],
+    ) -> list[str]:
+        """Return reasons when one more put would breach a position cap.
+
+        Measured on a single contract's collateral (``strike * 100``), so a
+        strike is rejected only when not even one contract fits. Covered calls
+        are exempt: they are written on shares already held and commit no new
+        capital to the ticker.
+        """
+        if portfolio is None or req.strategy != "cash_secured_put":
+            return []
+
+        reasons = []
+        collateral = strike * 100
+
+        concentration_pct = (
+            (portfolio.ticker_exposure + collateral) / portfolio.equity * 100
+        )
+        max_concentration_pct = portfolio.rules.max_ticker_concentration_pct
+        if concentration_pct > max_concentration_pct:
+            reasons.append(
+                f"exceeds_ticker_concentration: {concentration_pct:.2f}% > "
+                f"{max_concentration_pct}%"
+            )
+
+        size_pct = collateral / portfolio.equity * 100
+        if size_pct > portfolio.rules.sizing_cap_pct:
+            reasons.append(
+                f"exceeds_sizing_cap: {size_pct:.2f}% > "
+                f"{portfolio.rules.sizing_cap_pct}%"
+            )
+        return reasons
+
     def _passes_10pct_rule(self, req: OptionScanRequest, strike: float) -> bool:
         if req.strategy != "covered_call" or not req.cost_basis:
             return True
@@ -623,6 +718,7 @@ class OptionScanner:
                 "premium_per_contract": round(premium_per_contract, 2),
                 "total_premium": round(total_premium, 2),
                 "return_on_capital_pct": round(return_on_capital, 4),
+                "monthly_return_pct": round(to_monthly_return_pct(return_on_capital, dte), 4),
                 "annualized_return_pct": round(annualized, 2),
                 "distance_from_price_pct": round(distance_price, 2),
                 "distance_from_basis_pct": round(distance_basis, 2),
@@ -645,6 +741,7 @@ class OptionScanner:
                 "premium_per_contract": round(premium_per_contract, 2),
                 "total_premium": round(total_premium, 2),
                 "return_on_capital_pct": round(return_on_capital, 4),
+                "monthly_return_pct": round(to_monthly_return_pct(return_on_capital, dte), 4),
                 "annualized_return_pct": round(annualized, 2),
                 "distance_from_price_pct": round(distance_price, 2),
                 "max_profit": round(total_premium, 2),

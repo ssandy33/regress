@@ -1,7 +1,8 @@
 import logging
+import re
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import settings
@@ -12,14 +13,48 @@ _bearer_scheme = HTTPBearer(auto_error=False)
 
 _auth_warning_logged = False
 
+READONLY_DETAIL = "Read-only account cannot modify data"
 
-def _get_allowed_users() -> list[str]:
-    """Parse ALLOWED_USERS into a lowercase list, filtering blanks."""
-    if not settings.allowed_users:
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# POST endpoints that only compute a result, so a read-only account may call them
+# (issue #510). Matched against the whole path. Everything not listed is refused,
+# so a new mutating route is covered without touching this file.
+_READONLY_POST_PATHS = re.compile(
+    r"/api/options/scan"
+    r"|/api/options/scan/relax"
+    r"|/api/regression/.+"
+    r"|/api/positions/[^/]+/recovery-plan"
+    r"|/api/journal/import/csv/preview"
+)
+
+
+def _parse_users(value: str) -> list[str]:
+    """Parse a comma-separated login list into lowercase, filtering blanks."""
+    if not value:
         return []
-    return [
-        u for u in (u.strip().lower() for u in settings.allowed_users.split(",")) if u
-    ]
+    return [u for u in (u.strip().lower() for u in value.split(",")) if u]
+
+
+def get_effective_allowed_users() -> list[str]:
+    """Every login that may sign in: ``ALLOWED_USERS`` plus ``READONLY_USERS``."""
+    return _parse_users(settings.allowed_users) + _parse_users(settings.readonly_users)
+
+
+def is_readonly_user(username: str) -> bool:
+    """True when the login is in ``READONLY_USERS``, even if also in ``ALLOWED_USERS``."""
+    return username.strip().lower() in _parse_users(settings.readonly_users)
+
+
+def _is_readonly_request(request: Request) -> bool:
+    """True when the request cannot change data."""
+    if request.method in _SAFE_METHODS:
+        return True
+    # ``scope["path"]`` is what the router matched. ``request.url`` is rebuilt from
+    # the client's Host header, so it must not decide access.
+    return request.method == "POST" and bool(
+        _READONLY_POST_PATHS.fullmatch(request.scope["path"])
+    )
 
 
 def is_auth_configured() -> bool:
@@ -34,12 +69,15 @@ def is_auth_configured() -> bool:
 
 
 async def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> dict:
     """Validate the JWT from the Authorization header.
 
     Returns a dict with user info (sub, username).
     Raises 401 if the token is missing, expired, or invalid.
+    Raises 403 if the user is not allowed, or is read-only and the request could
+    change data. Every protected router uses this dependency, so all are covered.
 
     Auth is opt-in: requires NEXTAUTH_SECRET to be set. When not set,
     anonymous access is allowed.
@@ -87,11 +125,25 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    allowed = _get_allowed_users()
+    allowed = get_effective_allowed_users()
     if allowed and username.lower() not in allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User not authorized",
+        )
+
+    if is_readonly_user(username) and not _is_readonly_request(request):
+        logger.warning(
+            "auth.readonly_denied",
+            extra={
+                "event": "auth.readonly_denied",
+                "outcome": "failed",
+                "status_code": status.HTTP_403_FORBIDDEN,
+            },
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=READONLY_DETAIL,
         )
 
     return {

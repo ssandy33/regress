@@ -11,13 +11,14 @@
     "test:smoke": "playwright test --grep '@smoke'",
     "test:e2e:tags": "playwright test --grep '@e2e'",
     "test:e2e:prod": "playwright test --config playwright.prod.config.js",
+    "test:e2e:live": "playwright test --config=playwright.live.config.js",
     "types:regen": "openapi-typescript ../backend/openapi/openapi.json --alphabetize --output api/generated/types.ts",
     "types:check": "openapi-typescript ../backend/openapi/openapi.json --alphabetize --output /tmp/openapi-types-check.ts && diff -q api/generated/types.ts /tmp/openapi-types-check.ts",
     "storybook": "storybook dev -p 6006",
     "build-storybook": "storybook build"
   },
   "dependencies": {
-    "axios": "^1.20.0",
+    "axios": "^1.22.0",
     "next": "16.4.6",
     "next-auth": "^5.0.0-beta.32",
     "plotly.js-finance-dist": "^3.4.0",
@@ -31,16 +32,16 @@
   },
   "devDependencies": {
     "openapi-typescript": "^7",
-    "@playwright/test": "^1.58.2",
+    "@playwright/test": "^1.66.1",
     "@tailwindcss/postcss": "^4",
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
     "tailwindcss": "^4",
-    "storybook": "^10.3.6",
+    "storybook": "^10.6.3",
     "@storybook/nextjs-vite": "^10.3.6",
     "@storybook/addon-docs": "^10.3.6",
     "@storybook/addon-themes": "^10.3.6",
-    "vite": "^8.0.16",
+    "vite": "^8.4.6",
     "eslint-plugin-storybook": "^10.3.6"
   },
   "overrides": {

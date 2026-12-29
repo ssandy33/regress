@@ -11,13 +11,16 @@ os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.routing import Route
 
 from app.auth import get_current_user
 from app.config import settings as app_settings
 from app.logging_config import setup_logging
+from app.mcp_auth.router import router as mcp_auth_router
+from app.mcp_server.server import mcp_endpoint
 from app.middleware import RequestLoggingMiddleware
 from app.models.database import init_db, SessionLocal
-from app.routers import assets, covered_call, dashboard, data, health, journal, legs, okrs, options, positions, regression, research, sessions, settings, watchlist
+from app.routers import assets, covered_call, dashboard, data, health, journal, legs, okrs, options, pnl, positions, regression, research, sessions, settings, watchlist
 from app.services.backup import create_backup
 from app.services.cache import CacheService
 from app.services.data_fetcher import DataFetcher, DataFetchError, InvalidTickerError, DataAlignmentError
@@ -54,19 +57,19 @@ def _pre_cache_common_assets():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
+
+    # Snapshot before init_db() can touch the schema (issue #508). A failure
+    # here aborts startup: migrating without a restore point is not reversible.
+    # No-op when the database file does not exist yet. Plaintext tokens are
+    # encrypted inside the snapshot when a key is set.
+    backup_name = create_backup()
+    if backup_name:
+        logger.info(f"Startup backup created: {backup_name}")
+
     init_db()
 
-    # Security checks first — must run before backup to avoid
-    # snapshotting plaintext tokens and to enforce fail-closed
+    # Fail-closed check for Schwab tokens stored without an encryption key
     _run_security_checks()
-
-    # Create startup backup (now tokens are encrypted if key is set)
-    try:
-        backup_name = create_backup()
-        if backup_name:
-            logger.info(f"Startup backup created: {backup_name}")
-    except Exception as e:
-        logger.warning(f"Startup backup failed: {e}")
 
     # Send Slack startup notification (no-op when not configured)
     from app.services.slack_notifier import get_slack_notifier
@@ -75,7 +78,8 @@ async def lifespan(app: FastAPI):
     if notifier.is_configured:
         notifier.notify_startup()
 
-    yield
+    async with mcp_endpoint.run():
+        yield
 
 
 def _run_security_checks():
@@ -154,7 +158,8 @@ app.add_middleware(
 
 app.add_middleware(RequestLoggingMiddleware)
 
-# Include routers — health is public, all others require authentication
+# Include routers — health is public (except /trading-readiness, which adds its own
+# auth dependency), all others require authentication
 app.include_router(health.router)
 app.include_router(assets.router, dependencies=[Depends(get_current_user)])
 app.include_router(data.router, dependencies=[Depends(get_current_user)])
@@ -164,12 +169,21 @@ app.include_router(settings.router, dependencies=[Depends(get_current_user)])
 app.include_router(options.router, dependencies=[Depends(get_current_user)])
 app.include_router(journal.router, dependencies=[Depends(get_current_user)])
 app.include_router(dashboard.router, dependencies=[Depends(get_current_user)])
+app.include_router(pnl.router, dependencies=[Depends(get_current_user)])
 app.include_router(positions.router, dependencies=[Depends(get_current_user)])
 app.include_router(research.router, dependencies=[Depends(get_current_user)])
 app.include_router(legs.router, dependencies=[Depends(get_current_user)])
 app.include_router(covered_call.router, dependencies=[Depends(get_current_user)])
 app.include_router(okrs.router, dependencies=[Depends(get_current_user)])
 app.include_router(watchlist.router, dependencies=[Depends(get_current_user)])
+
+
+# Remote MCP server (issue #480). These do not use ``get_current_user``: /mcp
+# checks its own OAuth access tokens, and the OAuth routes are how a client gets
+# one. They are protocol endpoints defined by RFCs, so they stay out of the
+# OpenAPI snapshot. All of them answer 404 until MCP is configured.
+app.include_router(mcp_auth_router)
+app.router.routes.append(Route("/mcp", endpoint=mcp_endpoint))
 
 
 # --- Exception handlers ---

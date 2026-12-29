@@ -65,6 +65,14 @@ _IV_RANK_BELOW_RE = re.compile(
     r"^iv_rank_below_floor:\s*(?P<rank>-?\d+(?:\.\d+)?)\s*<\s*"
     r"(?P<min>-?\d+(?:\.\d+)?)\s*$"
 )
+_TICKER_CONCENTRATION_RE = re.compile(
+    r"^exceeds_ticker_concentration:\s*(?P<pct>\d+(?:\.\d+)?)%\s*>\s*"
+    r"(?P<max>\d+(?:\.\d+)?)%\s*$"
+)
+_SIZING_CAP_RE = re.compile(
+    r"^exceeds_sizing_cap:\s*(?P<pct>\d+(?:\.\d+)?)%\s*>\s*"
+    r"(?P<max>\d+(?:\.\d+)?)%\s*$"
+)
 
 
 class HumanizeContext(TypedDict, total=False):
@@ -133,6 +141,10 @@ def _humanize_one(raw: str, ctx: HumanizeContext) -> str:
         return _fmt_wide_bid_ask_spread(raw, ctx)
     if raw.startswith("iv_rank_below_floor"):
         return _fmt_iv_rank_below_floor(raw, ctx)
+    if raw.startswith("exceeds_ticker_concentration"):
+        return _fmt_exceeds_ticker_concentration(raw)
+    if raw.startswith("exceeds_sizing_cap"):
+        return _fmt_exceeds_sizing_cap(raw)
 
     # Unknown code — fall back so we never lose information.
     return raw
@@ -234,8 +246,8 @@ def _fmt_return_below_target(raw: str, ctx: HumanizeContext) -> str:
     pct = float(match.group("pct"))
     min_pct = float(match.group("min"))
     return (
-        f"Premium is only {pct:.2f}% of capital — below your "
-        f"{min_pct:.1f}% target return."
+        f"Premium is only {pct:.2f}% of capital a month — below your "
+        f"{min_pct:.1f}% target monthly return."
     )
 
 
@@ -289,4 +301,28 @@ def _fmt_iv_rank_below_floor(raw: str, ctx: HumanizeContext) -> str:
     return (
         f"IV rank is {rank:.0f} — below your {min_rank:.0f} floor, so the "
         "premium on offer is likely too thin for selling options."
+    )
+
+
+def _fmt_exceeds_ticker_concentration(raw: str) -> str:
+    """Render ``exceeds_ticker_concentration: X% > Y%``."""
+    match = _TICKER_CONCENTRATION_RE.match(raw)
+    if not match:
+        return raw
+    return (
+        f"One contract would put {float(match.group('pct')):.2f}% of your account "
+        f"in this ticker — above your {float(match.group('max')):.1f}% "
+        "concentration limit."
+    )
+
+
+def _fmt_exceeds_sizing_cap(raw: str) -> str:
+    """Render ``exceeds_sizing_cap: X% > Y%``."""
+    match = _SIZING_CAP_RE.match(raw)
+    if not match:
+        return raw
+    return (
+        f"One contract would tie up {float(match.group('pct')):.2f}% of your "
+        f"account — above your {float(match.group('max')):.1f}% per-position "
+        "sizing cap."
     )

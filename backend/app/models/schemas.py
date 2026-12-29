@@ -4,6 +4,8 @@ import re
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.services.quote_freshness import PriceStatus
+
 
 class DateRange(BaseModel):
     start: str
@@ -240,6 +242,8 @@ class StrikeRecommendation(BaseModel):
     premium_per_contract: float
     total_premium: float
     return_on_capital_pct: float
+    # ``return_on_capital_pct`` over a 30-day month, which the return rule checks.
+    monthly_return_pct: Optional[float] = None
     annualized_return_pct: float
     distance_from_price_pct: float
     distance_from_basis_pct: Optional[float] = None
@@ -295,6 +299,7 @@ class OptionScanRequest(BaseModel):
     # Entry-rule fields — None means "resolve from rules_config" (issue #156).
     min_dte: Optional[int] = None
     max_dte: Optional[int] = None
+    # Whole-percent return per 30 days, like ``entry.min_monthly_return_pct``.
     min_return_pct: Optional[float] = None
     max_return_pct: Optional[float] = None
     min_call_distance_pct: Optional[float] = None
@@ -831,13 +836,15 @@ class DashboardCacheStatus(BaseModel):
     # New in v1.9.0 (#417, PRD #415 R5) — the displayed-quote freshness signal
     # the dashboard pill switches to. ``fresh`` / ``stale`` / ``very_stale`` above
     # remain the research/data cache buckets (FRED / earnings, aged in days) used
-    # by the action engine + Settings; these four describe the live per-symbol
+    # by the action engine + Settings; these describe the live per-symbol
     # quotes actually shown. ``displayed_total`` counts assessable rows,
-    # ``displayed_stale`` those past the market-hours-aware budget, and
+    # ``displayed_stale`` and ``displayed_last_session`` those with that
+    # ``price_status``, and
     # ``stalest_symbol`` / ``stalest_age_seconds`` name the oldest shown quote for
     # the pill hover. All additive/defaulted so older payloads still validate.
     displayed_total: int = 0
     displayed_stale: int = 0
+    displayed_last_session: int = 0
     stalest_symbol: Optional[str] = None
     stalest_age_seconds: Optional[int] = None
 
@@ -951,15 +958,16 @@ class DashboardPositionRow(BaseModel):
     day_change_pct: Optional[float] = None
     day_state: DASHBOARD_DAY_STATE = "no_prior_close"
     # New in v1.9.0 (#417, PRD #415 R5) — per-symbol quote freshness. ``quote_age_
-    # seconds`` is the market-hours-aware age of the price shown in ``current_price``
-    # (measured against ``now`` during RTH, else the most recent session close, so
-    # weekends/after-hours don't false-positive). ``quote_stale`` is True once that
-    # age exceeds the intraday budget; ``quote_fetched_at`` is the quote's absolute
-    # ISO timestamp for the exact-time hover. All null/false when the quote carried
+    # seconds`` is the real elapsed age of the price shown in ``current_price``.
+    # ``price_status`` says how to read it (see ``app.services.quote_freshness``), so
+    # weekends and holidays don't false-positive. ``quote_stale`` is True only when
+    # that status is "stale"; ``quote_fetched_at`` is the quote's absolute ISO
+    # timestamp for the exact-time hover. All null/false when the quote carried
     # no timestamp (freshness unassessable → never falsely flagged). Additive/defaulted.
     quote_age_seconds: Optional[int] = None
     quote_stale: bool = False
     quote_fetched_at: Optional[str] = None
+    price_status: Optional[PriceStatus] = None
     # New in v1.9.0 (#422, PRD #415 R6 / ADR #416 Option B) — raw broker-basis
     # P&L, rendered as the muted secondary line beneath the adjusted headline in
     # each P&L cell. ``unrealized_pl`` / ``pl_pct`` (above) stay the ADJUSTED
@@ -1648,6 +1656,101 @@ class FinancialsResponse(BaseModel):
     fetched_at: str
 
 
+# --- trading readiness (issue #507) ---
+
+HealthLevel = Literal["green", "yellow", "red"]
+
+
+class HealthReason(BaseModel):
+    """Why one check is not green."""
+
+    code: str = Field(description="Stable identifier, e.g. 'quotes_stale'.")
+    severity: Literal["red", "yellow"]
+    message: str
+
+
+class SchwabHealthCheck(BaseModel):
+    status: HealthLevel = Field(
+        description=(
+            "red: not connected, expired, failing to refresh, or 6 hours or less left. "
+            "yellow: 48 hours or less left, or expiry unknown. green: more than 48 hours left."
+        )
+    )
+    connection: Literal["connected", "expired", "refresh_failed", "not_connected"]
+    expires_at: Optional[str] = Field(
+        default=None, description="Recorded sign-in expiry (UTC, ISO 8601)."
+    )
+    hours_remaining: Optional[float] = Field(
+        default=None, description="Hours until expires_at; negative when already expired."
+    )
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class QuotesHealthCheck(BaseModel):
+    status: HealthLevel = Field(
+        description=(
+            "red: any open position's stock quote is stale, missing or has no quote time. "
+            "green: all are live or last_session, or there are no open positions."
+        )
+    )
+    tickers_checked: int = Field(description="Distinct tickers with an open position.")
+    live: int
+    last_session: int
+    stale_tickers: list[str]
+    unavailable_tickers: list[str] = Field(description="No price was returned.")
+    unknown_age_tickers: list[str] = Field(description="A price with no quote time.")
+
+
+class ProviderHealth(BaseModel):
+    name: str
+    status: HealthLevel
+    state: Literal["ok", "degraded", "outage", "not_configured", "no_record"] = Field(
+        description=(
+            "outage: at least 2 calls in a row could not reach the provider, the latest within "
+            "the last hour. degraded: the latest call failed in any other way. no_record: "
+            "nothing has called it since Regress last started."
+        )
+    )
+    last_success_at: Optional[str] = None
+    last_failure_at: Optional[str] = None
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class ProvidersHealthCheck(BaseModel):
+    status: HealthLevel = Field(description="The worst status among providers.")
+    providers: list[ProviderHealth]
+
+
+class TradingHealthChecks(BaseModel):
+    schwab: SchwabHealthCheck
+    quotes: QuotesHealthCheck
+    providers: ProvidersHealthCheck
+
+
+class TradingReadinessResponse(BaseModel):
+    """The red-light signal to check before issuing a trade ticket.
+
+    Returned by both ``GET /api/health/trading-readiness`` and the MCP tool
+    ``get_health_status``, so the two cannot differ.
+    """
+
+    as_of: str = Field(description="When this response was built (UTC, ISO 8601).")
+    source: str = Field(description="Where the data came from.")
+    notes: list[str] = Field(default_factory=list, description="Limits to keep in mind.")
+    null_reasons: dict[str, str] = Field(
+        default_factory=dict, description="Why each null field on this object is null."
+    )
+    status: HealthLevel = Field(description="The worst status among the checks.")
+    safe_to_issue_tickets: bool = Field(
+        description="False when status is red: issue no trade ticket. True on yellow or green."
+    )
+    market_open: bool = Field(description="Whether the NYSE regular session is open now.")
+    reasons: list[HealthReason] = Field(
+        description="At least one entry for every check that is not green, red ones first."
+    )
+    checks: TradingHealthChecks
+
+
 # --- watchlist ---
 
 
@@ -1685,3 +1788,176 @@ class WatchlistAddRequest(BaseModel):
             raise ValueError("ticker must not be empty")
         return normalized
 
+
+# --- realized P&L ---
+
+
+class RealizedOption(BaseModel):
+    put_or_call: Literal["put", "call"]
+    strike: float
+    expiration: Optional[str] = None
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedRow(BaseModel):
+    """One closed lot. A sale that closes several lots gives several rows."""
+
+    underlying: str
+    symbol: str = Field(description="The ticker, or the full OCC symbol of an option.")
+    instrument_type: Literal["stock", "option"]
+    option: Optional[RealizedOption] = None
+    side: Literal["long", "short"]
+    quantity: float = Field(description="Shares, or contracts for options.")
+    proceeds: Optional[float] = Field(default=None, description="Dollars, after fees.")
+    cost_basis: Optional[float] = Field(default=None, description="Dollars, including fees.")
+    realized_pnl: Optional[float] = None
+    open_date: Optional[str] = None
+    close_date: str
+    holding_days: Optional[int] = None
+    term: Optional[Literal["short_term", "long_term"]] = None
+    close_reason: Optional[
+        Literal["sale", "buy_to_close", "expired", "assigned", "exercised"]
+    ] = None
+    wash_sale: Optional[bool] = Field(
+        default=None,
+        description=(
+            "True: a loss, and the same stock was bought within 30 days before or after. "
+            "Null: possible, or not known yet; see null_reasons. The basis is not adjusted."
+        ),
+    )
+    notes: list[str] = Field(default_factory=list)
+    null_reasons: dict[str, str] = Field(
+        default_factory=dict, description="Why each null field on this object is null."
+    )
+
+
+class RealizedFigures(BaseModel):
+    proceeds: Optional[float] = None
+    cost_basis: Optional[float] = None
+    realized_pnl: Optional[float] = None
+    excluded_rows: int = Field(
+        default=0, description="Rows left out of these figures because their cost is unknown."
+    )
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedGroup(RealizedFigures):
+    rows: list[RealizedRow] = Field(default_factory=list)
+
+
+class RealizedTerm(BaseModel):
+    stock: RealizedGroup
+    options: RealizedGroup
+    total: RealizedFigures
+
+
+class RealizedTotals(RealizedFigures):
+    gains: Optional[float] = Field(default=None, description="The sum of the winning rows.")
+    losses: Optional[float] = Field(
+        default=None, description="The sum of the losing rows, as a negative number."
+    )
+    complete: bool = Field(description="False: these totals are partial. See warnings.")
+
+
+class RealizedTicker(BaseModel):
+    underlying: str
+    short_term_pnl: Optional[float] = None
+    long_term_pnl: Optional[float] = None
+    total_pnl: Optional[float] = None
+    wash_sale_flags: int = Field(description="Rows whose wash_sale is true.")
+    excluded_rows: int = 0
+    complete: bool = Field(
+        description=(
+            "False when a warning about missing or unusable trades names this ticker. "
+            "Problems that affect every ticker only show in the top-level complete."
+        )
+    )
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedDataWindow(BaseModel):
+    start: str
+    end: str
+
+
+class RealizedDiagnosticsYear(BaseModel):
+    """What Schwab returned for one calendar year, and what became of it."""
+
+    year: int
+    raw_transactions: int = 0
+    transactions_by_type: dict[str, int] = Field(default_factory=dict)
+    items_by_asset_type: dict[str, int] = Field(
+        default_factory=dict, description="Transfer items by asset type, fee items left out."
+    )
+    position_effects: dict[str, int] = Field(
+        default_factory=dict, description="positionEffect values on stock and option items."
+    )
+    options_missing_metadata: int = Field(
+        default=0,
+        description=(
+            "Option items sent without a put/call or strike. These are read from the option "
+            "symbol instead; any that could not be are in dropped."
+        ),
+    )
+    earliest_raw_date: Optional[str] = None
+    latest_raw_date: Optional[str] = None
+    normalized_legs: int = Field(default=0, description="Stock and option legs that were used.")
+    dropped: dict[str, int] = Field(
+        default_factory=dict, description="Transactions or items that were not used, by reason."
+    )
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedDiagnostics(BaseModel):
+    """Counts only: no account numbers, hashes or amounts."""
+
+    accounts_read: int
+    years: list[RealizedDiagnosticsYear] = Field(description="Newest first.")
+    schwab_closes: int = Field(description="Instruments closed in the tax year, per Schwab.")
+    journal_closes: int = Field(description="Instruments closed in the tax year, per the journal.")
+
+
+class RealizedPnlResponse(BaseModel):
+    """Realized gains and losses for one tax year. An estimate, not a 1099-B.
+
+    Returned by both ``GET /api/pnl/realized`` and the MCP tool ``get_realized_pnl``, so
+    the two cannot differ.
+    """
+
+    year: int
+    as_of: str = Field(description="When this response was built (UTC, ISO 8601).")
+    source: str = Field(description="Where the data came from.")
+    estimated: Literal[True] = True
+    method: str
+    data_source: Literal["schwab_transactions", "synthetic"]
+    data_window: Optional[RealizedDataWindow] = Field(
+        default=None, description="The transaction dates that were read."
+    )
+    short_term: RealizedTerm
+    long_term: RealizedTerm
+    unknown_term: list[RealizedRow] = Field(
+        default_factory=list,
+        description="Closed lots with no known opening date. In no total.",
+    )
+    totals: RealizedTotals
+    complete: bool = Field(
+        description=(
+            "False when trades are missing or have no known cost, so the totals are partial. "
+            "Do not present them as the year's result."
+        )
+    )
+    warnings: list[str] = Field(
+        default_factory=list,
+        description=(
+            "What is missing or does not agree with the journal, by contract and date. Can "
+            "be non-empty when complete is true: the journal may lack trades Schwab has."
+        ),
+    )
+    diagnostics: Optional[RealizedDiagnostics] = Field(
+        default=None, description="What Schwab returned. Null when nothing could be read."
+    )
+    by_ticker: list[RealizedTicker] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list, description="Limits to keep in mind.")
+    null_reasons: dict[str, str] = Field(
+        default_factory=dict, description="Why each null field is null, and what is incomplete."
+    )

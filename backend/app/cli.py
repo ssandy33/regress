@@ -3,6 +3,7 @@
 Usage:
     python -m app.cli schwab-auth [--app-key KEY] [--app-secret SECRET]
     python -m app.cli seed-qa [--dry-run]
+    python -m app.cli mcp-revoke
 """
 
 import argparse
@@ -112,6 +113,7 @@ def schwab_auth(args):
         _upsert_setting(db, "schwab_refresh_token", token_data["refresh_token"])
         _upsert_setting(db, "schwab_access_token_expires", access_expires.isoformat())
         _upsert_setting(db, "schwab_refresh_token_expires", refresh_expires.isoformat())
+        _upsert_setting(db, "schwab_refresh_token_issued_at", now.replace(microsecond=0).isoformat())
         db.commit()
     finally:
         db.close()
@@ -176,6 +178,20 @@ def seed_qa_command(args):
         sys.exit(1)
 
 
+def mcp_revoke_command(_args):
+    """Revoke every MCP token, signing out all connected Claude clients (#480)."""
+    from app.mcp_auth.store import revoke_all
+    from app.models.database import SessionLocal, init_db
+
+    init_db()
+    db = SessionLocal()
+    try:
+        count = revoke_all(db)
+    finally:
+        db.close()
+    print(f"Revoked {count} MCP token(s). Connected clients must sign in again.")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="app.cli", description="Regression Tool CLI")
     subparsers = parser.add_subparsers(dest="command")
@@ -193,11 +209,17 @@ def main():
         help="List the archetypes without writing anything",
     )
 
+    subparsers.add_parser(
+        "mcp-revoke", help="Revoke every token issued to MCP clients (Claude)"
+    )
+
     args = parser.parse_args()
     if args.command == "schwab-auth":
         schwab_auth(args)
     elif args.command == "seed-qa":
         seed_qa_command(args)
+    elif args.command == "mcp-revoke":
+        mcp_revoke_command(args)
     else:
         parser.print_help()
         sys.exit(1)

@@ -16,6 +16,17 @@ name: Deploy
 # identical to what QA validated, and the QA-deployed digest is recorded as an
 # auditable run artifact (record-qa-digest job) so the prod deploy is traceable
 # back to its originating CI run.
+#
+# Post-deploy verification (#504): each deploy is followed by live checks
+# (_post-deploy-verify.yml). If they FAIL on prod, prod is rolled back to the last
+# known-good release. Skipped checks (missing credentials) never roll back. A
+# failed verification alerts and turns the run red. That matters twice: a commit
+# that failed on QA can't be promoted (promote-prod needs a successful QA run), and
+# a bad release is never picked as a rollback target. See deploy/RUNBOOK.md.
+#
+# QA gate (#505): a production release or dispatch first re-runs the same live
+# checks against QA (gate-qa-before-prod). If they fail, or can't be run, nothing
+# is promoted or deployed. verify-prod and rollback-prod stay on as the backup.
 
 permissions:
   contents: read
@@ -73,6 +84,16 @@ jobs:
       backend_image_digest: ${{ needs.ci.outputs.backend-digest }}
       frontend_image_digest: ${{ needs.ci.outputs.frontend-digest }}
 
+  verify-qa:
+    needs: [deploy-qa]
+    uses: ./.github/workflows/_post-deploy-verify.yml
+    secrets: inherit
+    with:
+      environment: qa
+      base_url: https://qa.regression.shawnjsandy.com
+      run_mcp_smoke: false     # Caddy routes /mcp on prod only
+      deployed_ref: ${{ github.event.release.tag_name || inputs.ref || github.sha }}
+
   # Record the QA-deployed digests as an auditable artifact (#342 / SUB-3,
   # ADR #338 §3: "QA-tested digest recorded as an auditable artifact").
   #
@@ -106,6 +127,22 @@ jobs:
           path: qa-deployed-digests.txt
           if-no-files-found: error
 
+  # Check the live QA stack before anything on the production path moves (#505).
+  # QA tracks main, so it may be running a newer commit than the release. The commit
+  # itself is covered by promote-prod, which needs a successful QA run for it.
+  gate-qa-before-prod:
+    needs: [ci]
+    if: >
+      (github.event_name == 'release' && github.event.release.prerelease == false) ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
+    uses: ./.github/workflows/_post-deploy-verify.yml
+    secrets: inherit
+    with:
+      environment: qa
+      base_url: https://qa.regression.shawnjsandy.com
+      run_mcp_smoke: false     # Caddy routes /mcp on prod only
+      deployed_ref: current QA stack (gate for ${{ github.event.release.tag_name || inputs.ref }})
+
   # Promote the QA-tested digest to the release tag in GHCR (#342 / SUB-3,
   # ADR #338 §3). This is a REGISTRY-SIDE RE-TAG of the RECORDED digest —
   # `docker buildx imagetools create` copies the existing manifest under a new
@@ -123,11 +160,17 @@ jobs:
   # rebuild still runs (wired as `needs: [ci]`) but its digest outputs are no
   # longer consumed by the prod path. If no QA artifact exists for the commit
   # we FAIL CLOSED — never silently fall back to the rebuild.
+  #
+  # #505: only an explicit 'passed' or 'skipped' from the QA gate lets this run.
+  # 'failed' and the empty status (checks could not be run) both block it, and
+  # deploy-prod with it.
   promote-prod:
-    needs: [ci]
+    needs: [ci, gate-qa-before-prod]
     if: >
-      (github.event_name == 'release' && github.event.release.prerelease == false) ||
-      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')
+      ((github.event_name == 'release' && github.event.release.prerelease == false) ||
+      (github.event_name == 'workflow_dispatch' && inputs.environment == 'production')) &&
+      (needs.gate-qa-before-prod.outputs.overall_status == 'passed' ||
+      needs.gate-qa-before-prod.outputs.overall_status == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -150,6 +193,16 @@ jobs:
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.ref }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Warn that the QA gate ran without signed-in checks
+        if: needs.gate-qa-before-prod.outputs.overall_status == 'skipped'
+        run: |
+          echo "::warning::Promoting to production without signed-in QA checks: only the public QA checks passed."
+          {
+            echo "### ⚠️ QA gate incomplete: promoting without signed-in checks"
+            echo "Only the public QA checks passed. No signed-in check ran, because the QA credentials or the live Playwright suite (#503) are not set up yet."
+            echo "To close the gap, add \`LIVE_SESSION_COOKIE\` or \`LIVE_STORAGE_STATE_B64\` to the \`qa\` GitHub Environment (see deploy/RUNBOOK.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -332,6 +385,9 @@ jobs:
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
       DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
       GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+      MCP_GITHUB_CLIENT_ID: ${{ secrets.MCP_GITHUB_CLIENT_ID }}
+      MCP_GITHUB_CLIENT_SECRET: ${{ secrets.MCP_GITHUB_CLIENT_SECRET }}
+      ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
     with:
       environment: production
       deploy_dir: ~/regress
@@ -343,3 +399,268 @@ jobs:
       # the QA run for this commit, NOT a fresh build — the box never rebuilds.
       backend_image_digest: ${{ needs.promote-prod.outputs.backend-digest }}
       frontend_image_digest: ${{ needs.promote-prod.outputs.frontend-digest }}
+
+  verify-prod:
+    needs: [deploy-prod]
+    uses: ./.github/workflows/_post-deploy-verify.yml
+    secrets: inherit
+    with:
+      environment: production
+      base_url: https://regression.shawnjsandy.com
+      run_mcp_smoke: true
+      deployed_ref: ${{ github.event.release.tag_name || inputs.ref }}
+
+  # Find the release to go back to, and the image digests promoted under its tag.
+  # A separate job because rollback-prod calls a reusable workflow, so it can't have
+  # steps of its own.
+  resolve-rollback:
+    needs: [deploy-prod, verify-prod]
+    if: >
+      always() &&
+      needs.deploy-prod.result == 'success' &&
+      needs.verify-prod.outputs.overall_status == 'failed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      backend-digest: ${{ steps.digests.outputs.backend }}
+      frontend-digest: ${{ steps.digests.outputs.frontend }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      # Known-good = the newest full release published before the failed one whose
+      # own Deploy run succeeded. A release that was itself rolled back has a red
+      # run, so it is passed over. Finding none fails the job: no guessing.
+      - name: Find the last known-good release
+        id: release
+        env:
+          FAILED_TAG: ${{ github.event.release.tag_name || inputs.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/releases?per_page=100" > releases.json
+          stable='[.[] | select((.draft or .prerelease) | not)] | sort_by(.published_at) | reverse'
+
+          # If a newer release came out meanwhile, its deploy may be running or
+          # done. Rolling back would replace it.
+          newest=$(jq -r "${stable} | .[0].tag_name // \"\"" releases.json)
+          if [ "${EVENT_NAME}" = "release" ] && [ "${newest}" != "${FAILED_TAG}" ]; then
+            echo "::error::${newest} was published after ${FAILED_TAG}. Not rolling back over a newer release."
+            exit 1
+          fi
+
+          candidates=$(jq -r --arg failed "${FAILED_TAG}" "
+            ([.[] | select(.tag_name == \$failed) | .published_at][0]) as \$cutoff
+            | ${stable}
+            | .[]
+            | select(.tag_name != \$failed and (\$cutoff == null or .published_at < \$cutoff))
+            | .tag_name" releases.json)
+
+          previous=""
+          for tag in ${candidates}; do
+            good_runs=$(gh api --method GET "repos/${REPO}/actions/workflows/deploy.yml/runs" \
+              -f event=release -f branch="${tag}" -f status=success -F per_page=1 --jq .total_count)
+            if [ "${good_runs}" -gt 0 ]; then
+              previous="${tag}"
+              break
+            fi
+            echo "Passing over ${tag}: it has no successful Deploy run."
+          done
+
+          if [ -z "${previous}" ] || [ "${previous}" = "${FAILED_TAG}" ]; then
+            echo "::error::No known-good release found before ${FAILED_TAG}. Roll back by hand (deploy/RUNBOOK.md)."
+            exit 1
+          fi
+          if ! gh api "repos/${REPO}/git/ref/tags/${previous}" --silent; then
+            echo "::error::Release ${previous} has no git tag. Roll back by hand (deploy/RUNBOOK.md)."
+            exit 1
+          fi
+          echo "Rolling back from ${FAILED_TAG} to ${previous}."
+          echo "tag=${previous}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Release tags are never pruned from GHCR (ghcr-prune.yml).
+      - name: Read the promoted image digests
+        id: digests
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for image in backend frontend; do
+            digest=$(docker buildx imagetools inspect "ghcr.io/ssandy33/regress-${image}:${TAG}" \
+              --format '{{json .Manifest.Digest}}' | tr -d '"')
+            if [[ "${digest}" != sha256:* ]]; then
+              echo "::error::No ${image} image found for ${TAG}. Roll back by hand (deploy/RUNBOOK.md)."
+              exit 1
+            fi
+            echo "${image}=${digest}" >> "$GITHUB_OUTPUT"
+          done
+
+  # Runs ONLY on 'failed': never on 'skipped' or 'passed', nor on the empty status
+  # that means the checks could not be run.
+  rollback-prod:
+    needs: [deploy-prod, verify-prod, resolve-rollback]
+    if: >
+      always() &&
+      needs.deploy-prod.result == 'success' &&
+      needs.verify-prod.outputs.overall_status == 'failed' &&
+      needs.resolve-rollback.result == 'success'
+    uses: ./.github/workflows/_deploy-ssh.yml
+    secrets:
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+      MCP_GITHUB_CLIENT_ID: ${{ secrets.MCP_GITHUB_CLIENT_ID }}
+      MCP_GITHUB_CLIENT_SECRET: ${{ secrets.MCP_GITHUB_CLIENT_SECRET }}
+      ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
+    with:
+      environment: production
+      deploy_dir: ~/regress
+      compose_file: docker-compose.prod.yml
+      git_ref: ${{ needs.resolve-rollback.outputs.tag }}
+      backend_image_digest: ${{ needs.resolve-rollback.outputs.backend-digest }}
+      frontend_image_digest: ${{ needs.resolve-rollback.outputs.frontend-digest }}
+
+  # Re-check prod after the rollback. The result only goes into the alert: nothing
+  # rolls back from here, so there is no loop.
+  verify-rollback:
+    needs: [resolve-rollback, rollback-prod]
+    if: always() && needs.rollback-prod.result == 'success'
+    uses: ./.github/workflows/_post-deploy-verify.yml
+    secrets: inherit
+    with:
+      environment: production
+      base_url: https://regression.shawnjsandy.com
+      run_mcp_smoke: true
+      deployed_ref: ${{ needs.resolve-rollback.outputs.tag }}
+
+  # Alert on a failed verification, or on one that could not run (job failure with
+  # no status). Any rollback implies the former. The same goes for the QA gate, where
+  # it means a production promotion was blocked.
+  notify-failure:
+    needs: [gate-qa-before-prod, verify-qa, verify-prod, resolve-rollback, rollback-prod, verify-rollback]
+    if: >
+      always() && (
+        needs.gate-qa-before-prod.outputs.overall_status == 'failed' ||
+        needs.gate-qa-before-prod.result == 'failure' ||
+        needs.verify-qa.outputs.overall_status == 'failed' ||
+        needs.verify-prod.outputs.overall_status == 'failed' ||
+        needs.verify-qa.result == 'failure' ||
+        needs.verify-prod.result == 'failure'
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Write the alert
+        env:
+          ENVIRONMENT: ${{ needs.verify-prod.result != 'skipped' && 'production' || 'qa' }}
+          REF: ${{ github.event.release.tag_name || inputs.ref || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OVERALL: ${{ needs.verify-prod.outputs.overall_status || needs.verify-qa.outputs.overall_status }}
+          MCP: ${{ needs.verify-prod.outputs.mcp_status || needs.verify-qa.outputs.mcp_status }}
+          PLAYWRIGHT: ${{ needs.verify-prod.outputs.playwright_status || needs.verify-qa.outputs.playwright_status }}
+          RESOLVE_RESULT: ${{ needs.resolve-rollback.result }}
+          ROLLBACK_RESULT: ${{ needs.rollback-prod.result }}
+          ROLLBACK_TAG: ${{ needs.resolve-rollback.outputs.tag }}
+          RECHECK: ${{ needs.verify-rollback.outputs.overall_status }}
+          GATE_BLOCKED: ${{ needs.gate-qa-before-prod.outputs.overall_status == 'failed' || needs.gate-qa-before-prod.result == 'failure' }}
+          GATE_OVERALL: ${{ needs.gate-qa-before-prod.outputs.overall_status }}
+          GATE_MCP: ${{ needs.gate-qa-before-prod.outputs.mcp_status }}
+          GATE_PLAYWRIGHT: ${{ needs.gate-qa-before-prod.outputs.playwright_status }}
+        run: |
+          set -euo pipefail
+          title="Post-deploy verification failed: ${ENVIRONMENT}"
+          ref_label="Failed ref"
+          if [ "${GATE_BLOCKED:-false}" = "true" ]; then
+            # Nothing after the gate ran, so its results are the only ones.
+            title="Production promotion blocked by QA checks"
+            ref_label="Blocked ref"
+            OVERALL="${GATE_OVERALL}" MCP="${GATE_MCP}" PLAYWRIGHT="${GATE_PLAYWRIGHT}"
+            rollback="not needed (nothing was promoted or deployed to production)"
+          elif [ "${ENVIRONMENT}" = "qa" ]; then
+            rollback="not applicable (QA is never rolled back)"
+          elif [ "${OVERALL}" != "failed" ]; then
+            rollback="not attempted (the checks could not be run, so the release may be fine)"
+          elif [ "${ROLLBACK_RESULT}" = "success" ]; then
+            case "${RECHECK}" in
+              passed) rollback="rolled back to ${ROLLBACK_TAG}, all checks pass" ;;
+              skipped) rollback="rolled back to ${ROLLBACK_TAG}, public checks pass" ;;
+              failed) rollback="rolled back to ${ROLLBACK_TAG}, but checks STILL FAIL: look for a cause outside the release (Schwab sign-in, expired test credentials, the server)" ;;
+              *) rollback="rolled back to ${ROLLBACK_TAG}, not re-checked" ;;
+            esac
+          elif [ "${RESOLVE_RESULT}" != "success" ]; then
+            rollback="NOT ROLLED BACK: no safe release to go back to. Act by hand"
+          else
+            rollback="ROLLBACK to ${ROLLBACK_TAG} did not complete (${ROLLBACK_RESULT}). Act by hand"
+          fi
+
+          {
+            echo "ALERT_TITLE=${title}"
+            echo "ALERT_BODY<<ALERT_EOF"
+            echo "- Environment: ${ENVIRONMENT}"
+            echo "- ${ref_label}: ${REF}"
+            echo "- Verification: ${OVERALL:-could not run} (MCP: ${MCP:-unknown}, Playwright: ${PLAYWRIGHT:-unknown})"
+            echo "- Rollback: ${rollback}"
+            echo "- Run: ${RUN_URL}"
+            echo "ALERT_EOF"
+          } >> "$GITHUB_ENV"
+
+      # An incoming webhook posts to the channel it was created for, so create this
+      # one for #bot-reports (C0CNRBEUDCY).
+      - name: Post to Slack
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "${SLACK_WEBHOOK_URL}" ]; then
+            echo "SLACK_WEBHOOK_URL is not set: skipping Slack. The GitHub issue still alerts."
+            exit 0
+          fi
+          jq -n --arg text ":rotating_light: *${ALERT_TITLE}*"$'\n'"${ALERT_BODY}" '{text: $text}' |
+            curl -sS --fail --max-time 20 -o /dev/null \
+              -H 'Content-Type: application/json' --data @- "${SLACK_WEBHOOK_URL}" ||
+            echo "::warning::Could not post the alert to Slack."
+
+      # One open issue per alert title: later failures become comments on it. The
+      # repository owner is assigned so that GitHub notifies them.
+      - name: Open or update the alert issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          gh label create post-deploy-alert --color B60205 \
+            --description "Live checks failed after a deploy" --force
+          number=$(gh issue list --state open --label post-deploy-alert --json number,title \
+            | jq -r --arg title "${ALERT_TITLE}" '[.[] | select(.title == $title) | .number][0] // ""')
+          if [ -n "${number}" ]; then
+            gh issue comment "${number}" --body "${ALERT_BODY}"
+          else
+            gh issue create --title "${ALERT_TITLE}" --body "${ALERT_BODY}" \
+              --label post-deploy-alert --assignee "${OWNER}"
+          fi
+
+      # The verify jobs report failure as an output, so without this the run would be
+      # green. promote-prod and resolve-rollback both rely on it being red.
+      - name: Mark the run as failed
+        if: always()
+        run: |
+          echo "::error::${ALERT_TITLE:-Post-deploy verification failed}"
+          exit 1

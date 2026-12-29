@@ -59,6 +59,13 @@ jobs:
           path: backend/coverage-unit.xml
           if-no-files-found: ignore
 
+      # Issue #508: the previous release must keep working against the migrated
+      # database, so image rollback is always safe. Compares the ORM and
+      # init_db() with the committed schema baseline; no git tags needed.
+      - name: Migration expand/contract check
+        id: migration_check
+        run: python -m scripts.check_migrations
+
       # Contract v1 — Wave 1 (#303): fail PRs that change API surface
       # without committing a regenerated openapi.json snapshot. The
       # regen script (#302) is deterministic; the comparison is exact.
