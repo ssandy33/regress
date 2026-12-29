@@ -9,7 +9,6 @@ Usage:
 import argparse
 import os
 import sys
-from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
@@ -19,7 +18,7 @@ from app.services.schwab_auth import (
     SCHWAB_OAUTH_SCOPE,
     SCHWAB_REDIRECT_URI,
     SCHWAB_TOKEN_URL,
-    _upsert_setting,
+    store_schwab_tokens,
 )
 
 
@@ -96,31 +95,18 @@ def schwab_auth(args):
 
     print(f"Schwab granted scope: {token_data.get('scope', '(none returned)')}")
 
-    now = datetime.now(timezone.utc)
-    access_expires = now.replace(microsecond=0) + timedelta(
-        seconds=token_data.get("expires_in", 1800)
-    )
-    refresh_expires = now.replace(microsecond=0) + timedelta(days=7)
-
     # Store in database
     from app.models.database import init_db, SessionLocal
     init_db()
     db = SessionLocal()
     try:
-        _upsert_setting(db, "schwab_app_key", app_key)
-        _upsert_setting(db, "schwab_app_secret", app_secret)
-        _upsert_setting(db, "schwab_access_token", token_data["access_token"])
-        _upsert_setting(db, "schwab_refresh_token", token_data["refresh_token"])
-        _upsert_setting(db, "schwab_access_token_expires", access_expires.isoformat())
-        _upsert_setting(db, "schwab_refresh_token_expires", refresh_expires.isoformat())
-        _upsert_setting(db, "schwab_refresh_token_issued_at", now.replace(microsecond=0).isoformat())
-        db.commit()
+        stored = store_schwab_tokens(db, app_key, app_secret, token_data)
     finally:
         db.close()
 
     print("\nSuccess! Schwab tokens stored in database.")
-    print(f"  Access token expires:  {access_expires.isoformat()}")
-    print(f"  Refresh token expires: {refresh_expires.isoformat()}")
+    print(f"  Access token expires:  {stored['access_token_expires']}")
+    print(f"  Refresh token expires: {stored['refresh_token_expires']}")
     print("\nThe server will automatically refresh the access token before it expires.")
     print("You will need to re-authorize when the refresh token expires (7 days).")
 

@@ -37,7 +37,6 @@ from app.services.provider_status import ALPHA_VANTAGE, ProviderRecord, get_reco
 from app.services.quote_freshness import assess_quote, is_market_open
 from app.services.schwab_connection import (
     EXPIRING_SOON_HOURS,
-    REFRESH_TOKEN_LIFETIME,
     parse_iso,
     read_connection_facts,
     read_setting,
@@ -102,10 +101,7 @@ def check_schwab(
         )
         return check, [reason]
 
-    issued_at = parse_iso(facts["issued_at"])
-    expires_at = (
-        issued_at + REFRESH_TOKEN_LIFETIME if issued_at else parse_iso(facts["expires_at"])
-    )
+    expires_at = parse_iso(facts["expires_at"])
     remaining = expires_at - now if expires_at else None
 
     connection, reasons = "connected", []

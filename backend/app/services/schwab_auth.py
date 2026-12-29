@@ -1,7 +1,8 @@
 """Schwab OAuth 2.0 token manager.
 
 Thread-safe singleton that manages access/refresh token lifecycle.
-Access tokens expire in 30 minutes, refresh tokens in 7 days.
+Access tokens expire in 30 minutes. Refresh tokens expire 7 days after they are
+issued, and refreshing the access token does not extend that.
 """
 
 import logging
@@ -14,6 +15,10 @@ import httpx
 from app.config import get_schwab_credentials
 from app.services.encryption import (
     ENCRYPTED_SETTING_KEYS, decrypt_value, encrypt_value, get_encryption_key,
+)
+from app.services.schwab_connection import (
+    REFRESH_TOKEN_LIFETIME,
+    get_refresh_token_deadline,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,23 +90,30 @@ class SchwabTokenManager:
 
     def get_refresh_token_expiry(self) -> str | None:
         """Return the refresh token expiry as ISO string, or None."""
-        return self._read_timestamp_setting("schwab_refresh_token_expires")
+        try:
+            from app.models.database import SessionLocal
+            db = SessionLocal()
+            try:
+                deadline = get_refresh_token_deadline(db)
+                return deadline.isoformat() if deadline else None
+            finally:
+                db.close()
+        except Exception:
+            return None
 
     def get_refresh_token_issued_at(self) -> str | None:
-        """Return when the refresh token was last issued as ISO string, or None.
+        """Return when the current refresh token was issued as ISO string, or None.
 
-        Persisted on every successful OAuth exchange (new auth or refresh); until
-        a fresh auth happens on a DB that predates this field it is None.
+        That is the last real Schwab login; refreshing the access token does not
+        move it. None until a fresh login on a DB that predates this field.
         """
-        return self._read_timestamp_setting("schwab_refresh_token_issued_at")
-
-    @staticmethod
-    def _read_timestamp_setting(key: str) -> str | None:
         try:
             from app.models.database import SessionLocal, AppSetting
             db = SessionLocal()
             try:
-                entry = db.query(AppSetting).filter(AppSetting.key == key).first()
+                entry = db.query(AppSetting).filter(
+                    AppSetting.key == "schwab_refresh_token_issued_at"
+                ).first()
                 return entry.value if entry else None
             finally:
                 db.close()
@@ -151,13 +163,13 @@ class SchwabTokenManager:
                 db.close()
 
     def _refresh_tokens(self, db):
-        """Exchange refresh token for new access + refresh tokens."""
-        from app.models.database import AppSetting
+        """Exchange the refresh token for a new access token.
 
+        Schwab normally hands back the same refresh token, whose 7-day life keeps
+        running, so its expiry and issue time only move when the token changes.
+        """
         refresh_value = _read_setting(db, "schwab_refresh_token")
-        refresh_expires_entry = db.query(AppSetting).filter(
-            AppSetting.key == "schwab_refresh_token_expires"
-        ).first()
+        refresh_expires = get_refresh_token_deadline(db)
 
         if not refresh_value:
             raise SchwabAuthError(
@@ -167,8 +179,7 @@ class SchwabTokenManager:
             )
 
         # Check if refresh token itself is expired
-        if refresh_expires_entry and refresh_expires_entry.value:
-            refresh_expires = datetime.fromisoformat(refresh_expires_entry.value)
+        if refresh_expires:
             now_utc = datetime.now(timezone.utc)
             if refresh_expires <= now_utc:
                 raise SchwabAuthError(
@@ -230,15 +241,15 @@ class SchwabTokenManager:
         access_expires = now.replace(microsecond=0) + timedelta(
             seconds=token_data.get("expires_in", 1800)
         )
-        # Refresh tokens last 7 days from issuance
-        refresh_expires = now.replace(microsecond=0) + timedelta(days=7)
+        new_refresh_value = token_data.get("refresh_token") or refresh_value
 
-        # Store in DB
+        # Store in DB. The refresh token is rewritten even when unchanged so a
+        # legacy plaintext row still gets encrypted.
         _upsert_setting(db, "schwab_access_token", token_data["access_token"])
-        _upsert_setting(db, "schwab_refresh_token", token_data["refresh_token"])
+        _upsert_setting(db, "schwab_refresh_token", new_refresh_value)
         _upsert_setting(db, "schwab_access_token_expires", access_expires.isoformat())
-        _upsert_setting(db, "schwab_refresh_token_expires", refresh_expires.isoformat())
-        _upsert_setting(db, "schwab_refresh_token_issued_at", now.replace(microsecond=0).isoformat())
+        if new_refresh_value != refresh_value:
+            _stamp_new_refresh_token(db, now)
         db.commit()
 
         # Update in-memory cache
@@ -285,6 +296,18 @@ def _upsert_setting(db, key: str, value: str):
         db.add(AppSetting(key=key, value=store_value))
 
 
+def _stamp_new_refresh_token(db, now: datetime) -> datetime:
+    """Record when a newly obtained refresh token was issued and expires.
+
+    Call only when the refresh token itself is new, never for an access-token refresh.
+    """
+    issued_at = now.replace(microsecond=0)
+    expires_at = issued_at + REFRESH_TOKEN_LIFETIME
+    _upsert_setting(db, "schwab_refresh_token_expires", expires_at.isoformat())
+    _upsert_setting(db, "schwab_refresh_token_issued_at", issued_at.isoformat())
+    return expires_at
+
+
 def store_schwab_tokens(db, app_key: str, app_secret: str, token_data: dict):
     """Store Schwab OAuth credentials and tokens in the database.
 
@@ -294,21 +317,17 @@ def store_schwab_tokens(db, app_key: str, app_secret: str, token_data: dict):
         app_secret: Schwab app secret
         token_data: Token response from Schwab (must have access_token, refresh_token)
     """
-    from datetime import timedelta
-
     now = datetime.now(timezone.utc)
     access_expires = now.replace(microsecond=0) + timedelta(
         seconds=token_data.get("expires_in", 1800)
     )
-    refresh_expires = now.replace(microsecond=0) + timedelta(days=7)
 
     _upsert_setting(db, "schwab_app_key", app_key)
     _upsert_setting(db, "schwab_app_secret", app_secret)
     _upsert_setting(db, "schwab_access_token", token_data["access_token"])
     _upsert_setting(db, "schwab_refresh_token", token_data["refresh_token"])
     _upsert_setting(db, "schwab_access_token_expires", access_expires.isoformat())
-    _upsert_setting(db, "schwab_refresh_token_expires", refresh_expires.isoformat())
-    _upsert_setting(db, "schwab_refresh_token_issued_at", now.replace(microsecond=0).isoformat())
+    refresh_expires = _stamp_new_refresh_token(db, now)
     db.commit()
 
     SchwabTokenManager().invalidate_token()

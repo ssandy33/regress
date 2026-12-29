@@ -81,7 +81,6 @@ from app.services.rules_config import (
 from app.services.schwab_client import SchwabClientError
 from app.services.schwab_connection import (
     EXPIRING_SOON_HOURS,
-    REFRESH_TOKEN_LIFETIME,
     parse_iso,
     read_connection_facts,
 )
@@ -149,10 +148,7 @@ def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
                 "expires_at": "not_connected: Schwab has not been set up in Regress."
             },
         )
-    issued_dt = parse_iso(facts["issued_at"])
-    # Derive expires_at = issued_at + 7d when issued_at is recorded; the two
-    # are written in the same transaction so both sides agree going forward.
-    expires_dt = issued_dt + REFRESH_TOKEN_LIFETIME if issued_dt else None
+    expires_dt = parse_iso(facts["expires_at"])
     status = _schwab_status(expires_dt)
     reasons: dict[str, str] = {}
     if expires_dt is None:
@@ -190,12 +186,14 @@ def get_connection_status(db: Session) -> ConnectionStatusResponse:
         )
 
     issued_dt = parse_iso(facts["issued_at"])
-    expires_dt = issued_dt + REFRESH_TOKEN_LIFETIME if issued_dt else None
+    expires_dt = parse_iso(facts["expires_at"])
     status = _schwab_status(expires_dt)
     reasons: dict[str, str] = {}
     hours_remaining = None
+    if issued_dt is None:
+        reasons["issued_at"] = _ISSUED_AT_UNKNOWN
     if expires_dt is None:
-        for field in ("issued_at", "expires_at", "hours_remaining"):
+        for field in ("expires_at", "hours_remaining"):
             reasons[field] = _ISSUED_AT_UNKNOWN
     else:
         delta = expires_dt - datetime.now(timezone.utc)
