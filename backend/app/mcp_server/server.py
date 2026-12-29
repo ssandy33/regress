@@ -272,16 +272,22 @@ def build_server() -> FastMCP:
             Field(description="Tax year, e.g. 2026. Defaults to the current year (Arizona time)."),
         ] = None,
     ) -> RealizedPnlResponse:
-        """Get estimated realized gains and losses for a tax year, computed from Schwab transactions.
+        """Get estimated realized gains and losses for a tax year.
+
+        Computed from Schwab transactions. Closes Schwab does not have, such as those from
+        before the account was opened, come from the Regress journal (source: journal) and are
+        part of the totals; totals.journal_realized_pnl is their share.
 
         Split into short-term and long-term, and within each into stock and options, with
         one row per closed lot, plus totals and a per-ticker summary. This is an estimate
         (first in, first out), not Schwab's 1099-B: say so when reporting it, and read notes.
 
         - Check complete first. When it is false the totals are partial: never report them as
-          the year's result, and pass on the warnings, which name what is missing. The
-          warnings come from comparing Schwab's transactions with the Regress journal.
-        - diagnostics counts what Schwab sent per year and what was skipped, for debugging.
+          the year's result, and pass on the warnings, which name what is missing.
+        - transferred_in means the position was moved in from another account, which is not a
+          purchase or a sale. basis_source says where its cost comes from.
+        - diagnostics is for debugging: what Schwab sent per year, what was skipped, the
+          positions moved in, and raw_samples of transactions Schwab left unclear.
         - Rows with an unknown cost have a null realized_pnl, are left out of the totals and
           are counted in excluded_rows. Mention them whenever excluded_rows is not 0.
         - wash_sale true means the same stock was bought within 30 days of a loss. Null means

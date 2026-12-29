@@ -1730,6 +1730,22 @@ class RealizedRow(BaseModel):
             "Null: possible, or not known yet; see null_reasons. The basis is not adjusted."
         ),
     )
+    source: Literal["schwab", "journal"] = Field(
+        default="schwab",
+        description="journal: Schwab's transactions do not have this close, the journal does.",
+    )
+    transferred_in: bool = Field(
+        default=False, description="The position was moved into this account, not opened in it."
+    )
+    basis_source: Optional[
+        Literal["schwab_position_average_price", "schwab_transfer_cost", "journal"]
+    ] = Field(
+        default=None,
+        description=(
+            "Where the opening cost (or, for a short position, the opening proceeds) comes "
+            "from, when that is not Schwab's own opening trade."
+        ),
+    )
     notes: list[str] = Field(default_factory=list)
     null_reasons: dict[str, str] = Field(
         default_factory=dict, description="Why each null field on this object is null."
@@ -1762,6 +1778,10 @@ class RealizedTotals(RealizedFigures):
         default=None, description="The sum of the losing rows, as a negative number."
     )
     complete: bool = Field(description="False: these totals are partial. See warnings.")
+    journal_realized_pnl: Optional[float] = Field(
+        default=None, description="The part of realized_pnl that comes from journal rows."
+    )
+    journal_rows: int = Field(default=0, description="Rows whose source is journal.")
 
 
 class RealizedTicker(BaseModel):
@@ -1769,6 +1789,9 @@ class RealizedTicker(BaseModel):
     short_term_pnl: Optional[float] = None
     long_term_pnl: Optional[float] = None
     total_pnl: Optional[float] = None
+    sources: list[Literal["schwab", "journal"]] = Field(
+        default_factory=list, description="Where this ticker's rows come from."
+    )
     wash_sale_flags: int = Field(description="Rows whose wash_sale is true.")
     excluded_rows: int = 0
     complete: bool = Field(
@@ -1813,10 +1836,73 @@ class RealizedDiagnosticsYear(BaseModel):
     null_reasons: dict[str, str] = Field(default_factory=dict)
 
 
+class RealizedAccountWindow(BaseModel):
+    account: int = Field(description="1, 2, 3...: a position in Schwab's list, not an id.")
+    first_transaction_date: Optional[str] = Field(
+        default=None, description="Closes before this can only come from the journal."
+    )
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedTransfer(BaseModel):
+    """A position that was moved into a Schwab account. It is an opening, not a sale."""
+
+    symbol: str
+    side: Literal["long", "short"]
+    quantity: float
+    transferred_on: str
+    open_date: Optional[str] = Field(default=None, description="From the journal.")
+    cost_basis: Optional[float] = Field(
+        default=None, description="Dollars. For a short position, the opening proceeds."
+    )
+    basis_source: Optional[
+        Literal["schwab_position_average_price", "schwab_transfer_cost", "journal"]
+    ] = None
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedRawItem(BaseModel):
+    """One Schwab transferItem. A field Schwab did not send is null."""
+
+    asset_type: Optional[str] = None
+    symbol: Optional[str] = None
+    put_call: Optional[str] = None
+    strike_price: Optional[float] = None
+    expiration_date: Optional[str] = None
+    amount: Optional[float] = None
+    cost: Optional[float] = None
+    price: Optional[float] = None
+    position_effect: Optional[str] = None
+    fee_type: Optional[str] = None
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class RealizedRawSample(BaseModel):
+    """One Schwab transaction, without account numbers, ids or hashes."""
+
+    why: list[Literal["no_opening_lot", "transfer", "missing_position_effect"]]
+    type: Optional[str] = None
+    description: Optional[str] = Field(
+        default=None, description="Numbers that could identify an account are masked with #."
+    )
+    trade_date: Optional[str] = None
+    time: Optional[str] = None
+    status: Optional[str] = None
+    net_amount: Optional[float] = None
+    items: list[RealizedRawItem] = Field(default_factory=list)
+    null_reasons: dict[str, str] = Field(default_factory=dict)
+
+
 class RealizedDiagnostics(BaseModel):
-    """Counts only: no account numbers, hashes or amounts."""
+    """For checking how Schwab's data was read. No account numbers, ids or hashes."""
 
     accounts_read: int
+    account_windows: list[RealizedAccountWindow] = Field(default_factory=list)
+    transfers_in: list[RealizedTransfer] = Field(default_factory=list)
+    raw_samples: list[RealizedRawSample] = Field(
+        default_factory=list,
+        description="Up to 20 transactions Schwab left unclear, as they were sent.",
+    )
     years: list[RealizedDiagnosticsYear] = Field(description="Newest first.")
     schwab_closes: int = Field(description="Instruments closed in the tax year, per Schwab.")
     journal_closes: int = Field(description="Instruments closed in the tax year, per the journal.")
@@ -1842,7 +1928,10 @@ class RealizedPnlResponse(BaseModel):
     long_term: RealizedTerm
     unknown_term: list[RealizedRow] = Field(
         default_factory=list,
-        description="Closed lots with no known opening date. In no total.",
+        description=(
+            "Closed lots with no known opening date. In neither term; in totals when the "
+            "result is known."
+        ),
     )
     totals: RealizedTotals
     complete: bool = Field(

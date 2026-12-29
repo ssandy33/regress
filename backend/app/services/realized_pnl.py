@@ -36,7 +36,11 @@ _DELIVERY_MAX_GAP = timedelta(days=5)
 # An option that expires on a Friday can be posted after a long weekend.
 POSTING_LAG = timedelta(days=4)
 
-Kind = Literal["trade", "removal", "expiration", "assignment", "exercise", "split", "transfer"]
+# "transfer_in" opens a lot that was moved here. "transfer" is a share change of unknown cause.
+Kind = Literal[
+    "trade", "removal", "expiration", "assignment", "exercise", "split", "transfer", "transfer_in"
+]
+BasisSource = Literal["schwab_position_average_price", "schwab_transfer_cost", "journal"]
 CloseReason = Literal["sale", "buy_to_close", "expired", "assigned", "exercised"]
 Term = Literal["short_term", "long_term"]
 
@@ -58,6 +62,11 @@ ADJUSTMENT_UNKNOWN = (
     "share_adjustment_undetermined: a split, transfer or other share change for this ticker "
     "could not be worked out from the transactions."
 )
+TRANSFER_COST_UNKNOWN = (
+    "transferred_in: Schwab sent no cost for this transferred position, and neither the "
+    "holdings nor the journal has one."
+)
+TRANSFER_DATE_UNKNOWN = "transferred_in: original purchase date unknown"
 UNRECONCILED = (
     "shares_do_not_reconcile: the transactions add up to more shares than Schwab says are "
     "held, so some sales are missing and the lots cannot be trusted."
@@ -66,6 +75,15 @@ REMOVAL_UNKNOWN = (
     "option_removal_unclassified: Schwab removed this option before expiration without saying "
     "why."
 )
+
+
+@dataclass(frozen=True)
+class Holding:
+    """What an account holds now. ``quantity`` is negative for a short position."""
+
+    quantity: Decimal
+    average_price: Optional[Decimal] = None  # per share, also for options
+    is_option: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,6 +107,11 @@ class Transaction:
     # True for a share movement that is not an ordinary trade.
     delivery: bool = False
     note: str = ""
+    # Schwab's record does not settle whether this was received or given.
+    direction_unsure: bool = False
+    # For a transfer in: when the position was first opened, and where its cost comes from.
+    acquired: Optional[date] = None
+    basis_source: Optional[BasisSource] = None
 
     @property
     def is_option(self) -> bool:
@@ -121,6 +144,9 @@ class ClosedLot:
     notes: list[str] = field(default_factory=list)
     null_reasons: dict[str, str] = field(default_factory=dict)
     wash_sale: Optional[bool] = None
+    source: Literal["schwab", "journal"] = "schwab"
+    basis_source: Optional[BasisSource] = None
+    transferred_in: bool = False
 
     @property
     def is_option(self) -> bool:
@@ -150,10 +176,13 @@ class _Lot:
     opened_by: Optional[str]
     unknown: str = ""  # why ``cash`` is None
     notes: list[str] = field(default_factory=list)
+    arrived: Optional[date] = None  # the day of the transaction that brought it here
+    transferred_in: bool = False
+    basis_source: Optional[BasisSource] = None
 
 
 @dataclass(frozen=True)
-class _Acquisition:
+class Purchase:
     id: str
     underlying: str
     on: date
@@ -191,12 +220,66 @@ class UnmatchedOpen:
 class Realized:
     rows: list[ClosedLot]
     unmatched_opens: list[UnmatchedOpen]
+    closed: list[ClosedLot] = field(default_factory=list)  # every year that was read
+    purchases: list[Purchase] = field(default_factory=list)
 
 
 def _event_order(t: Transaction):
     # An option expires or is assigned after the day's trading.
     at = t.at if t.kind == "trade" else datetime.combine(t.at.date(), time.max)
     return (at, t.effect != "open", t.id)
+
+
+# --- Transfers: which way did it move? ---
+
+
+def settle_directions(
+    transactions: Iterable[Transaction], held: Optional[Mapping[tuple[str, str], Decimal]]
+) -> list[Transaction]:
+    """Correct legs that Schwab's record leaves open, using what the account holds now.
+
+    A stock leg that looks given away, with nothing in the data to give, was received when
+    the account still holds that many shares. An option leg is settled by the position held
+    now or, once the contract is gone, by the way it was removed.
+    """
+    result = sorted(transactions, key=_event_order)
+    moves: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for t in result:
+        moves[(t.account, t.symbol)] += t.quantity
+    received: set[tuple[str, str]] = set()
+    running: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for index, t in enumerate(result):
+        key = (t.account, t.symbol)
+        now = (held or {}).get(key, ZERO)
+        others = moves[key] - t.quantity
+        if t.kind == "removal" and not running[key]:
+            # Nothing to remove, and the position shows up later: it was moved in.
+            if now * t.quantity > 0 or others * t.quantity < 0:
+                t = result[index] = replace(t, kind="transfer_in")
+        elif t.kind == "transfer" and t.quantity > 0 and not running[key]:
+            # The first shares of an account that had none cannot be a split.
+            if held is None or abs(now - moves[key]) <= _QUANTITY_TOLERANCE:
+                t = result[index] = replace(t, kind="transfer_in")
+        if t.direction_unsure and t.quantity < 0:
+            if t.is_option:
+                flip = now > 0 or (not now and others < 0)
+            else:
+                # Read as received, the account must not start out short.
+                fits = now - others + t.quantity >= -_QUANTITY_TOLERANCE
+                flip = key not in received and now >= -t.quantity and fits
+            if flip:
+                moves[key] -= 2 * t.quantity
+                note = "" if t.is_option else (
+                    "still_held: Schwab's record does not say which way these shares moved. "
+                    "The account still holds them, so they were moved in, not sold."
+                )
+                t = result[index] = replace(
+                    t, quantity=-t.quantity, kind="transfer_in", note=note
+                )
+        if t.quantity > 0:
+            received.add(key)
+        running[key] += t.quantity
+    return result
 
 
 # --- Assignment and exercise: pair each option with the shares it delivered ---
@@ -242,7 +325,8 @@ def _link_deliveries(
     unclaimed = {
         t.id: t.quantity
         for t in stream.values()
-        if not t.is_option and t.kind in ("trade", "transfer")
+        if not t.is_option
+        and (t.kind in ("trade", "transfer") or (t.kind == "transfer_in" and t.delivery))
     }
     links: dict[str, list[Transaction]] = {}
 
@@ -263,7 +347,7 @@ def _link_deliveries(
                 and abs(stock.at.date() - option.at.date()) <= _DELIVERY_MAX_GAP
                 and (
                     (stock.price == option.strike and (named or stock.at.date() >= option.at.date()))
-                    or (stock.delivery and stock.price in (None, ZERO, option.strike))
+                    or (stock.delivery and (named or stock.price in (None, ZERO, option.strike)))
                 )
             ),
             key=lambda t: (not t.delivery, abs(t.at - option.at), t.id),
@@ -310,7 +394,7 @@ def _link_deliveries(
                     symbol=option.underlying,
                     quantity=needed,
                     price=option.strike,
-                    fees=ZERO,
+                    fees=ZERO if legs else option.fees,
                     effect=None,
                     put_call=None,
                     strike=None,
@@ -340,7 +424,7 @@ class _Ledger:
     def __init__(self) -> None:
         self.lots: dict[tuple[str, str], list[_Lot]] = defaultdict(list)
         self.closed: list[ClosedLot] = []
-        self.acquisitions: list[_Acquisition] = []
+        self.purchases: list[Purchase] = []
         # Stocks whose share count is wrong: no lot of theirs has a trustworthy cost.
         self.untrusted: set[tuple[str, str]] = set()
         # Symbols known to have had no position before the data starts. A sale with nothing
@@ -371,6 +455,8 @@ class _Ledger:
         cash = t.net_cash
         if cash is None:
             unknown = unknown or PRICE_MISSING
+            if t.kind == "transfer_in":
+                unknown = TRANSFER_COST_UNKNOWN
         elif extra_cash is None:
             cash, unknown = None, unknown or PREMIUM_UNKNOWN
         else:
@@ -402,7 +488,8 @@ class _Ledger:
 
         # An unmarked option trade with nothing to close is an opening trade. If that is
         # wrong, the lot outlives its contract and is reported by ``unmatched_opens``.
-        opens = t.effect == "open" or (
+        moved_in = t.kind == "transfer_in"
+        opens = moved_in or t.effect == "open" or (
             t.effect is None and (t.is_option or bought or key in self.started_empty)
         )
         if not opens:
@@ -412,14 +499,25 @@ class _Ledger:
         if key in self.untrusted:
             amount, unknown = None, UNRECONCILED
         side: Literal["long", "short"] = "long" if bought else "short"
+        # Moving a position between accounts is not a purchase: its own date counts.
+        opened = t.acquired if moved_in else t.at.date()
         self.lots[key].append(
-            _Lot(side, left, amount, t.at.date(), t.id, unknown=unknown, notes=notes)
+            _Lot(
+                side,
+                left,
+                amount,
+                opened,
+                t.id,
+                unknown=unknown,
+                notes=notes,
+                arrived=t.at.date(),
+                transferred_in=moved_in,
+                basis_source=None if amount is None else t.basis_source,
+            )
         )
         self.instruments[key] = t
-        if bought and (not t.is_option or t.put_call == "call"):
-            self.acquisitions.append(
-                _Acquisition(t.id, t.underlying, t.at.date(), left, t.is_option)
-            )
+        if bought and opened and (not t.is_option or t.put_call == "call"):
+            self.purchases.append(Purchase(t.id, t.underlying, opened, left, t.is_option))
 
     def _close(self, t, lot, size, lot_cash, part, reason, unknown, notes) -> None:
         long = lot.side == "long"
@@ -435,7 +533,8 @@ class _Ledger:
         if reasons:
             reasons["realized_pnl"] = next(iter(reasons.values()))
         if lot.opened is None:
-            reasons.update(dict.fromkeys(("open_date", "holding_days", "term"), lot.unknown))
+            undated = TRANSFER_DATE_UNKNOWN if lot.transferred_in else lot.unknown
+            reasons.update(dict.fromkeys(("open_date", "holding_days", "term"), undated))
         row_notes = [*lot.notes, *notes]
         if not long and not t.is_option:
             row_notes.append(
@@ -459,6 +558,8 @@ class _Ledger:
                 close_reason=reason,
                 notes=row_notes,
                 null_reasons=reasons,
+                basis_source=lot.basis_source,
+                transferred_in=lot.transferred_in,
             )
         )
         self._consumed[t.id][lot.opened_by] += size
@@ -538,22 +639,24 @@ class _Ledger:
         """Lots still open that should be gone, if the missing close can fall in ``year``."""
         result = []
         for key, t in self.instruments.items():
-            lots = [lot for lot in self.lots[key] if lot.opened and lot.opened.year <= year]
+            lots = [lot for lot in self.lots[key] if lot.arrived and lot.arrived.year <= year]
             if t.is_option:
                 gone = t.expiration and t.expiration < data_end - POSTING_LAG
                 if gone and year <= t.expiration.year:
                     result += [
-                        UnmatchedOpen(t.underlying, t.symbol, lot.opened, lot.quantity)
+                        UnmatchedOpen(t.underlying, t.symbol, lot.arrived, lot.quantity)
                         for lot in lots
                     ]
             elif key in self.untrusted and lots:
-                result.append(UnmatchedOpen(t.underlying, t.symbol, lots[0].opened, None))
+                result.append(UnmatchedOpen(t.underlying, t.symbol, lots[0].arrived, None))
         return result
 
-    def flag_wash_sales(self, data_start: date, data_end: date) -> None:
+    def flag_wash_sales(
+        self, data_start: date, data_end: date, elsewhere: Iterable[Purchase]
+    ) -> None:
         window = timedelta(days=WASH_SALE_DAYS)
         by_underlying = defaultdict(list)
-        for bought in self.acquisitions:
+        for bought in [*self.purchases, *elsewhere]:
             by_underlying[bought.underlying].append(bought)
         for row in self.closed:
             pnl = row.realized_pnl
@@ -601,6 +704,7 @@ def compute_realized(
     data_start: date,
     data_end: date,
     shares_held: Optional[Mapping[tuple[str, str], Decimal]] = None,
+    purchases_elsewhere: Iterable[Purchase] = (),
 ) -> Realized:
     """Return every lot closed in ``year``, oldest first, and the opens with a lost close.
 
@@ -608,7 +712,53 @@ def compute_realized(
     (account, symbol). With it, shares owned before ``data_start`` are recognized: first
     in, first out sells those first, and their cost is unknown. Without it (``None``),
     such shares cannot be noticed and a later purchase is matched instead.
+    ``purchases_elsewhere`` only count for the wash-sale flags.
     """
+    ledger = _run_ledger(transactions, data_end, shares_held)
+    ledger.flag_wash_sales(data_start, data_end, purchases_elsewhere)
+    rows = [row for row in ledger.closed if row.close_date.year == year]
+    return Realized(
+        rows=sorted(rows, key=lambda r: (r.close_date, r.symbol)),
+        unmatched_opens=ledger.unmatched_opens(year, data_end),
+        closed=ledger.closed,
+        purchases=ledger.purchases,
+    )
+
+
+@dataclass(frozen=True)
+class OpenLot:
+    side: Literal["long", "short"]
+    quantity: Decimal
+    cash: Optional[Decimal]
+    opened: Optional[date]
+
+
+def open_lots(transactions: Iterable[Transaction], as_of: date) -> dict[str, list[OpenLot]]:
+    """The lots of a single account that were open at the end of ``as_of``, by symbol."""
+    ledger = _run_ledger([t for t in transactions if t.at.date() <= as_of], as_of, None)
+    return {
+        symbol: [OpenLot(lot.side, lot.quantity, lot.cash, lot.opened) for lot in lots]
+        for (_, symbol), lots in ledger.lots.items()
+    }
+
+
+def take_part(lot: ClosedLot, quantity: Decimal) -> ClosedLot:
+    """The first ``quantity`` of a closed lot, with its share of the money."""
+    return replace(
+        lot,
+        quantity=quantity,
+        proceeds=_take(lot.proceeds, quantity, lot.quantity),
+        cost_basis=_take(lot.cost_basis, quantity, lot.quantity),
+        notes=list(lot.notes),
+        null_reasons=dict(lot.null_reasons),
+    )
+
+
+def _run_ledger(
+    transactions: Iterable[Transaction],
+    data_end: date,
+    shares_held: Optional[Mapping[tuple[str, str], Decimal]],
+) -> _Ledger:
     stream, links = _link_deliveries(_orient_removals(transactions))
     ledger = _Ledger()
 
@@ -638,7 +788,7 @@ def compute_realized(
         if t.id in links:
             ledger.settle_option(t, links[t.id])
         elif t.kind == "expiration":
-            ledger.apply(replace(t, price=ZERO, fees=ZERO, effect="close"), "expired")
+            ledger.apply(replace(t, price=ZERO, effect="close"), "expired")
         elif t.kind == "removal":
             first = len(ledger.closed)
             ledger.apply(replace(t, price=None, effect="close"), unknown=REMOVAL_UNKNOWN)
@@ -650,9 +800,4 @@ def compute_realized(
         else:
             ledger.apply(t)
 
-    ledger.flag_wash_sales(data_start, data_end)
-    rows = [row for row in ledger.closed if row.close_date.year == year]
-    return Realized(
-        rows=sorted(rows, key=lambda r: (r.close_date, r.symbol)),
-        unmatched_opens=ledger.unmatched_opens(year, data_end),
-    )
+    return ledger

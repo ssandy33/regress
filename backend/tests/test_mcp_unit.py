@@ -182,7 +182,7 @@ def test_schwab_client_offers_only_reads_the_tools_need():
         "get_cash_balances",
         "get_account_hashes",
         "get_transactions",
-        "get_share_counts",
+        "get_holdings",
     }
 
 
