@@ -293,7 +293,7 @@ def fake_account_numbers(_self):
     return [{"accountNumber": ACCOUNT_NUMBER, "hashValue": "HASH1"}]
 
 
-def fake_transactions(_self, _account_hash, start, end):
+def fake_transactions(_self, _account_hash, start, end, _types):
     """The QA transactions in Schwab's raw shape, real account number included."""
     return [
         {**raw, "accountNumber": ACCOUNT_NUMBER}
@@ -304,7 +304,8 @@ def fake_transactions(_self, _account_hash, start, end):
 
 def fake_positions(_self, _account_hash):
     return [
-        {"longQuantity": shares, "shortQuantity": 0,
+        {"longQuantity": float(holding.quantity), "shortQuantity": 0,
+         "averagePrice": float(holding.average_price),
          "instrument": {"assetType": "EQUITY", "symbol": symbol}}
-        for symbol, shares in realized_pnl_demo.SHARES_HELD.items()
+        for symbol, holding in realized_pnl_demo.HOLDINGS.items()
     ]

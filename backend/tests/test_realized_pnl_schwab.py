@@ -86,7 +86,8 @@ def test_share_deliveries_without_cash():
     extra = {"type": "RECEIVE_AND_DELIVER", "netAmount": 0}
     split = one({**stock(1, DAY, "NVDA", 90, 0.0), **extra, "description": "Stock Split"})
     moved = one({**stock(1, DAY, "NVDA", 90, 0.0), **extra, "description": "Journal"})
-    assert (split.kind, moved.kind) == ("split", "transfer")
+    unnamed = one({**stock(1, DAY, "NVDA", 90, 0.0), **extra})
+    assert (split.kind, moved.kind, unnamed.kind) == ("split", "transfer_in", "transfer")
 
 
 @pytest.mark.unit
@@ -123,7 +124,7 @@ class FakeClient:
             raise SchwabClientError("boom", status_code=400)
         return []
 
-    def get_share_counts(self, _hash):
+    def get_holdings(self, _hash):
         return {}
 
 
@@ -146,7 +147,7 @@ def test_failed_older_year_shortens_the_history():
     client = FakeClient(fails={2024})
     history = service._fetch_history(client, 2026, NOW)
     assert (history.start, history.truncated_before) == (date(2025, 1, 1), 2024)
-    body = service.build_response(2026, [], history)
+    body = service.build_response(2026, None, history)
     assert body.complete is False
     assert body.warnings[0].startswith("history_incomplete")
     assert [year.year for year in body.diagnostics.years] == [2026, 2025]
@@ -166,13 +167,13 @@ def test_missing_holdings_are_reported_and_not_cached(monkeypatch):
     service.clear_cache()
     client = FakeClient()
     with monkeypatch.context() as patch:
-        patch.setattr(client, "get_share_counts", fail)
+        patch.setattr(client, "get_holdings", fail)
         history = service._load_history(client, service.current_tax_year())
-    body = service.build_response(2026, [], history)
+    body = service.build_response(2026, None, history)
     assert body.null_reasons["shares_held"].startswith("holdings_unavailable")
     assert body.complete is False
     # The next request tries again, and that answer is kept.
     first = service._load_history(client, service.current_tax_year())
-    assert first.shares_held == {}
+    assert first.holdings == {}
     assert service._load_history(client, service.current_tax_year()) is first
     service.clear_cache()

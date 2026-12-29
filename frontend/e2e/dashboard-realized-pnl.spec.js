@@ -204,6 +204,28 @@ test.describe('Realized P&L card @e2e', () => {
     await expect(banner).toContainText('AAL put 15');
   });
 
+  test('tags lots from the journal and lots that were transferred in', async ({ page }) => {
+    await open(page, (year) => {
+      const full = payload(year);
+      const stock = { ...LOT, wash_sale: false, notes: [], source: 'schwab', transferred_in: false };
+      full.short_term.stock.rows = [
+        stock,
+        { ...stock, source: 'journal', basis_source: 'journal' },
+        { ...stock, transferred_in: true, basis_source: 'schwab_position_average_price' },
+      ];
+      return full;
+    });
+    await page.getByTestId('realized-pnl-ticker-SOFI').click();
+    const lots = page.getByTestId('realized-pnl-lot');
+    await expect(lots).toHaveCount(3);
+    await expect(lots.nth(0)).not.toContainText(/Journal|Transferred in/);
+    await expect(lots.nth(1).getByTestId('realized-pnl-source-journal')).toHaveText('Journal');
+    const moved = lots.nth(2).getByTestId('realized-pnl-transferred-in');
+    await expect(moved).toHaveText('Transferred in');
+    await expect(moved).toHaveAttribute('title', /Schwab's average price/);
+    await expect(page.getByTestId('realized-pnl-incomplete')).toHaveCount(0);
+  });
+
   test('the year picker loads another year', async ({ page }) => {
     await open(page, (year) => payload(year, year === YEAR ? -100.66 : 10));
     await expect(page.getByTestId('realized-pnl-year')).toHaveValue(String(YEAR));
