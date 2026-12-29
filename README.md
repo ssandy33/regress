@@ -550,23 +550,33 @@ call. No tokens are ever returned or logged.
 `get_realized_pnl` takes an optional `year` (the current one by default, up to six back) and
 returns the same data as `GET /api/pnl/realized?year=YYYY` and the dashboard's **Realized P&L**
 card: closed lots split into short-term and long-term, and within each into stock and options.
-It is an estimate, computed first in, first out from your live Schwab transactions, and can
-differ from Schwab's 1099-B. Things to know:
+It is an estimate, computed first in, first out from your live Schwab transactions and, for
+closes Schwab does not have, from the Regress journal. It can differ from Schwab's 1099-B. Things to know:
 
 - It reads the tax year plus the two years before it. A lot opened earlier has no known cost:
   its row is listed with a null result, left out of the totals and counted in `excluded_rows`.
 - The premium of an assigned option moves into the stock's cost (puts) or proceeds (calls).
 - A loss is flagged as a wash sale when the same stock was bought within 30 days either side.
   The basis is never adjusted.
-- Without a Schwab sign-in every figure is null, with the reason. The journal is never used
-  for the figures.
-- The result is compared with the journal. `complete` is false when the journal has a close
-  that Schwab's transactions lack, when a close has no opening trade (or the reverse), when
-  Schwab sent something that could not be read, or when history or holdings could not be read
-  in full. The totals are then partial, and `warnings` names the contracts and dates. Closes
-  only Schwab has are listed too, but do not make the result incomplete.
+- Without a Schwab sign-in every figure is null, with the reason.
+- Schwab only knows an account since it was opened. Closes it does not have, such as those
+  from before, come from the journal: those rows have `source: "journal"`, count in every
+  total, and are summed in `totals.journal_realized_pnl` (`totals.journal_rows` counts them).
+  Options are matched by contract and quantity, stock sales by quantity and date; where both
+  sources have a close, Schwab's is used.
+- Positions moved in from another account are openings, not sales (`transferred_in`). Their
+  cost is Schwab's average price for the holding, or else the cost on the transfer;
+  `basis_source` says which. Their purchase date comes from the journal. Without one the term
+  is unknown, and the result counts in the total but in neither term.
+- `complete` is false when neither source shows how a trade was closed, when a close has no
+  opening trade, when Schwab sent something that could not be read, or when history or
+  holdings could not be read in full. The totals are then partial, and `warnings` names the
+  contracts and dates. Smaller differences between Schwab and the journal are listed too, but
+  do not make the result incomplete.
 - `diagnostics` counts, per year read, what Schwab returned and what was skipped and why. It
-  holds no account numbers.
+  also lists each account's first transaction date, the positions moved in, and up to 20
+  transactions Schwab left unclear (`raw_samples`). It holds no account numbers, ids or
+  hashes, and numbers in descriptions are masked.
 - Schwab's transactions are kept in memory for 15 minutes, so a new trade can take that long
   to appear.
 

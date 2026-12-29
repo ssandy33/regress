@@ -1,14 +1,14 @@
 """Is a realized P&L complete? Pure functions: no database, no network.
 
-Schwab's transactions are the source of the figures, and the journal is a second record of
-the same trades. A close that only the journal knows means Schwab's data has a hole, so the
-totals are partial. The journal is never used for the figures themselves.
+Schwab's transactions come first, and the journal is a second record of the same trades.
+:mod:`app.services.realized_pnl_journal` turns closes that only the journal has into rows. A
+close that neither source can account for means the totals are partial.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from typing import Iterable, Optional
@@ -37,6 +37,11 @@ class JournalTrade:
     expiration: Optional[date]
     on: Optional[date]
     closed_on: Optional[date] = None
+    close_reason: Optional[str] = None
+    premium: Optional[float] = None  # per share, negative when paid
+    unit_amount: Optional[float] = None  # price per share of stock
+    fees: float = 0.0
+    side: Optional[str] = None  # put or call, once ``settle_expirations`` has run
 
 
 @dataclass(frozen=True)
@@ -73,7 +78,7 @@ class _Closes:
 Closes = dict[Instrument, _Closes]
 
 
-def _ticker(name: str) -> str:
+def plain_ticker(name: str) -> str:
     """Schwab writes share classes as BRK/B, the journal may use BRK.B."""
     return name.strip().upper().replace("/", ".")
 
@@ -86,13 +91,73 @@ def _contracts(quantity: Decimal) -> str:
     return f"{quantity.normalize():f}"
 
 
-def schwab_closes(rows: Iterable[ClosedLot]) -> Closes:
+def tally_closes(rows: Iterable[ClosedLot]) -> Closes:
     closes: Closes = defaultdict(_Closes)
     for row in rows:
         strike = None if row.strike is None else Decimal(row.strike)
-        key = Instrument(_ticker(row.underlying), row.put_call, strike, row.expiration)
+        key = Instrument(plain_ticker(row.underlying), row.put_call, strike, row.expiration)
         closes[key].add(row.quantity, row.close_date)
     return dict(closes)
+
+
+def _tally_opens(trades: Iterable[JournalTrade]) -> dict[Instrument, Decimal]:
+    opened: dict[Instrument, Decimal] = defaultdict(Decimal)
+    for t in trades:
+        if t.trade_type in _OPENED_SIDE and t.strike is not None:
+            opened[option_key(t, _OPENED_SIDE[t.trade_type])] += t.quantity
+    return opened
+
+
+def settle_expirations(trades: Iterable[JournalTrade], schwab: Closes) -> list[JournalTrade]:
+    """Set the side of every option trade, and give full expirations their missing row.
+
+    The journal does not say whether a put or a call expired; the opening trades do. It can
+    also mark an opening row as fully expired without a closing row.
+    """
+    trades = [t for t in trades if t.on]
+    opened = _tally_opens(trades)
+    used: dict[Instrument, Decimal] = defaultdict(Decimal)
+    result = []
+    # Closes that name their side come first, so an expiration gets what is left.
+    for t in sorted(trades, key=lambda t: t.trade_type == "expired"):
+        side = _OPENED_SIDE.get(t.trade_type) or _CLOSED_SIDE.get(t.trade_type)
+        if t.trade_type in _CLOSED_SIDE and t.strike is not None:
+            if side is None:
+                side = max(
+                    ("put", "call"),
+                    key=lambda s: (
+                        opened.get(option_key(t, s), ZERO) - used[option_key(t, s)],
+                        schwab.get(option_key(t, s), _Closes()).quantity
+                        - used[option_key(t, s)],
+                    ),
+                )
+            used[option_key(t, side)] += t.quantity
+        result.append(replace(t, side=side))
+
+    for index, t in enumerate(result):
+        if (
+            t.trade_type in _OPENED_SIDE
+            and t.close_reason == "full_expiration"
+            and t.expiration
+            and t.strike is not None
+            and option_key(t, t.side) not in used
+        ):
+            result[index] = replace(t, closed_on=None, close_reason=None)
+            result.append(
+                replace(
+                    result[index],
+                    trade_type="expired",
+                    on=t.expiration,
+                    premium=0.0,
+                    fees=0.0,
+                )
+            )
+    return result
+
+
+def close_date(t: JournalTrade) -> date:
+    """The day a close counts. Expirations and assignments are posted a business day late."""
+    return min(t.on, t.expiration) if t.trade_type in _REMOVED and t.expiration else t.on
 
 
 def journal_closes(
@@ -103,44 +168,23 @@ def journal_closes(
     An option leg can also be marked closed on its opening row, without a closing row. That
     counts only when its contract has no closing row at all, so nothing counts twice.
     """
-    trades = [t for t in trades if t.on]
     closes: Closes = defaultdict(_Closes)
-    opened: dict[Instrument, Decimal] = defaultdict(Decimal)
     marked: list[tuple[Instrument, JournalTrade]] = []
-    for t in trades:
-        if t.trade_type in _OPENED_SIDE and t.strike is not None:
-            key = _option(t, _OPENED_SIDE[t.trade_type])
-            opened[key] += t.quantity
-            if t.closed_on:
-                marked.append((key, t))
-
     has_closing_row: set[Instrument] = set()
-    used: dict[Instrument, Decimal] = defaultdict(Decimal)
-    # Closes that name their side come first, so an expiration gets what is left.
-    for t in sorted(trades, key=lambda t: t.trade_type == "expired"):
+    for t in settle_expirations(trades, schwab):
         if t.trade_type == "sell_stock":
             if t.on.year == year:
-                closes[Instrument(_ticker(t.ticker))].add(t.quantity, t.on)
+                closes[Instrument(plain_ticker(t.ticker))].add(t.quantity, t.on)
+        elif t.strike is None:
             continue
-        if t.trade_type not in _CLOSED_SIDE or t.strike is None:
-            continue
-        side = _CLOSED_SIDE[t.trade_type]
-        if side is None:
-            side = max(
-                ("put", "call"),
-                key=lambda s: (
-                    opened.get(_option(t, s), ZERO) - used[_option(t, s)],
-                    schwab.get(_option(t, s), _Closes()).quantity - used[_option(t, s)],
-                ),
-            )
-        key = _option(t, side)
-        used[key] += t.quantity
-        has_closing_row.add(key)
-        on = t.on
-        if t.trade_type in _REMOVED and t.expiration:
-            on = min(on, t.expiration)  # posted on the next business day
-        if on.year == year:
-            closes[key].add(t.quantity, on)
+        elif t.trade_type in _OPENED_SIDE:
+            if t.closed_on:
+                marked.append((option_key(t, t.side), t))
+        elif t.trade_type in _CLOSED_SIDE:
+            key = option_key(t, t.side)
+            has_closing_row.add(key)
+            if close_date(t).year == year:
+                closes[key].add(t.quantity, close_date(t))
 
     for key, t in marked:
         settled = t.closed_on <= data_end - POSTING_LAG  # Schwab has had time to post it
@@ -149,23 +193,26 @@ def journal_closes(
     return dict(closes)
 
 
-def _option(t: JournalTrade, side: str) -> Instrument:
+def option_key(t: JournalTrade, side: str) -> Instrument:
     strike = Decimal(str(round(t.strike, 3)))
-    return Instrument(_ticker(t.ticker), side, strike, t.expiration)
+    return Instrument(plain_ticker(t.ticker), side, strike, t.expiration)
 
 
-def _journal_issues(schwab: Closes, journal: Closes) -> list[Issue]:
+def _journal_issues(schwab: Closes, journal: Closes, filled_in: Closes) -> list[Issue]:
     issues = []
     delivered: dict[str, Decimal] = defaultdict(Decimal)
     for key, closed in journal.items():
-        found = schwab.get(key, _Closes())
+        found = max(
+            (source.get(key, _Closes()) for source in (schwab, filled_in)),
+            key=lambda closes: closes.quantity,
+        )
         tolerance = ZERO if key.put_call else _SHARE_TOLERANCE
         if closed.quantity - found.quantity > tolerance:
             issues.append(
                 Issue(
                     f"schwab_close_missing: {key}: the journal has {_contracts(closed.quantity)} "
-                    f"closed ({_dates(closed.dates)}), Schwab's transactions have "
-                    f"{_contracts(found.quantity)}. The difference is not in the totals.",
+                    f"closed ({_dates(closed.dates)}), but only "
+                    f"{_contracts(found.quantity)} could be accounted for. The difference is not in the totals.",
                     key.ticker,
                 )
             )
@@ -206,7 +253,21 @@ def _ledger_issues(realized: Realized) -> list[Issue]:
             Issue(
                 f"{code}: {symbol}: {quantity} closed ({_dates(r.close_date for r in rows)}) "
                 f"but not counted: {text}",
-                _ticker(underlying),
+                plain_ticker(underlying),
+            )
+        )
+    undated: dict[str, list[ClosedLot]] = defaultdict(list)
+    for row in realized.rows:
+        if row.realized_pnl is not None and row.term is None:
+            undated[row.symbol].append(row)
+    for symbol, rows in undated.items():
+        issues.append(
+            Issue(
+                f"term_unknown: {symbol}: the original purchase date of the shares closed on "
+                f"{_dates(r.close_date for r in rows)} is not known. The result is in the total, "
+                "but in neither the short-term nor the long-term part.",
+                plain_ticker(rows[0].underlying),
+                blocking=False,
             )
         )
     for lot in realized.unmatched_opens:
@@ -218,18 +279,25 @@ def _ledger_issues(realized: Realized) -> list[Issue]:
         else:
             text = (
                 f"unmatched_open: {lot.symbol}: {_contracts(lot.quantity)} opened {lot.opened} "
-                "has expired, but Schwab's transactions do not show how it was closed."
+                "has expired, but no transaction shows how it was closed."
             )
-        issues.append(Issue(text, _ticker(lot.underlying)))
+        issues.append(Issue(text, plain_ticker(lot.underlying)))
     return issues
 
 
 def find_issues(
-    realized: Realized, trades: Iterable[JournalTrade], year: int, data_end: date
+    realized: Realized,
+    trades: Iterable[JournalTrade],
+    year: int,
+    data_end: date,
+    filled_in: Optional[Closes] = None,
 ) -> tuple[list[Issue], int, int]:
-    """Return the issues, blocking ones first, and how many instruments each side closed."""
-    schwab = schwab_closes(realized.rows)
+    """Return the issues, blocking ones first, and how many instruments each side closed.
+
+    ``filled_in`` is what the journal itself could be turned into rows for.
+    """
+    schwab = tally_closes(row for row in realized.rows if row.source == "schwab")
     journal = journal_closes(trades, year, data_end, schwab)
-    issues = [*_journal_issues(schwab, journal), *_ledger_issues(realized)]
+    issues = [*_journal_issues(schwab, journal, filled_in or {}), *_ledger_issues(realized)]
     issues.sort(key=lambda issue: (not issue.blocking, issue.ticker or "", issue.text))
     return issues, len(schwab), len(journal)

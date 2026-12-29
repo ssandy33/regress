@@ -3230,6 +3230,23 @@ export interface components {
             /** Min */
             min: number;
         };
+        /** RealizedAccountWindow */
+        RealizedAccountWindow: {
+            /**
+             * Account
+             * @description 1, 2, 3...: a position in Schwab's list, not an id.
+             */
+            account: number;
+            /**
+             * First Transaction Date
+             * @description Closes before this can only come from the journal.
+             */
+            first_transaction_date?: string | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+        };
         /** RealizedDataWindow */
         RealizedDataWindow: {
             /** End */
@@ -3239,9 +3256,11 @@ export interface components {
         };
         /**
          * RealizedDiagnostics
-         * @description Counts only: no account numbers, hashes or amounts.
+         * @description For checking how Schwab's data was read. No account numbers, ids or hashes.
          */
         RealizedDiagnostics: {
+            /** Account Windows */
+            account_windows?: components["schemas"]["RealizedAccountWindow"][];
             /** Accounts Read */
             accounts_read: number;
             /**
@@ -3250,10 +3269,17 @@ export interface components {
              */
             journal_closes: number;
             /**
+             * Raw Samples
+             * @description Up to 20 transactions Schwab left unclear, as they were sent.
+             */
+            raw_samples?: components["schemas"]["RealizedRawSample"][];
+            /**
              * Schwab Closes
              * @description Instruments closed in the tax year, per Schwab.
              */
             schwab_closes: number;
+            /** Transfers In */
+            transfers_in?: components["schemas"]["RealizedTransfer"][];
             /**
              * Years
              * @description Newest first.
@@ -3433,7 +3459,7 @@ export interface components {
             totals: components["schemas"]["RealizedTotals"];
             /**
              * Unknown Term
-             * @description Closed lots with no known opening date. In no total.
+             * @description Closed lots with no known opening date. In neither term; in totals when the result is known.
              */
             unknown_term?: components["schemas"]["RealizedRow"][];
             /**
@@ -3445,10 +3471,74 @@ export interface components {
             year: number;
         };
         /**
+         * RealizedRawItem
+         * @description One Schwab transferItem. A field Schwab did not send is null.
+         */
+        RealizedRawItem: {
+            /** Amount */
+            amount?: number | null;
+            /** Asset Type */
+            asset_type?: string | null;
+            /** Cost */
+            cost?: number | null;
+            /** Expiration Date */
+            expiration_date?: string | null;
+            /** Fee Type */
+            fee_type?: string | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Position Effect */
+            position_effect?: string | null;
+            /** Price */
+            price?: number | null;
+            /** Put Call */
+            put_call?: string | null;
+            /** Strike Price */
+            strike_price?: number | null;
+            /** Symbol */
+            symbol?: string | null;
+        };
+        /**
+         * RealizedRawSample
+         * @description One Schwab transaction, without account numbers, ids or hashes.
+         */
+        RealizedRawSample: {
+            /**
+             * Description
+             * @description Numbers that could identify an account are masked with #.
+             */
+            description?: string | null;
+            /** Items */
+            items?: components["schemas"]["RealizedRawItem"][];
+            /** Net Amount */
+            net_amount?: number | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Status */
+            status?: string | null;
+            /** Time */
+            time?: string | null;
+            /** Trade Date */
+            trade_date?: string | null;
+            /** Type */
+            type?: string | null;
+            /** Why */
+            why: ("no_opening_lot" | "transfer" | "missing_position_effect")[];
+        };
+        /**
          * RealizedRow
          * @description One closed lot. A sale that closes several lots gives several rows.
          */
         RealizedRow: {
+            /**
+             * Basis Source
+             * @description Where the opening cost (or, for a short position, the opening proceeds) comes from, when that is not Schwab's own opening trade.
+             */
+            basis_source?: ("schwab_position_average_price" | "schwab_transfer_cost" | "journal") | null;
             /** Close Date */
             close_date: string;
             /** Close Reason */
@@ -3495,12 +3585,25 @@ export interface components {
              */
             side: "long" | "short";
             /**
+             * Source
+             * @description journal: Schwab's transactions do not have this close, the journal does.
+             * @default schwab
+             * @enum {string}
+             */
+            source: "schwab" | "journal";
+            /**
              * Symbol
              * @description The ticker, or the full OCC symbol of an option.
              */
             symbol: string;
             /** Term */
             term?: ("short_term" | "long_term") | null;
+            /**
+             * Transferred In
+             * @description The position was moved into this account, not opened in it.
+             * @default false
+             */
+            transferred_in: boolean;
             /** Underlying */
             underlying: string;
             /**
@@ -3535,6 +3638,11 @@ export interface components {
             };
             /** Short Term Pnl */
             short_term_pnl?: number | null;
+            /**
+             * Sources
+             * @description Where this ticker's rows come from.
+             */
+            sources?: ("schwab" | "journal")[];
             /** Total Pnl */
             total_pnl?: number | null;
             /** Underlying */
@@ -3566,6 +3674,17 @@ export interface components {
              */
             gains?: number | null;
             /**
+             * Journal Realized Pnl
+             * @description The part of realized_pnl that comes from journal rows.
+             */
+            journal_realized_pnl?: number | null;
+            /**
+             * Journal Rows
+             * @description Rows whose source is journal.
+             * @default 0
+             */
+            journal_rows: number;
+            /**
              * Losses
              * @description The sum of the losing rows, as a negative number.
              */
@@ -3578,6 +3697,39 @@ export interface components {
             proceeds?: number | null;
             /** Realized Pnl */
             realized_pnl?: number | null;
+        };
+        /**
+         * RealizedTransfer
+         * @description A position that was moved into a Schwab account. It is an opening, not a sale.
+         */
+        RealizedTransfer: {
+            /** Basis Source */
+            basis_source?: ("schwab_position_average_price" | "schwab_transfer_cost" | "journal") | null;
+            /**
+             * Cost Basis
+             * @description Dollars. For a short position, the opening proceeds.
+             */
+            cost_basis?: number | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Open Date
+             * @description From the journal.
+             */
+            open_date?: string | null;
+            /** Quantity */
+            quantity: number;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "long" | "short";
+            /** Symbol */
+            symbol: string;
+            /** Transferred On */
+            transferred_on: string;
         };
         /**
          * ReconcilePositionDiff

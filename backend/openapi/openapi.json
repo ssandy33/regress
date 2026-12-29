@@ -4230,6 +4230,39 @@
         "title": "RangeRule",
         "type": "object"
       },
+      "RealizedAccountWindow": {
+        "properties": {
+          "account": {
+            "description": "1, 2, 3...: a position in Schwab's list, not an id.",
+            "title": "Account",
+            "type": "integer"
+          },
+          "first_transaction_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Closes before this can only come from the journal.",
+            "title": "First Transaction Date"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "title": "RealizedAccountWindow",
+        "type": "object"
+      },
       "RealizedDataWindow": {
         "properties": {
           "end": {
@@ -4249,8 +4282,15 @@
         "type": "object"
       },
       "RealizedDiagnostics": {
-        "description": "Counts only: no account numbers, hashes or amounts.",
+        "description": "For checking how Schwab's data was read. No account numbers, ids or hashes.",
         "properties": {
+          "account_windows": {
+            "items": {
+              "$ref": "#/components/schemas/RealizedAccountWindow"
+            },
+            "title": "Account Windows",
+            "type": "array"
+          },
           "accounts_read": {
             "title": "Accounts Read",
             "type": "integer"
@@ -4260,10 +4300,25 @@
             "title": "Journal Closes",
             "type": "integer"
           },
+          "raw_samples": {
+            "description": "Up to 20 transactions Schwab left unclear, as they were sent.",
+            "items": {
+              "$ref": "#/components/schemas/RealizedRawSample"
+            },
+            "title": "Raw Samples",
+            "type": "array"
+          },
           "schwab_closes": {
             "description": "Instruments closed in the tax year, per Schwab.",
             "title": "Schwab Closes",
             "type": "integer"
+          },
+          "transfers_in": {
+            "items": {
+              "$ref": "#/components/schemas/RealizedTransfer"
+            },
+            "title": "Transfers In",
+            "type": "array"
           },
           "years": {
             "description": "Newest first.",
@@ -4616,7 +4671,7 @@
             "$ref": "#/components/schemas/RealizedTotals"
           },
           "unknown_term": {
-            "description": "Closed lots with no known opening date. In no total.",
+            "description": "Closed lots with no known opening date. In neither term; in totals when the result is known.",
             "items": {
               "$ref": "#/components/schemas/RealizedRow"
             },
@@ -4650,9 +4705,253 @@
         "title": "RealizedPnlResponse",
         "type": "object"
       },
+      "RealizedRawItem": {
+        "description": "One Schwab transferItem. A field Schwab did not send is null.",
+        "properties": {
+          "amount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount"
+          },
+          "asset_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asset Type"
+          },
+          "cost": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost"
+          },
+          "expiration_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expiration Date"
+          },
+          "fee_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee Type"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "position_effect": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Position Effect"
+          },
+          "price": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Price"
+          },
+          "put_call": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Put Call"
+          },
+          "strike_price": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strike Price"
+          },
+          "symbol": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Symbol"
+          }
+        },
+        "title": "RealizedRawItem",
+        "type": "object"
+      },
+      "RealizedRawSample": {
+        "description": "One Schwab transaction, without account numbers, ids or hashes.",
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Numbers that could identify an account are masked with #.",
+            "title": "Description"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RealizedRawItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "net_amount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Net Amount"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "time": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Time"
+          },
+          "trade_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trade Date"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Type"
+          },
+          "why": {
+            "items": {
+              "enum": [
+                "no_opening_lot",
+                "transfer",
+                "missing_position_effect"
+              ],
+              "type": "string"
+            },
+            "title": "Why",
+            "type": "array"
+          }
+        },
+        "required": [
+          "why"
+        ],
+        "title": "RealizedRawSample",
+        "type": "object"
+      },
       "RealizedRow": {
         "description": "One closed lot. A sale that closes several lots gives several rows.",
         "properties": {
+          "basis_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "schwab_position_average_price",
+                  "schwab_transfer_cost",
+                  "journal"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the opening cost (or, for a short position, the opening proceeds) comes from, when that is not Schwab's own opening trade.",
+            "title": "Basis Source"
+          },
           "close_date": {
             "title": "Close Date",
             "type": "string"
@@ -4778,6 +5077,16 @@
             "title": "Side",
             "type": "string"
           },
+          "source": {
+            "default": "schwab",
+            "description": "journal: Schwab's transactions do not have this close, the journal does.",
+            "enum": [
+              "schwab",
+              "journal"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
           "symbol": {
             "description": "The ticker, or the full OCC symbol of an option.",
             "title": "Symbol",
@@ -4797,6 +5106,12 @@
               }
             ],
             "title": "Term"
+          },
+          "transferred_in": {
+            "default": false,
+            "description": "The position was moved into this account, not opened in it.",
+            "title": "Transferred In",
+            "type": "boolean"
           },
           "underlying": {
             "title": "Underlying",
@@ -4887,6 +5202,18 @@
             ],
             "title": "Short Term Pnl"
           },
+          "sources": {
+            "description": "Where this ticker's rows come from.",
+            "items": {
+              "enum": [
+                "schwab",
+                "journal"
+              ],
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
           "total_pnl": {
             "anyOf": [
               {
@@ -4952,6 +5279,24 @@
             "description": "The sum of the winning rows.",
             "title": "Gains"
           },
+          "journal_realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The part of realized_pnl that comes from journal rows.",
+            "title": "Journal Realized Pnl"
+          },
+          "journal_rows": {
+            "default": 0,
+            "description": "Rows whose source is journal.",
+            "title": "Journal Rows",
+            "type": "integer"
+          },
           "losses": {
             "anyOf": [
               {
@@ -4998,6 +5343,86 @@
           "complete"
         ],
         "title": "RealizedTotals",
+        "type": "object"
+      },
+      "RealizedTransfer": {
+        "description": "A position that was moved into a Schwab account. It is an opening, not a sale.",
+        "properties": {
+          "basis_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "schwab_position_average_price",
+                  "schwab_transfer_cost",
+                  "journal"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Basis Source"
+          },
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dollars. For a short position, the opening proceeds.",
+            "title": "Cost Basis"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "open_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "From the journal.",
+            "title": "Open Date"
+          },
+          "quantity": {
+            "title": "Quantity",
+            "type": "number"
+          },
+          "side": {
+            "enum": [
+              "long",
+              "short"
+            ],
+            "title": "Side",
+            "type": "string"
+          },
+          "symbol": {
+            "title": "Symbol",
+            "type": "string"
+          },
+          "transferred_on": {
+            "title": "Transferred On",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "side",
+          "quantity",
+          "transferred_on"
+        ],
+        "title": "RealizedTransfer",
         "type": "object"
       },
       "ReconcilePositionDiff": {

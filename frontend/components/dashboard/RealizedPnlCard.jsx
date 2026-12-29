@@ -108,6 +108,39 @@ function WashSale({ row }) {
   );
 }
 
+const BASIS_LABELS = {
+  schwab_position_average_price: "Schwab's average price",
+  schwab_transfer_cost: 'the transfer record',
+  journal: 'the journal',
+};
+
+/** Where a lot comes from, when that is not simply Schwab's own trades. */
+function Origin({ row }) {
+  const basis = BASIS_LABELS[row.basis_source];
+  return (
+    <>
+      {row.source === 'journal' && (
+        <Badge
+          tone="slate"
+          testid="realized-pnl-source-journal"
+          title="Schwab's transactions do not have this close. It comes from the Regress journal."
+        >
+          Journal
+        </Badge>
+      )}
+      {row.transferred_in && (
+        <Badge
+          tone="slate"
+          testid="realized-pnl-transferred-in"
+          title={`Moved into this account, not opened in it.${basis ? ` Basis from ${basis}.` : ''}`}
+        >
+          Transferred in
+        </Badge>
+      )}
+    </>
+  );
+}
+
 function LotDetails({ rows }) {
   return (
     <ul className="space-y-2 py-2">
@@ -127,6 +160,7 @@ function LotDetails({ rows }) {
             </span>
             <Money value={row.realized_pnl} className="font-medium" />
             <WashSale row={row} />
+            <Origin row={row} />
           </div>
           {[row.null_reasons?.realized_pnl, ...row.notes].filter(Boolean).map((note) => (
             <p key={note} className="text-slate-500 dark:text-slate-400">
