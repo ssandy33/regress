@@ -93,4 +93,9 @@
  * @typedef {import('./generated/types').paths['/api/dashboard']['get']['responses']['200']['content']['application/json']} DashboardResponse
  */
 
+/**
+ * Response from `GET /api/pnl/realized` — realized gains for one tax year.
+ * @typedef {import('./generated/types').paths['/api/pnl/realized']['get']['responses']['200']['content']['application/json']} RealizedPnlResponse
+ */
+
 export {};

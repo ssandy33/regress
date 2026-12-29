@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     schwab_encryption_key: str = ""
     nextauth_secret: Optional[str] = None
     allowed_users: str = ""
+    # Comma-separated GitHub logins that may sign in but never change anything
+    # (issue #510). Read-only wins when a login is also in ``allowed_users``.
+    readonly_users: str = ""
     database_url: str = "sqlite:///./regression_tool.db"
     cache_ttl_daily_hours: int = 24
     cache_ttl_monthly_days: int = 7
@@ -60,6 +63,15 @@ class Settings(BaseSettings):
         "https://www.cursor.com/agents/mcp/oauth/callback"
     )
     mcp_scan_calls_per_minute: int = Field(default=10, ge=1)
+    # Owner-level kill switch for every MCP write tool (issue tracked
+    # alongside #498's post-merge review). ``true`` lets clients that hold the
+    # matching write scope — see ``app/mcp_auth/config.py`` — call set_rules
+    # and the watchlist add/remove tools. ``false`` makes every write tool
+    # refuse, even for a correctly scoped token, without changing what reads can
+    # do and without revoking any token. Scopes still appear on the consent
+    # screen so the kill switch can be flipped back on without a re-authorize
+    # round.
+    mcp_writes_enabled: bool = True
 
     # ``extra="ignore"`` so undeclared keys in ``.env`` (e.g. the
     # frontend-only NextAuth ``GITHUB_ID`` / ``GITHUB_SECRET``) do not trip

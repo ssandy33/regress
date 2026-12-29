@@ -175,6 +175,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/health/trading-readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trading Readiness
+         * @description Say whether it is safe to issue trade tickets now (issue #507).
+         *
+         *     Same payload as the MCP tool ``get_health_status``. A client should treat a
+         *     failed request as red.
+         */
+        get: operations["trading_readiness_api_health_trading_readiness_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/journal/all": {
         parameters: {
             query?: never;
@@ -561,6 +584,29 @@ export interface paths {
          *     - 500 ``"Failed to compute relax preview"`` — unexpected internal failure.
          */
         post: operations["scan_relax_api_options_scan_relax_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pnl/realized": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Realized
+         * @description Return estimated realized gains and losses for a tax year.
+         *
+         *     Short-term and long-term, each split into stock and options. When Schwab is not
+         *     connected the figures are null, with the reason in ``null_reasons``.
+         */
+        get: operations["get_realized_api_pnl_realized_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2589,6 +2635,24 @@ export interface components {
             /** Ticker */
             ticker: string;
         };
+        /**
+         * HealthReason
+         * @description Why one check is not green.
+         */
+        HealthReason: {
+            /**
+             * Code
+             * @description Stable identifier, e.g. 'quotes_stale'.
+             */
+            code: string;
+            /** Message */
+            message: string;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "red" | "yellow";
+        };
         /** HistoricalDataResponse */
         HistoricalDataResponse: {
             /** Data */
@@ -3086,6 +3150,71 @@ export interface components {
             /** Window */
             window: string;
         };
+        /** ProviderHealth */
+        ProviderHealth: {
+            /** Last Failure At */
+            last_failure_at?: string | null;
+            /** Last Success At */
+            last_success_at?: string | null;
+            /** Name */
+            name: string;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * State
+             * @description outage: at least 2 calls in a row could not reach the provider, the latest within the last hour. degraded: the latest call failed in any other way. no_record: nothing has called it since Regress last started.
+             * @enum {string}
+             */
+            state: "ok" | "degraded" | "outage" | "not_configured" | "no_record";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+        };
+        /** ProvidersHealthCheck */
+        ProvidersHealthCheck: {
+            /** Providers */
+            providers: components["schemas"]["ProviderHealth"][];
+            /**
+             * Status
+             * @description The worst status among providers.
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+        };
+        /** QuotesHealthCheck */
+        QuotesHealthCheck: {
+            /** Last Session */
+            last_session: number;
+            /** Live */
+            live: number;
+            /** Stale Tickers */
+            stale_tickers: string[];
+            /**
+             * Status
+             * @description red: any open position's stock quote is stale, missing or has no quote time. green: all are live or last_session, or there are no open positions.
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+            /**
+             * Tickers Checked
+             * @description Distinct tickers with an open position.
+             */
+            tickers_checked: number;
+            /**
+             * Unavailable Tickers
+             * @description No price was returned.
+             */
+            unavailable_tickers: string[];
+            /**
+             * Unknown Age Tickers
+             * @description A price with no quote time.
+             */
+            unknown_age_tickers: string[];
+        };
         /**
          * RangeRule
          * @description An inclusive ``[min, max]`` numeric range with a ``min < max`` invariant.
@@ -3100,6 +3229,355 @@ export interface components {
             max: number;
             /** Min */
             min: number;
+        };
+        /** RealizedDataWindow */
+        RealizedDataWindow: {
+            /** End */
+            end: string;
+            /** Start */
+            start: string;
+        };
+        /**
+         * RealizedDiagnostics
+         * @description Counts only: no account numbers, hashes or amounts.
+         */
+        RealizedDiagnostics: {
+            /** Accounts Read */
+            accounts_read: number;
+            /**
+             * Journal Closes
+             * @description Instruments closed in the tax year, per the journal.
+             */
+            journal_closes: number;
+            /**
+             * Schwab Closes
+             * @description Instruments closed in the tax year, per Schwab.
+             */
+            schwab_closes: number;
+            /**
+             * Years
+             * @description Newest first.
+             */
+            years: components["schemas"]["RealizedDiagnosticsYear"][];
+        };
+        /**
+         * RealizedDiagnosticsYear
+         * @description What Schwab returned for one calendar year, and what became of it.
+         */
+        RealizedDiagnosticsYear: {
+            /**
+             * Dropped
+             * @description Transactions or items that were not used, by reason.
+             */
+            dropped?: {
+                [key: string]: number;
+            };
+            /** Earliest Raw Date */
+            earliest_raw_date?: string | null;
+            /**
+             * Items By Asset Type
+             * @description Transfer items by asset type, fee items left out.
+             */
+            items_by_asset_type?: {
+                [key: string]: number;
+            };
+            /** Latest Raw Date */
+            latest_raw_date?: string | null;
+            /**
+             * Normalized Legs
+             * @description Stock and option legs that were used.
+             * @default 0
+             */
+            normalized_legs: number;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Options Missing Metadata
+             * @description Option items sent without a put/call or strike. These are read from the option symbol instead; any that could not be are in dropped.
+             * @default 0
+             */
+            options_missing_metadata: number;
+            /**
+             * Position Effects
+             * @description positionEffect values on stock and option items.
+             */
+            position_effects?: {
+                [key: string]: number;
+            };
+            /**
+             * Raw Transactions
+             * @default 0
+             */
+            raw_transactions: number;
+            /** Transactions By Type */
+            transactions_by_type?: {
+                [key: string]: number;
+            };
+            /** Year */
+            year: number;
+        };
+        /** RealizedFigures */
+        RealizedFigures: {
+            /** Cost Basis */
+            cost_basis?: number | null;
+            /**
+             * Excluded Rows
+             * @description Rows left out of these figures because their cost is unknown.
+             * @default 0
+             */
+            excluded_rows: number;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Proceeds */
+            proceeds?: number | null;
+            /** Realized Pnl */
+            realized_pnl?: number | null;
+        };
+        /** RealizedGroup */
+        RealizedGroup: {
+            /** Cost Basis */
+            cost_basis?: number | null;
+            /**
+             * Excluded Rows
+             * @description Rows left out of these figures because their cost is unknown.
+             * @default 0
+             */
+            excluded_rows: number;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Proceeds */
+            proceeds?: number | null;
+            /** Realized Pnl */
+            realized_pnl?: number | null;
+            /** Rows */
+            rows?: components["schemas"]["RealizedRow"][];
+        };
+        /** RealizedOption */
+        RealizedOption: {
+            /** Expiration */
+            expiration?: string | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Put Or Call
+             * @enum {string}
+             */
+            put_or_call: "put" | "call";
+            /** Strike */
+            strike: number;
+        };
+        /**
+         * RealizedPnlResponse
+         * @description Realized gains and losses for one tax year. An estimate, not a 1099-B.
+         *
+         *     Returned by both ``GET /api/pnl/realized`` and the MCP tool ``get_realized_pnl``, so
+         *     the two cannot differ.
+         */
+        RealizedPnlResponse: {
+            /**
+             * As Of
+             * @description When this response was built (UTC, ISO 8601).
+             */
+            as_of: string;
+            /** By Ticker */
+            by_ticker?: components["schemas"]["RealizedTicker"][];
+            /**
+             * Complete
+             * @description False when trades are missing or have no known cost, so the totals are partial. Do not present them as the year's result.
+             */
+            complete: boolean;
+            /**
+             * Data Source
+             * @enum {string}
+             */
+            data_source: "schwab_transactions" | "synthetic";
+            /** @description The transaction dates that were read. */
+            data_window?: components["schemas"]["RealizedDataWindow"] | null;
+            /** @description What Schwab returned. Null when nothing could be read. */
+            diagnostics?: components["schemas"]["RealizedDiagnostics"] | null;
+            /**
+             * Estimated
+             * @default true
+             * @constant
+             */
+            estimated: true;
+            long_term: components["schemas"]["RealizedTerm"];
+            /** Method */
+            method: string;
+            /**
+             * Notes
+             * @description Limits to keep in mind.
+             */
+            notes?: string[];
+            /**
+             * Null Reasons
+             * @description Why each null field is null, and what is incomplete.
+             */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            short_term: components["schemas"]["RealizedTerm"];
+            /**
+             * Source
+             * @description Where the data came from.
+             */
+            source: string;
+            totals: components["schemas"]["RealizedTotals"];
+            /**
+             * Unknown Term
+             * @description Closed lots with no known opening date. In no total.
+             */
+            unknown_term?: components["schemas"]["RealizedRow"][];
+            /**
+             * Warnings
+             * @description What is missing or does not agree with the journal, by contract and date. Can be non-empty when complete is true: the journal may lack trades Schwab has.
+             */
+            warnings?: string[];
+            /** Year */
+            year: number;
+        };
+        /**
+         * RealizedRow
+         * @description One closed lot. A sale that closes several lots gives several rows.
+         */
+        RealizedRow: {
+            /** Close Date */
+            close_date: string;
+            /** Close Reason */
+            close_reason?: ("sale" | "buy_to_close" | "expired" | "assigned" | "exercised") | null;
+            /**
+             * Cost Basis
+             * @description Dollars, including fees.
+             */
+            cost_basis?: number | null;
+            /** Holding Days */
+            holding_days?: number | null;
+            /**
+             * Instrument Type
+             * @enum {string}
+             */
+            instrument_type: "stock" | "option";
+            /** Notes */
+            notes?: string[];
+            /**
+             * Null Reasons
+             * @description Why each null field on this object is null.
+             */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Open Date */
+            open_date?: string | null;
+            option?: components["schemas"]["RealizedOption"] | null;
+            /**
+             * Proceeds
+             * @description Dollars, after fees.
+             */
+            proceeds?: number | null;
+            /**
+             * Quantity
+             * @description Shares, or contracts for options.
+             */
+            quantity: number;
+            /** Realized Pnl */
+            realized_pnl?: number | null;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "long" | "short";
+            /**
+             * Symbol
+             * @description The ticker, or the full OCC symbol of an option.
+             */
+            symbol: string;
+            /** Term */
+            term?: ("short_term" | "long_term") | null;
+            /** Underlying */
+            underlying: string;
+            /**
+             * Wash Sale
+             * @description True: a loss, and the same stock was bought within 30 days before or after. Null: possible, or not known yet; see null_reasons. The basis is not adjusted.
+             */
+            wash_sale?: boolean | null;
+        };
+        /** RealizedTerm */
+        RealizedTerm: {
+            options: components["schemas"]["RealizedGroup"];
+            stock: components["schemas"]["RealizedGroup"];
+            total: components["schemas"]["RealizedFigures"];
+        };
+        /** RealizedTicker */
+        RealizedTicker: {
+            /**
+             * Complete
+             * @description False when a warning about missing or unusable trades names this ticker. Problems that affect every ticker only show in the top-level complete.
+             */
+            complete: boolean;
+            /**
+             * Excluded Rows
+             * @default 0
+             */
+            excluded_rows: number;
+            /** Long Term Pnl */
+            long_term_pnl?: number | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Short Term Pnl */
+            short_term_pnl?: number | null;
+            /** Total Pnl */
+            total_pnl?: number | null;
+            /** Underlying */
+            underlying: string;
+            /**
+             * Wash Sale Flags
+             * @description Rows whose wash_sale is true.
+             */
+            wash_sale_flags: number;
+        };
+        /** RealizedTotals */
+        RealizedTotals: {
+            /**
+             * Complete
+             * @description False: these totals are partial. See warnings.
+             */
+            complete: boolean;
+            /** Cost Basis */
+            cost_basis?: number | null;
+            /**
+             * Excluded Rows
+             * @description Rows left out of these figures because their cost is unknown.
+             * @default 0
+             */
+            excluded_rows: number;
+            /**
+             * Gains
+             * @description The sum of the winning rows.
+             */
+            gains?: number | null;
+            /**
+             * Losses
+             * @description The sum of the losing rows, as a negative number.
+             */
+            losses?: number | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /** Proceeds */
+            proceeds?: number | null;
+            /** Realized Pnl */
+            realized_pnl?: number | null;
         };
         /**
          * ReconcilePositionDiff
@@ -3741,6 +4219,34 @@ export interface components {
             /** Callback Url */
             callback_url: string;
         };
+        /** SchwabHealthCheck */
+        SchwabHealthCheck: {
+            /**
+             * Connection
+             * @enum {string}
+             */
+            connection: "connected" | "expired" | "refresh_failed" | "not_connected";
+            /**
+             * Expires At
+             * @description Recorded sign-in expiry (UTC, ISO 8601).
+             */
+            expires_at?: string | null;
+            /**
+             * Hours Remaining
+             * @description Hours until expires_at; negative when already expired.
+             */
+            hours_remaining?: number | null;
+            /** Null Reasons */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Status
+             * @description red: not connected, expired, failing to refresh, or 6 hours or less left. yellow: 48 hours or less left, or expiry unknown. green: more than 48 hours left.
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+        };
         /** SessionCreate */
         SessionCreate: {
             /** Config */
@@ -4052,6 +4558,65 @@ export interface components {
             /** Trade Type */
             trade_type?: ("sell_put" | "buy_put_close" | "assignment" | "sell_call" | "buy_call_close" | "called_away" | "expired" | "buy_stock" | "sell_stock" | "dividend") | null;
         };
+        /** TradingHealthChecks */
+        TradingHealthChecks: {
+            providers: components["schemas"]["ProvidersHealthCheck"];
+            quotes: components["schemas"]["QuotesHealthCheck"];
+            schwab: components["schemas"]["SchwabHealthCheck"];
+        };
+        /**
+         * TradingReadinessResponse
+         * @description The red-light signal to check before issuing a trade ticket.
+         *
+         *     Returned by both ``GET /api/health/trading-readiness`` and the MCP tool
+         *     ``get_health_status``, so the two cannot differ.
+         */
+        TradingReadinessResponse: {
+            /**
+             * As Of
+             * @description When this response was built (UTC, ISO 8601).
+             */
+            as_of: string;
+            checks: components["schemas"]["TradingHealthChecks"];
+            /**
+             * Market Open
+             * @description Whether the NYSE regular session is open now.
+             */
+            market_open: boolean;
+            /**
+             * Notes
+             * @description Limits to keep in mind.
+             */
+            notes?: string[];
+            /**
+             * Null Reasons
+             * @description Why each null field on this object is null.
+             */
+            null_reasons?: {
+                [key: string]: string;
+            };
+            /**
+             * Reasons
+             * @description At least one entry for every check that is not green, red ones first.
+             */
+            reasons: components["schemas"]["HealthReason"][];
+            /**
+             * Safe To Issue Tickets
+             * @description False when status is red: issue no trade ticket. True on yellow or green.
+             */
+            safe_to_issue_tickets: boolean;
+            /**
+             * Source
+             * @description Where the data came from.
+             */
+            source: string;
+            /**
+             * Status
+             * @description The worst status among the checks.
+             * @enum {string}
+             */
+            status: "green" | "yellow" | "red";
+        };
         /**
          * UniverseRules
          * @description Universe rules — what is even tradeable (PRD #209 §R2).
@@ -4340,6 +4905,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    trading_readiness_api_health_trading_readiness_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TradingReadinessResponse"];
                 };
             };
         };
@@ -4953,6 +5538,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RelaxPreviewResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_realized_api_pnl_realized_get: {
+        parameters: {
+            query?: {
+                /** @description Tax year. Defaults to the current year in Arizona. */
+                year?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RealizedPnlResponse"];
                 };
             };
             /** @description Validation Error */

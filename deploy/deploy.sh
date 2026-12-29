@@ -129,6 +129,11 @@ GITHUB_ID=""
 GITHUB_SECRET=""
 NEXTAUTH_URL=""
 ALLOWED_USERS=""
+# Keep the read-only list on redeploy: losing it would lift the restriction (#510).
+READONLY_USERS=""
+if [ -f "$APP_DIR/.env" ]; then
+    READONLY_USERS="$(sed -n 's/^READONLY_USERS=//p' "$APP_DIR/.env" | head -n1)"
+fi
 if [ "$ENABLE_OAUTH" = "y" ]; then
     # Reuse existing NEXTAUTH_SECRET if present (avoids invalidating sessions on redeploy)
     if [ -f "$APP_DIR/.env" ]; then
@@ -165,6 +170,7 @@ GITHUB_ID=${GITHUB_ID}
 GITHUB_SECRET=${GITHUB_SECRET}
 NEXTAUTH_URL=${NEXTAUTH_URL}
 ALLOWED_USERS=${ALLOWED_USERS}
+READONLY_USERS=${READONLY_USERS}
 EOF
 
 # Also create backend/.env (only NEXTAUTH_SECRET for JWT verification — no GitHub OAuth secrets)
@@ -172,6 +178,7 @@ cat > "$APP_DIR/backend/.env" <<EOF
 FRED_API_KEY=${FRED_API_KEY}
 NEXTAUTH_SECRET=${NEXTAUTH_SECRET}
 ALLOWED_USERS=${ALLOWED_USERS}
+READONLY_USERS=${READONLY_USERS}
 EOF
 
 chmod 600 "$APP_DIR/.env"

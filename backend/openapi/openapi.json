@@ -2736,6 +2736,35 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "HealthReason": {
+        "description": "Why one check is not green.",
+        "properties": {
+          "code": {
+            "description": "Stable identifier, e.g. 'quotes_stale'.",
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "severity": {
+            "enum": [
+              "red",
+              "yellow"
+            ],
+            "title": "Severity",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "severity",
+          "message"
+        ],
+        "title": "HealthReason",
+        "type": "object"
+      },
       "HistoricalDataResponse": {
         "properties": {
           "data": {
@@ -4028,6 +4057,159 @@
         "title": "PriceHistoryResponse",
         "type": "object"
       },
+      "ProviderHealth": {
+        "properties": {
+          "last_failure_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Failure At"
+          },
+          "last_success_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Success At"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "state": {
+            "description": "outage: at least 2 calls in a row could not reach the provider, the latest within the last hour. degraded: the latest call failed in any other way. no_record: nothing has called it since Regress last started.",
+            "enum": [
+              "ok",
+              "degraded",
+              "outage",
+              "not_configured",
+              "no_record"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status",
+          "state"
+        ],
+        "title": "ProviderHealth",
+        "type": "object"
+      },
+      "ProvidersHealthCheck": {
+        "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderHealth"
+            },
+            "title": "Providers",
+            "type": "array"
+          },
+          "status": {
+            "description": "The worst status among providers.",
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "providers"
+        ],
+        "title": "ProvidersHealthCheck",
+        "type": "object"
+      },
+      "QuotesHealthCheck": {
+        "properties": {
+          "last_session": {
+            "title": "Last Session",
+            "type": "integer"
+          },
+          "live": {
+            "title": "Live",
+            "type": "integer"
+          },
+          "stale_tickers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Stale Tickers",
+            "type": "array"
+          },
+          "status": {
+            "description": "red: any open position's stock quote is stale, missing or has no quote time. green: all are live or last_session, or there are no open positions.",
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "tickers_checked": {
+            "description": "Distinct tickers with an open position.",
+            "title": "Tickers Checked",
+            "type": "integer"
+          },
+          "unavailable_tickers": {
+            "description": "No price was returned.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Unavailable Tickers",
+            "type": "array"
+          },
+          "unknown_age_tickers": {
+            "description": "A price with no quote time.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Unknown Age Tickers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "tickers_checked",
+          "live",
+          "last_session",
+          "stale_tickers",
+          "unavailable_tickers",
+          "unknown_age_tickers"
+        ],
+        "title": "QuotesHealthCheck",
+        "type": "object"
+      },
       "RangeRule": {
         "additionalProperties": false,
         "description": "An inclusive ``[min, max]`` numeric range with a ``min < max`` invariant.\n\nUsed for the DTE band and the delta bands in :class:`EntryRules`. A\ncross-field ``model_validator`` enforces ``min < max`` so an inverted stored\nrange is rejected as a unit (and reverts as a unit via the per-field\nfallback in :func:`load_rules_config`).",
@@ -4046,6 +4228,776 @@
           "max"
         ],
         "title": "RangeRule",
+        "type": "object"
+      },
+      "RealizedDataWindow": {
+        "properties": {
+          "end": {
+            "title": "End",
+            "type": "string"
+          },
+          "start": {
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "RealizedDataWindow",
+        "type": "object"
+      },
+      "RealizedDiagnostics": {
+        "description": "Counts only: no account numbers, hashes or amounts.",
+        "properties": {
+          "accounts_read": {
+            "title": "Accounts Read",
+            "type": "integer"
+          },
+          "journal_closes": {
+            "description": "Instruments closed in the tax year, per the journal.",
+            "title": "Journal Closes",
+            "type": "integer"
+          },
+          "schwab_closes": {
+            "description": "Instruments closed in the tax year, per Schwab.",
+            "title": "Schwab Closes",
+            "type": "integer"
+          },
+          "years": {
+            "description": "Newest first.",
+            "items": {
+              "$ref": "#/components/schemas/RealizedDiagnosticsYear"
+            },
+            "title": "Years",
+            "type": "array"
+          }
+        },
+        "required": [
+          "accounts_read",
+          "years",
+          "schwab_closes",
+          "journal_closes"
+        ],
+        "title": "RealizedDiagnostics",
+        "type": "object"
+      },
+      "RealizedDiagnosticsYear": {
+        "description": "What Schwab returned for one calendar year, and what became of it.",
+        "properties": {
+          "dropped": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Transactions or items that were not used, by reason.",
+            "title": "Dropped",
+            "type": "object"
+          },
+          "earliest_raw_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Earliest Raw Date"
+          },
+          "items_by_asset_type": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "Transfer items by asset type, fee items left out.",
+            "title": "Items By Asset Type",
+            "type": "object"
+          },
+          "latest_raw_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Raw Date"
+          },
+          "normalized_legs": {
+            "default": 0,
+            "description": "Stock and option legs that were used.",
+            "title": "Normalized Legs",
+            "type": "integer"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "options_missing_metadata": {
+            "default": 0,
+            "description": "Option items sent without a put/call or strike. These are read from the option symbol instead; any that could not be are in dropped.",
+            "title": "Options Missing Metadata",
+            "type": "integer"
+          },
+          "position_effects": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "positionEffect values on stock and option items.",
+            "title": "Position Effects",
+            "type": "object"
+          },
+          "raw_transactions": {
+            "default": 0,
+            "title": "Raw Transactions",
+            "type": "integer"
+          },
+          "transactions_by_type": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Transactions By Type",
+            "type": "object"
+          },
+          "year": {
+            "title": "Year",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "year"
+        ],
+        "title": "RealizedDiagnosticsYear",
+        "type": "object"
+      },
+      "RealizedFigures": {
+        "properties": {
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis"
+          },
+          "excluded_rows": {
+            "default": 0,
+            "description": "Rows left out of these figures because their cost is unknown.",
+            "title": "Excluded Rows",
+            "type": "integer"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "proceeds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proceeds"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          }
+        },
+        "title": "RealizedFigures",
+        "type": "object"
+      },
+      "RealizedGroup": {
+        "properties": {
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis"
+          },
+          "excluded_rows": {
+            "default": 0,
+            "description": "Rows left out of these figures because their cost is unknown.",
+            "title": "Excluded Rows",
+            "type": "integer"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "proceeds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proceeds"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/RealizedRow"
+            },
+            "title": "Rows",
+            "type": "array"
+          }
+        },
+        "title": "RealizedGroup",
+        "type": "object"
+      },
+      "RealizedOption": {
+        "properties": {
+          "expiration": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expiration"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "put_or_call": {
+            "enum": [
+              "put",
+              "call"
+            ],
+            "title": "Put Or Call",
+            "type": "string"
+          },
+          "strike": {
+            "title": "Strike",
+            "type": "number"
+          }
+        },
+        "required": [
+          "put_or_call",
+          "strike"
+        ],
+        "title": "RealizedOption",
+        "type": "object"
+      },
+      "RealizedPnlResponse": {
+        "description": "Realized gains and losses for one tax year. An estimate, not a 1099-B.\n\nReturned by both ``GET /api/pnl/realized`` and the MCP tool ``get_realized_pnl``, so\nthe two cannot differ.",
+        "properties": {
+          "as_of": {
+            "description": "When this response was built (UTC, ISO 8601).",
+            "title": "As Of",
+            "type": "string"
+          },
+          "by_ticker": {
+            "items": {
+              "$ref": "#/components/schemas/RealizedTicker"
+            },
+            "title": "By Ticker",
+            "type": "array"
+          },
+          "complete": {
+            "description": "False when trades are missing or have no known cost, so the totals are partial. Do not present them as the year's result.",
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "data_source": {
+            "enum": [
+              "schwab_transactions",
+              "synthetic"
+            ],
+            "title": "Data Source",
+            "type": "string"
+          },
+          "data_window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RealizedDataWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The transaction dates that were read."
+          },
+          "diagnostics": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RealizedDiagnostics"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What Schwab returned. Null when nothing could be read."
+          },
+          "estimated": {
+            "const": true,
+            "default": true,
+            "title": "Estimated",
+            "type": "boolean"
+          },
+          "long_term": {
+            "$ref": "#/components/schemas/RealizedTerm"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "notes": {
+            "description": "Limits to keep in mind.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Why each null field is null, and what is incomplete.",
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "short_term": {
+            "$ref": "#/components/schemas/RealizedTerm"
+          },
+          "source": {
+            "description": "Where the data came from.",
+            "title": "Source",
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/RealizedTotals"
+          },
+          "unknown_term": {
+            "description": "Closed lots with no known opening date. In no total.",
+            "items": {
+              "$ref": "#/components/schemas/RealizedRow"
+            },
+            "title": "Unknown Term",
+            "type": "array"
+          },
+          "warnings": {
+            "description": "What is missing or does not agree with the journal, by contract and date. Can be non-empty when complete is true: the journal may lack trades Schwab has.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          },
+          "year": {
+            "title": "Year",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "year",
+          "as_of",
+          "source",
+          "method",
+          "data_source",
+          "short_term",
+          "long_term",
+          "totals",
+          "complete"
+        ],
+        "title": "RealizedPnlResponse",
+        "type": "object"
+      },
+      "RealizedRow": {
+        "description": "One closed lot. A sale that closes several lots gives several rows.",
+        "properties": {
+          "close_date": {
+            "title": "Close Date",
+            "type": "string"
+          },
+          "close_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "sale",
+                  "buy_to_close",
+                  "expired",
+                  "assigned",
+                  "exercised"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Close Reason"
+          },
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dollars, including fees.",
+            "title": "Cost Basis"
+          },
+          "holding_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holding Days"
+          },
+          "instrument_type": {
+            "enum": [
+              "stock",
+              "option"
+            ],
+            "title": "Instrument Type",
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Why each null field on this object is null.",
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "open_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Open Date"
+          },
+          "option": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RealizedOption"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proceeds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Dollars, after fees.",
+            "title": "Proceeds"
+          },
+          "quantity": {
+            "description": "Shares, or contracts for options.",
+            "title": "Quantity",
+            "type": "number"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          },
+          "side": {
+            "enum": [
+              "long",
+              "short"
+            ],
+            "title": "Side",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "The ticker, or the full OCC symbol of an option.",
+            "title": "Symbol",
+            "type": "string"
+          },
+          "term": {
+            "anyOf": [
+              {
+                "enum": [
+                  "short_term",
+                  "long_term"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Term"
+          },
+          "underlying": {
+            "title": "Underlying",
+            "type": "string"
+          },
+          "wash_sale": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True: a loss, and the same stock was bought within 30 days before or after. Null: possible, or not known yet; see null_reasons. The basis is not adjusted.",
+            "title": "Wash Sale"
+          }
+        },
+        "required": [
+          "underlying",
+          "symbol",
+          "instrument_type",
+          "side",
+          "quantity",
+          "close_date"
+        ],
+        "title": "RealizedRow",
+        "type": "object"
+      },
+      "RealizedTerm": {
+        "properties": {
+          "options": {
+            "$ref": "#/components/schemas/RealizedGroup"
+          },
+          "stock": {
+            "$ref": "#/components/schemas/RealizedGroup"
+          },
+          "total": {
+            "$ref": "#/components/schemas/RealizedFigures"
+          }
+        },
+        "required": [
+          "stock",
+          "options",
+          "total"
+        ],
+        "title": "RealizedTerm",
+        "type": "object"
+      },
+      "RealizedTicker": {
+        "properties": {
+          "complete": {
+            "description": "False when a warning about missing or unusable trades names this ticker. Problems that affect every ticker only show in the top-level complete.",
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "excluded_rows": {
+            "default": 0,
+            "title": "Excluded Rows",
+            "type": "integer"
+          },
+          "long_term_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Long Term Pnl"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "short_term_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Short Term Pnl"
+          },
+          "total_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Pnl"
+          },
+          "underlying": {
+            "title": "Underlying",
+            "type": "string"
+          },
+          "wash_sale_flags": {
+            "description": "Rows whose wash_sale is true.",
+            "title": "Wash Sale Flags",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "underlying",
+          "wash_sale_flags",
+          "complete"
+        ],
+        "title": "RealizedTicker",
+        "type": "object"
+      },
+      "RealizedTotals": {
+        "properties": {
+          "complete": {
+            "description": "False: these totals are partial. See warnings.",
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "cost_basis": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Basis"
+          },
+          "excluded_rows": {
+            "default": 0,
+            "description": "Rows left out of these figures because their cost is unknown.",
+            "title": "Excluded Rows",
+            "type": "integer"
+          },
+          "gains": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sum of the winning rows.",
+            "title": "Gains"
+          },
+          "losses": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The sum of the losing rows, as a negative number.",
+            "title": "Losses"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "proceeds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proceeds"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          }
+        },
+        "required": [
+          "complete"
+        ],
+        "title": "RealizedTotals",
         "type": "object"
       },
       "ReconcilePositionDiff": {
@@ -5366,6 +6318,67 @@
         "title": "SchwabCallbackRequest",
         "type": "object"
       },
+      "SchwabHealthCheck": {
+        "properties": {
+          "connection": {
+            "enum": [
+              "connected",
+              "expired",
+              "refresh_failed",
+              "not_connected"
+            ],
+            "title": "Connection",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Recorded sign-in expiry (UTC, ISO 8601).",
+            "title": "Expires At"
+          },
+          "hours_remaining": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hours until expires_at; negative when already expired.",
+            "title": "Hours Remaining"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "status": {
+            "description": "red: not connected, expired, failing to refresh, or 6 hours or less left. yellow: 48 hours or less left, or expiry unknown. green: more than 48 hours left.",
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "connection"
+        ],
+        "title": "SchwabHealthCheck",
+        "type": "object"
+      },
       "SessionCreate": {
         "properties": {
           "config": {
@@ -6232,6 +7245,99 @@
         "title": "TradeUpdate",
         "type": "object"
       },
+      "TradingHealthChecks": {
+        "properties": {
+          "providers": {
+            "$ref": "#/components/schemas/ProvidersHealthCheck"
+          },
+          "quotes": {
+            "$ref": "#/components/schemas/QuotesHealthCheck"
+          },
+          "schwab": {
+            "$ref": "#/components/schemas/SchwabHealthCheck"
+          }
+        },
+        "required": [
+          "schwab",
+          "quotes",
+          "providers"
+        ],
+        "title": "TradingHealthChecks",
+        "type": "object"
+      },
+      "TradingReadinessResponse": {
+        "description": "The red-light signal to check before issuing a trade ticket.\n\nReturned by both ``GET /api/health/trading-readiness`` and the MCP tool\n``get_health_status``, so the two cannot differ.",
+        "properties": {
+          "as_of": {
+            "description": "When this response was built (UTC, ISO 8601).",
+            "title": "As Of",
+            "type": "string"
+          },
+          "checks": {
+            "$ref": "#/components/schemas/TradingHealthChecks"
+          },
+          "market_open": {
+            "description": "Whether the NYSE regular session is open now.",
+            "title": "Market Open",
+            "type": "boolean"
+          },
+          "notes": {
+            "description": "Limits to keep in mind.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "null_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Why each null field on this object is null.",
+            "title": "Null Reasons",
+            "type": "object"
+          },
+          "reasons": {
+            "description": "At least one entry for every check that is not green, red ones first.",
+            "items": {
+              "$ref": "#/components/schemas/HealthReason"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "safe_to_issue_tickets": {
+            "description": "False when status is red: issue no trade ticket. True on yellow or green.",
+            "title": "Safe To Issue Tickets",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "Where the data came from.",
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "description": "The worst status among the checks.",
+            "enum": [
+              "green",
+              "yellow",
+              "red"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "as_of",
+          "source",
+          "status",
+          "safe_to_issue_tickets",
+          "market_open",
+          "reasons",
+          "checks"
+        ],
+        "title": "TradingReadinessResponse",
+        "type": "object"
+      },
       "UniverseRules": {
         "additionalProperties": false,
         "description": "Universe rules — what is even tradeable (PRD #209 §R2).\n\nThese gate a strike on liquidity and volatility quality before any\nentry-quality rule is considered.",
@@ -6678,6 +7784,33 @@
           }
         },
         "summary": "Check Sources",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/api/health/trading-readiness": {
+      "get": {
+        "description": "Say whether it is safe to issue trade tickets now (issue #507).\n\nSame payload as the MCP tool ``get_health_status``. A client should treat a\nfailed request as red.",
+        "operationId": "trading_readiness_api_health_trading_readiness_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TradingReadinessResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Trading Readiness",
         "tags": [
           "health"
         ]
@@ -7622,6 +8755,63 @@
         "summary": "Scan Relax",
         "tags": [
           "options"
+        ]
+      }
+    },
+    "/api/pnl/realized": {
+      "get": {
+        "description": "Return estimated realized gains and losses for a tax year.\n\nShort-term and long-term, each split into stock and options. When Schwab is not\nconnected the figures are null, with the reason in ``null_reasons``.",
+        "operationId": "get_realized_api_pnl_realized_get",
+        "parameters": [
+          {
+            "description": "Tax year. Defaults to the current year in Arizona.",
+            "in": "query",
+            "name": "year",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Tax year. Defaults to the current year in Arizona.",
+              "title": "Year"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RealizedPnlResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Realized",
+        "tags": [
+          "pnl"
         ]
       }
     },

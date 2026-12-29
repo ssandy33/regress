@@ -1,12 +1,12 @@
 """OAuth authorization server for the MCP endpoint (issue #480).
 
-Flow: Claude registers itself (RFC 7591), then opens ``/oauth/authorize`` in the
+Flow: the client registers itself (RFC 7591), then opens ``/oauth/authorize`` in the
 browser with a PKCE S256 challenge. We send the browser to GitHub to find out who
-it is, check the login against ``ALLOWED_USERS``, ask for approval, and return a
-one-time code that Claude swaps for tokens at ``/oauth/token``.
+it is, check the login against ``ALLOWED_USERS`` and ``READONLY_USERS``, ask for approval, and return a
+one-time code that the client swaps for tokens at ``/oauth/token``.
 
-Sign-ins in progress live in memory: they last minutes, and the backend runs a
-single process. A restart only means starting the sign-in again.
+Sign-ins in progress are kept in SQLite (see ``store.put_pending``), so they
+survive a restart and any worker can handle the next step.
 """
 
 import base64
@@ -16,8 +16,7 @@ import json
 import logging
 import re
 import secrets
-import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -25,13 +24,17 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 
+from app.auth import is_readonly_user
 from app.config import settings
 from app.mcp_auth import store
 from app.mcp_auth.config import (
     AUTH_SERVER_PATH,
     PROTECTED_RESOURCE_PATH,
+    SCOPE_OFFLINE,
     SCOPE_READ,
     SUPPORTED_SCOPES,
+    WRITE_SCOPE_LABELS,
+    WRITE_SCOPES,
     is_mcp_enabled,
     is_redirect_uri_allowed,
     is_user_allowed,
@@ -51,11 +54,18 @@ GITHUB_TIMEOUT_SECONDS = 8
 
 SIGN_IN_TTL_SECONDS = 10 * 60
 CODE_TTL_SECONDS = 60
-MAX_PENDING = 500
 BROWSER_COOKIE = "__Host-regress-mcp"
+
+# ``McpOAuthPending.kind`` values.
+_AT_GITHUB = "github_state"
+_AWAITING_APPROVAL = "approval"
+_CODE = "code"
+
+_SIGN_IN_EXPIRED = "This sign-in has expired. Please start the connection again from your app."
 
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 _CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+_BROWSER_RE = re.compile(r"[A-Za-z0-9_-]{32,128}")
 _VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 
 
@@ -81,46 +91,17 @@ class _SignIn:
     redirect_uri: str
     client_state: str | None
     code_challenge: str
-    scope: str
+    # The scopes the client asked for, deduplicated and always including
+    # ``regress:read``. Write scopes here are only a request: the approval page
+    # offers the same checkboxes regardless, and only a ticked one is granted.
+    # Granting is done in ``approve``, not here.
+    requested_scope: str
     browser: str  # must match the browser's cookie on every later step
     username: str = ""
-
-
-@dataclass
-class _Code:
-    sign_in: _SignIn
-    family_id: str
-    used: bool = False
-
-
-@dataclass
-class _ExpiringMap:
-    """A small bounded dict whose entries expire. The oldest go first when full."""
-
-    ttl: int
-    items: dict = field(default_factory=dict)
-
-    def put(self, key: str, value) -> None:
-        now = time.monotonic()
-        for old in [k for k, (expires, _) in self.items.items() if expires <= now]:
-            del self.items[old]
-        while len(self.items) >= MAX_PENDING:
-            del self.items[next(iter(self.items))]
-        self.items[key] = (now + self.ttl, value)
-
-    def get(self, key: str):
-        expires, value = self.items.get(key, (0.0, None))
-        return value if expires > time.monotonic() else None
-
-    def pop(self, key: str):
-        value = self.get(key)
-        self.items.pop(key, None)
-        return value
-
-
-_at_github = _ExpiringMap(SIGN_IN_TTL_SECONDS)  # keyed by GitHub ``state``
-_awaiting_approval = _ExpiringMap(SIGN_IN_TTL_SECONDS)  # keyed by form token
-_codes = _ExpiringMap(CODE_TTL_SECONDS)  # keyed by hash of the code
+    # Set by ``approve`` from the write-scope checkboxes, plus
+    # ``offline_access`` when requested. While empty, ``_redeem_code`` falls
+    # back to read-only.
+    granted_scope: str = ""
 
 
 # --- Metadata ---
@@ -213,12 +194,94 @@ def _same_browser(request: Request, sign_in: _SignIn) -> bool:
     return secrets.compare_digest(cookie.encode(), sign_in.browser.encode())
 
 
+def _set_browser_cookie(response: Response, browser: str) -> None:
+    """Tie the sign-in to this browser, so its URLs are useless elsewhere."""
+    response.set_cookie(
+        BROWSER_COOKIE,
+        browser,
+        max_age=SIGN_IN_TTL_SECONDS,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
+
+
+def _sign_in_expired(step: str, reason: str) -> HTMLResponse:
+    """Log why a sign-in was refused. The page itself does not say."""
+    logger.warning(
+        "mcp_auth.sign_in_expired",
+        extra={
+            "event": "mcp_auth.sign_in_expired",
+            "outcome": "failed",
+            "step": step,
+            "reason": reason,
+        },
+    )
+    return _error_page(_SIGN_IN_EXPIRED)
+
+
+def _take_sign_in(
+    request: Request, db: Session, *, kind: str, raw_key: str, step: str
+) -> _SignIn | HTMLResponse:
+    """Consume a pending sign-in, or return the error page to send instead.
+
+    The browser is checked before anything is consumed, so a request from
+    elsewhere cannot use up a sign-in that is still valid.
+    """
+    found = store.get_pending(db, kind=kind, raw_key=raw_key)
+    if found is None:
+        return _sign_in_expired(step, "missing_or_expired")
+    payload, used_at = found
+    if used_at is not None:
+        return _sign_in_expired(step, "already_used")
+    sign_in = _SignIn(**payload)
+    if not _same_browser(request, sign_in):
+        has_cookie = bool(request.cookies.get(BROWSER_COOKIE))
+        return _sign_in_expired(step, "cookie_mismatch" if has_cookie else "cookie_missing")
+    if store.consume_pending(db, kind=kind, raw_key=raw_key) is None:
+        # A concurrent request got there first.
+        return _sign_in_expired(step, "already_used")
+    return sign_in
+
+
 def _resolve_scope(requested: str | None) -> str | None:
-    """Return the granted scope, or ``None`` if an unknown scope was requested."""
-    scopes = (requested or "").split()
+    """Return the requested scope, or ``None`` if an unknown scope was asked for.
+
+    The returned string always includes :data:`SCOPE_READ`; a client that names
+    no scope at all is treated as asking for every supported one. Nothing is
+    granted here: write scopes are only issued once the owner ticks them on the
+    approval page. See :func:`_resolve_granted_scope`.
+    """
+    scopes = (requested or "").split() or SUPPORTED_SCOPES
     if any(scope not in SUPPORTED_SCOPES for scope in scopes):
         return None
     return " ".join(dict.fromkeys([SCOPE_READ, *scopes]))
+
+
+def _eligible_write_scopes(login: str) -> list[str]:
+    """Return the write scopes ``login`` may grant, in :data:`WRITE_SCOPES` order.
+
+    This depends only on the user, not on what the client requested: clients
+    often ask for reading only, and the owner must still be able to opt in. A
+    read-only user gets none, because every write tool would refuse them.
+    """
+    return [] if is_readonly_user(login) else list(WRITE_SCOPES)
+
+
+def _resolve_granted_scope(requested: str, approved_writes: set[str]) -> str:
+    """Build the scope string actually written into the issued token.
+
+    Always carries :data:`SCOPE_READ`. A write scope is included exactly when
+    it is in ``approved_writes``, whether or not the client requested it: the
+    owner's tick on the approval page is what grants it. ``offline_access``
+    passes through from the request because it is a refresh-token hint, not a
+    permission.
+    """
+    granted = [SCOPE_READ, *(scope for scope in WRITE_SCOPES if scope in approved_writes)]
+    if SCOPE_OFFLINE in requested.split():
+        granted.append(SCOPE_OFFLINE)
+    return " ".join(granted)
 
 
 # --- Registration ---
@@ -270,7 +333,7 @@ def authorize(request: Request, db: Session = Depends(get_db)) -> Response:
     redirect_uri = query.get("redirect_uri", "")
     # Until both of these check out, never redirect: the target is untrusted.
     if client is None:
-        return _error_page("Unknown client. Remove the connector in Claude and add it again.")
+        return _error_page("Unknown client. Remove the connector in your app and add it again.")
     if (
         not redirect_uri_matches_registered(redirect_uri, store.client_redirect_uris(client))
         or not is_redirect_uri_allowed(redirect_uri)
@@ -295,18 +358,25 @@ def authorize(request: Request, db: Session = Depends(get_db)) -> Response:
         return reject("invalid_scope", "Unknown scope.")
 
     github_state = secrets.token_urlsafe(32)
-    browser = secrets.token_urlsafe(32)
-    _at_github.put(
-        github_state,
-        _SignIn(
-            client_id=client.client_id,
-            client_name=client.client_name,
-            redirect_uri=redirect_uri,
-            client_state=state,
-            code_challenge=challenge,
-            scope=scope,
-            browser=browser,
-        ),
+    # Reuse the browser's value, so a second tab does not invalidate the first.
+    browser = request.cookies.get(BROWSER_COOKIE, "")
+    if not _BROWSER_RE.fullmatch(browser):
+        browser = secrets.token_urlsafe(32)
+    sign_in = _SignIn(
+        client_id=client.client_id,
+        client_name=client.client_name,
+        redirect_uri=redirect_uri,
+        client_state=state,
+        code_challenge=challenge,
+        requested_scope=scope,
+        browser=browser,
+    )
+    store.put_pending(
+        db,
+        kind=_AT_GITHUB,
+        raw_key=github_state,
+        payload=asdict(sign_in),
+        ttl_seconds=SIGN_IN_TTL_SECONDS,
     )
     params = {
         "client_id": settings.mcp_github_client_id,
@@ -317,16 +387,7 @@ def authorize(request: Request, db: Session = Depends(get_db)) -> Response:
     response = RedirectResponse(
         f"{GITHUB_AUTHORIZE_URL}?{urlencode(params)}", status_code=302, headers=_NO_STORE
     )
-    # Ties the sign-in to this browser, so a callback URL is useless elsewhere.
-    response.set_cookie(
-        BROWSER_COOKIE,
-        browser,
-        max_age=SIGN_IN_TTL_SECONDS,
-        path="/",
-        secure=True,
-        httponly=True,
-        samesite="lax",
-    )
+    _set_browser_cookie(response, browser)
     return response
 
 
@@ -371,11 +432,17 @@ async def _fetch_github_login(code: str) -> str | None:
 
 
 @router.get("/oauth/github/callback")
-async def github_callback(request: Request) -> Response:
+async def github_callback(request: Request, db: Session = Depends(get_db)) -> Response:
     """GitHub sends the browser back here. Check who it is, then ask for approval."""
-    sign_in = _at_github.pop(request.query_params.get("state", ""))
-    if sign_in is None or not _same_browser(request, sign_in):
-        return _error_page("This sign-in has expired. Start again from Claude.")
+    sign_in = _take_sign_in(
+        request,
+        db,
+        kind=_AT_GITHUB,
+        raw_key=request.query_params.get("state", ""),
+        step="github_callback",
+    )
+    if isinstance(sign_in, Response):
+        return sign_in
     code = request.query_params.get("code")
     if not code:
         return _back_to_client(
@@ -383,7 +450,10 @@ async def github_callback(request: Request) -> Response:
         )
     login = await _fetch_github_login(code)
     if login is None:
-        return _error_page("GitHub sign-in did not complete. Start again from Claude.", 502)
+        return _error_page(
+            "GitHub sign-in did not complete. Please start the connection again from your app.",
+            502,
+        )
     if not is_user_allowed(login):
         logger.warning(
             "mcp_auth.denied", extra={"event": "mcp_auth.denied", "outcome": "failed"}
@@ -392,39 +462,93 @@ async def github_callback(request: Request) -> Response:
 
     sign_in.username = login
     form_token = secrets.token_urlsafe(32)
-    _awaiting_approval.put(form_token, sign_in)
+    store.put_pending(
+        db,
+        kind=_AWAITING_APPROVAL,
+        raw_key=form_token,
+        payload=asdict(sign_in),
+        ttl_seconds=SIGN_IN_TTL_SECONDS,
+    )
     target = urlsplit(sign_in.redirect_uri)
-    return _page(
+
+    write_section = ""
+    offered_writes = _eligible_write_scopes(login)
+    if offered_writes:
+        # Each write scope is its own unchecked checkbox so reading and writing
+        # are two independent approvals on the same screen. The scope name is
+        # the input value — ``approve`` filters the ticked values against what
+        # this user may grant, so a smuggled extra value cannot widen the grant.
+        checkboxes = "".join(
+            f'<label><input type="checkbox" name="grant_scope" '
+            f'value="{html.escape(scope)}"> '
+            f'{html.escape(WRITE_SCOPE_LABELS[scope])} '
+            f'(<code>{html.escape(scope)}</code>)</label><br>'
+            for scope in offered_writes
+        )
+        write_section = (
+            "<p><strong>Optional:</strong> extra permission to change "
+            "what is saved in Regress. These are off by default — tick only the "
+            "ones you want to grant.</p>"
+            f'<div class="write-scopes">{checkboxes}</div>'
+        )
+
+    response = _page(
         "Connect to Regress?",
         f"<p><strong>{html.escape(sign_in.client_name)}</strong> wants read-only access to your "
-        "positions, open options, cash, trade history, option scans and trading rules.</p>"
+        "positions, open options, cash, trade history, option scans, trading rules, watchlist "
+        "and Schwab sign-in status.</p>"
         f"<p>Signed in to GitHub as <strong>{html.escape(login)}</strong>. Approving sends you to "
         f"<strong>{html.escape(target.netloc)}</strong>.</p>"
         "<p>Only approve this if you just started this connection yourself.</p>"
         '<form method="post" action="/oauth/approve">'
         f'<input type="hidden" name="token" value="{html.escape(form_token)}">'
+        f'{write_section}'
         '<button name="decision" value="approve">Approve</button>'
         '<button name="decision" value="deny">Cancel</button></form>',
         form_target=f"{target.scheme}://{target.netloc}",
     )
+    # The approval step gets its own full TTL, so the cookie must last as long.
+    _set_browser_cookie(response, sign_in.browser)
+    return response
 
 
 @router.post("/oauth/approve")
-async def approve(request: Request) -> Response:
+async def approve(request: Request, db: Session = Depends(get_db)) -> Response:
     """Handle the approval form and return a one-time code to the client."""
     form = await request.form()
-    sign_in = _awaiting_approval.pop(str(form.get("token", "")))
-    if sign_in is None or not _same_browser(request, sign_in):
-        return _error_page("This sign-in has expired. Start again from Claude.")
+    sign_in = _take_sign_in(
+        request,
+        db,
+        kind=_AWAITING_APPROVAL,
+        raw_key=str(form.get("token", "")),
+        step="approve",
+    )
+    if isinstance(sign_in, Response):
+        return sign_in
     if form.get("decision") != "approve":
         params = {"error": "access_denied"}
     else:
+        # Only keep a write scope the owner ticked. Eligibility is checked again
+        # here, so a crafted form cannot add an unknown scope or give a
+        # read-only user any write scope.
+        eligible_writes = set(_eligible_write_scopes(sign_in.username))
+        approved_writes = {
+            value for value in form.getlist("grant_scope") if value in eligible_writes
+        }
+        sign_in.granted_scope = _resolve_granted_scope(
+            sign_in.requested_scope, approved_writes
+        )
         code = secrets.token_urlsafe(32)
-        _codes.put(store.hash_token(code), _Code(sign_in, family_id=secrets.token_hex(16)))
+        store.put_pending(
+            db,
+            kind=_CODE,
+            raw_key=code,
+            payload={"sign_in": asdict(sign_in), "family_id": secrets.token_hex(16)},
+            ttl_seconds=CODE_TTL_SECONDS,
+        )
         params = {"code": code}
-    response = _back_to_client(sign_in.redirect_uri, params, sign_in.client_state)
-    response.delete_cookie(BROWSER_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
-    return response
+    # The browser cookie is left to expire: another tab may still need it.
+    return _back_to_client(sign_in.redirect_uri, params, sign_in.client_state)
 
 
 # --- Tokens ---
@@ -439,15 +563,17 @@ def _verifier_matches(verifier: str, challenge: str) -> bool:
 
 
 def _redeem_code(db: Session, form: dict[str, str], client_id: str) -> store.TokenPair:
-    entry = _codes.get(store.hash_token(form.get("code", "")))
-    if entry is None:
+    code = form.get("code", "")
+    found = store.get_pending(db, kind=_CODE, raw_key=code)
+    if found is None:
         raise store.InvalidGrantError
-    if entry.used:
+    payload, used_at = found
+    family_id = payload["family_id"]
+    if used_at is not None or store.consume_pending(db, kind=_CODE, raw_key=code) is None:
         # A replayed code means it leaked, so kill what it was swapped for.
-        store.revoke_family(db, entry.family_id)
+        store.revoke_family(db, family_id)
         raise store.InvalidGrantError
-    entry.used = True
-    sign_in = entry.sign_in
+    sign_in = _SignIn(**payload["sign_in"])
     if (
         sign_in.client_id != client_id
         or sign_in.redirect_uri != form.get("redirect_uri")
@@ -455,12 +581,16 @@ def _redeem_code(db: Session, form: dict[str, str], client_id: str) -> store.Tok
         or not is_user_allowed(sign_in.username)
     ):
         raise store.InvalidGrantError
+    # ``granted_scope`` was set in ``approve`` from the checkboxes; an older
+    # flow that never touched it falls back to read-only, which is the safe
+    # default for a token whose write permissions were never confirmed.
+    scope = sign_in.granted_scope or SCOPE_READ
     return store.issue_tokens(
         db,
         client_id=client_id,
         username=sign_in.username,
-        scope=sign_in.scope,
-        family_id=entry.family_id,
+        scope=scope,
+        family_id=family_id,
     )
 
 

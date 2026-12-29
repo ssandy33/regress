@@ -107,6 +107,24 @@ jobs:
               '${{ secrets.MCP_GITHUB_CLIENT_SECRET }}' \
               '${{ secrets.ALPHA_VANTAGE_API_KEY }}' 2>&1 <<'ENDSSH' | tee /tmp/deploy_ssh.out
             set -e
+            # Pre-deploy disk reclaim: must run before anything below writes to
+            # disk. On a full / the registry login, git reset and image pull all
+            # fail, so the prune at the END of the deploy is never reached.
+            # Docker-only by design: removes stopped containers, unused images and
+            # build cache. Never touches volumes, DB files, backups or running
+            # containers. Best-effort (|| true): a failed prune must not block.
+            df -h /
+            docker system df || true
+            PRE_USED_PCT=$(df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
+            if [ -n "$PRE_USED_PCT" ] && [ "$PRE_USED_PCT" -ge 85 ]; then
+              echo "::warning::Pre-deploy disk check: / at ${PRE_USED_PCT}% (>= 85%) — running safe Docker reclaim."
+              docker container prune -f || true
+              docker image prune -af || true
+              docker builder prune -af || true
+              echo "Disk usage after Docker reclaim:"
+              df -h /
+              docker system df || true
+            fi
             # Image-pinned deploy (#341/SUB-2, ADR #338): the compose files now
             # reference ghcr.io/ssandy33/regress-{backend,frontend}@${...DIGEST}.
             # Positional args from `bash -s --` above. Exported so `docker compose
@@ -372,8 +390,12 @@ jobs:
               fi
             fi
             docker image prune -f
-            # Reclaim stale Docker build cache (#369). `docker image prune -f`
-            # above only removes dangling IMAGES; build cache accumulates
+            # Digest-pinned GHCR images are never "dangling", so the prune above
+            # keeps every past release. -a also removes images no container uses;
+            # `until` goes by image build time. Rollbacks re-pull from GHCR.
+            docker image prune -af --filter "until=24h" || true
+            # Reclaim stale Docker build cache (#369). The image prunes above
+            # only remove IMAGES; build cache accumulates
             # separately and is the dominant disk-growth source on the box.
             # `docker builder prune` removes only dangling/unreferenced cache by
             # default; the `--filter until=168h` (7-day) age bound additionally

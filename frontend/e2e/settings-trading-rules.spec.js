@@ -92,6 +92,43 @@ function mockRulesEndpoint(page, { failSave = false } = {}) {
   });
 }
 
+/**
+ * Default responses for every other endpoint `/settings` calls on mount, keyed
+ * by exact pathname. None of them are under test here.
+ */
+const BACKGROUND_RESPONSES = {
+  // `null` is NextAuth's signed-out session. With no token to cache, the axios
+  // interceptor (`api/client.js`) re-fetches the session on every API call.
+  '/api/auth/session': null,
+  '/api/journal/positions': { positions: [] },
+  '/api/health/sources': {},
+  '/api/settings': {
+    fred_api_key_set: false,
+    default_date_range_years: 5,
+    schwab_configured: false,
+    schwab_token_expires: null,
+  },
+  '/api/settings/account-value': { status: 'disconnected' },
+  '/api/settings/backups': { backups: [] },
+  '/api/settings/cache': { entry_count: 0, total_size_bytes: 0, entries: [] },
+  '/api/settings/cache/freshness': { entries: [] },
+  '/api/settings/health/fred': { configured: false, valid: false },
+};
+
+// Issue #521: left unmocked, these calls hit the Next.js dev server on every
+// page load, causing `ClientFetchError` bursts and 60s test timeouts.
+// Playwright matches the most recently added route first, so mocks registered
+// inside a test still override these defaults.
+test.beforeEach(async ({ page }) => {
+  await page.route(
+    (url) => Object.hasOwn(BACKGROUND_RESPONSES, url.pathname),
+    (route) => {
+      const { pathname } = new URL(route.request().url());
+      return route.fulfill({ json: BACKGROUND_RESPONSES[pathname] });
+    },
+  );
+});
+
 /** Open the Settings page and switch to the Trading Rules tab. */
 async function openTradingRulesTab(page) {
   await page.goto('/settings');
