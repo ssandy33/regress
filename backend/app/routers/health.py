@@ -125,30 +125,13 @@ def _build_logging_stats() -> dict:
 def _check_alpha_vantage() -> dict:
     """Check Alpha Vantage API availability."""
     try:
-        from app.services.alpha_vantage_client import (
-            CalendarResponseError,
-            get_alpha_vantage_api_key,
-            parse_earnings_calendar,
-        )
-        api_key = get_alpha_vantage_api_key()
-        if not api_key:
-            return {"available": False, "error": "API key not configured"}
-        resp = _requests.get(
-            "https://www.alphavantage.co/query",
-            params={"function": "EARNINGS_CALENDAR", "symbol": "AAPL", "horizon": "3month", "apikey": api_key},
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            return {"available": False, "error": f"HTTP {resp.status_code}"}
-        # A refusal is also HTTP 200, so the body has to be read. Only the parser's own
-        # wording is returned: Alpha Vantage's message can quote the API key back.
-        try:
-            parse_earnings_calendar(resp, "AAPL")
-        except CalendarResponseError as e:
-            return {"available": False, "error": e.detail}
-        return {"available": True, "error": None}
+        from app.services.alpha_vantage_client import probe
+
+        error = probe()
+        return {"available": error is None, "error": error}
     except Exception as e:
-        logger.debug("Alpha Vantage health check failed: %s", e)
+        # Only the type: a request error's message holds the URL, and so the API key.
+        logger.debug("Alpha Vantage health check failed: %s", type(e).__name__)
         return {"available": False, "error": "Connection failed"}
 
 

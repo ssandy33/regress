@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock
 
@@ -5,6 +6,7 @@ import pytest
 import requests
 
 from app.routers.health import _check_alpha_vantage
+from app.services import alpha_vantage_client as av
 from app.services.alpha_vantage_client import (
     get_cached_next_earnings_date,
     get_next_earnings_date,
@@ -388,7 +390,7 @@ def test_lookup_says_why_there_is_no_date(mock_get, mock_key):
 # --- EARNINGS_CALENDAR refusals (always labelled application/x-download) ---
 
 _CALENDAR_HEADER = "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay"
-_REFUSED = "Alpha Vantage refused the request (rate limit or key)"
+_REFUSED = "Alpha Vantage refused the request (refused)"
 
 
 def _download(body: str) -> MagicMock:
@@ -436,7 +438,11 @@ def test_share_class_separator_does_not_look_like_another_symbol(av_get):
         (f"{_CALENDAR_HEADER}\nAAPL,Apple,2099-01-26,2098-12-31,,USD,\n", "malformed response"),
         ("<html>busy</html>", "malformed response"),
         ("", "malformed response"),
-        ('{"Information": "Your key SECRET hit the limit"}', _REFUSED),
+        (
+            '{"Information": "We have detected your API key as SECRET and our standard API rate '
+            'limit is 25 requests per day."}',
+            "Alpha Vantage refused the request (rate_limited)",
+        ),
         ('{"Note": "slow down"}', _REFUSED),
     ],
 )
@@ -445,8 +451,9 @@ def test_refused_calendar_is_a_failure_and_is_not_cached(av_get, caplog, body, d
     with patch("app.services.alpha_vantage_client._write_db_cache") as write:
         lookup = lookup_next_earnings_date("AAL")
         assert (lookup.status, lookup.date, lookup.detail) == ("lookup_failed", None, detail)
-        lookup_next_earnings_date("AAL")
-    assert av_get.call_count == 2
+        assert lookup_next_earnings_date("AAL").detail == detail
+    # A malformed answer is asked for again; a refusal is left alone for a while.
+    assert av_get.call_count == (2 if detail == "malformed response" else 1)
     write.assert_not_called()
     assert "SECRET" not in caplog.text
 
@@ -487,3 +494,107 @@ def test_none_scheduled_is_cached_for_less_time_than_a_date(av_get, cached, age_
 def test_health_probe_reads_the_calendar_the_same_way(av_get, body, expected):
     av_get.return_value = _download(body)
     assert _check_alpha_vantage() == expected
+
+
+# --- Refusals: classified, never quoted, and backed off from ---
+
+_RATE_LIMIT = (
+    "We have detected your API key as SECRET and our standard API rate limit is 25 requests per "
+    "day. Please subscribe to any of the premium plans to instantly remove all daily rate limits."
+)
+_BURST_LIMIT = (
+    "Please consider spreading out your free API requests more sparingly (1 request per second). "
+    "Subscribe to any of the premium plans to instantly unlock all premium endpoints."
+)
+_PREMIUM = "Thank you for using Alpha Vantage! This is a premium endpoint. Your key: SECRET"
+_BAD_KEY = "the parameter apikey is invalid or missing. Please claim your free API key. SECRET"
+_DEMO_KEY = "The **demo** API key is for demo purposes only."
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "message, kind",
+    [
+        (_RATE_LIMIT, "rate_limited"),
+        (_BURST_LIMIT, "rate_limited"),
+        (_PREMIUM, "premium_only"),
+        (_BAD_KEY, "invalid_key"),
+        (_DEMO_KEY, "invalid_key"),
+        ("Something new about SECRET", "refused"),
+    ],
+)
+def test_classify_refusal(message, kind):
+    assert av.classify_refusal(message) == kind
+
+
+def _json(body) -> MagicMock:
+    resp = _mock_resp("")
+    resp.headers = {"content-type": "application/json"}
+    resp.json.return_value = body
+    return resp
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "answer, kind",
+    [
+        ({"Information": _RATE_LIMIT}, "rate_limited"),
+        ({"Information": _PREMIUM}, "premium_only"),
+        ({"Error Message": _BAD_KEY}, "invalid_key"),
+    ],
+)
+@pytest.mark.parametrize("call", [av.lookup_next_earnings_date, av.get_income_statement,
+                                  av.get_historical_earnings, lambda _symbol: av.probe()])
+def test_every_call_classifies_a_refusal_without_quoting_it(av_get, caplog, call, answer, kind):
+    caplog.set_level("DEBUG")
+    av_get.return_value = _json(answer)
+    with (
+        patch("app.services.alpha_vantage_client._read_income_db_cache", return_value=None),
+        patch("app.services.alpha_vantage_client._read_earnings_history_db_cache", return_value=None),
+    ):
+        result = call("AAL")
+    assert av.lookup_next_earnings_date("F").detail == f"Alpha Vantage refused the request ({kind})"
+    av_get.assert_called_once()  # the second lookup was not sent
+    for text in (str(result), caplog.text):
+        assert "SECRET" not in text and "test_key" not in text
+
+
+@pytest.mark.unit
+def test_http_429_is_a_rate_limit(av_get):
+    av_get.return_value = MagicMock(status_code=429)
+    assert lookup_next_earnings_date("AAL").detail.endswith("(rate_limited)")
+
+
+@pytest.mark.unit
+def test_backoff_ends_after_15_minutes_or_with_a_new_key(av_get):
+    av_get.return_value = _json({"Note": _RATE_LIMIT})
+    lookup_next_earnings_date("AAL")
+    lookup_next_earnings_date("AAL")
+    assert av_get.call_count == 1
+
+    av._last_refusal = replace(
+        av._last_refusal, at=datetime.now(timezone.utc) - timedelta(minutes=15)
+    )
+    lookup_next_earnings_date("AAL")
+    assert av_get.call_count == 2
+
+    with patch("app.services.alpha_vantage_client.get_alpha_vantage_api_key", return_value="new"):
+        lookup_next_earnings_date("AAL")
+    assert av_get.call_count == 3
+
+
+@pytest.mark.unit
+def test_an_http_error_does_not_log_the_url(av_get, caplog):
+    av_get.return_value.status_code = 500
+    av_get.return_value.raise_for_status.side_effect = requests.HTTPError("https://x/?apikey=test_key")
+    with patch("app.services.alpha_vantage_client._read_income_db_cache", return_value=None):
+        assert av.get_income_statement("AAL") is None
+    assert "HTTPError" in caplog.text and "test_key" not in caplog.text
+
+
+@pytest.mark.unit
+def test_a_report_date_of_the_wrong_type_is_malformed_not_a_crash(av_get, caplog):
+    av_get.return_value = _json({"quarterlyEarnings": [{"reportedDate": 20270126}]})
+    with patch("app.services.alpha_vantage_client._read_earnings_history_db_cache", return_value=None):
+        assert av.get_historical_earnings("AAL") == []
+    assert "malformed response" in caplog.text

@@ -3,9 +3,10 @@ import io
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timezone, timedelta
-from typing import Literal, Optional
+from typing import Literal, Optional, TypeVar
 
 import requests
 from sqlalchemy.exc import SQLAlchemyError
@@ -24,9 +25,15 @@ _NONE_SCHEDULED_TTL = timedelta(hours=6)
 # refused request was still saved as "none scheduled".
 _DB_KEY_PREFIX = "av_earnings_v2:"
 
-REFUSED_DETAIL = "Alpha Vantage refused the request (rate limit or key)"
+_API_URL = "https://www.alphavantage.co/query"
 _REQUEST_ERROR_DETAIL = "Alpha Vantage returned an error for this symbol"
 _MALFORMED_DETAIL = "malformed response"
+
+# After a refusal, how long to leave Alpha Vantage alone.
+_REFUSAL_BACKOFF = timedelta(minutes=15)
+
+RefusalKind = Literal["rate_limited", "invalid_key", "premium_only", "refused"]
+T = TypeVar("T")
 
 
 def get_alpha_vantage_api_key() -> str:
@@ -88,6 +95,119 @@ def _write_db_cache(symbol: str, earnings_date: Optional[str], fetched_at: datet
         logger.debug("Failed to write earnings cache to DB for %s: %s", symbol, e)
 
 
+# --- Requests and refusals ---
+
+
+class AlphaVantageError(Exception):
+    """A request that gave no usable answer. ``detail`` is safe to log and to show."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        refusal: Optional[RefusalKind] = None,
+    ) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.refusal = refusal
+
+
+def _refused(kind: RefusalKind) -> AlphaVantageError:
+    return AlphaVantageError(f"Alpha Vantage refused the request ({kind})", refusal=kind)
+
+
+def classify_refusal(message: str) -> RefusalKind:
+    """Name the reason behind a refusal, so the message itself never has to be shown.
+
+    The message can quote the API key back. The order matters: the rate limit message
+    also mentions the API key and advertises the premium endpoints.
+    """
+    if re.search(r"rate limit|requests? per|25 requests|call frequency", message, re.I):
+        return "rate_limited"
+    if re.search(r"premium endpoint", message, re.I):
+        return "premium_only"
+    if re.search(r"api[ _-]?key", message, re.I):
+        return "invalid_key"
+    return "refused"
+
+
+def _raise_for_error_body(body: dict) -> None:
+    """Raise if an HTTP 200 body is really an error.
+
+    ``Note`` and ``Information`` mean the key or the quota was refused. ``Error
+    Message`` is usually about one request, but is also how a bad key is reported.
+    """
+    if message := body.get("Note") or body.get("Information"):
+        raise _refused(classify_refusal(str(message)))
+    if message := body.get("Error Message"):
+        kind = classify_refusal(str(message))
+        if kind != "refused":
+            raise _refused(kind)
+        raise AlphaVantageError(_REQUEST_ERROR_DETAIL)
+
+
+@dataclass(frozen=True)
+class _Refusal:
+    kind: RefusalKind
+    at: datetime
+    # A new key is tried straight away.
+    api_key: str
+
+
+_last_refusal: Optional[_Refusal] = None
+
+
+def _request(
+    function: str, api_key: str, parse: Callable[[requests.Response], T], **params: str
+) -> T:
+    """Call Alpha Vantage and return ``parse(response)``, or raise :class:`AlphaVantageError`.
+
+    For a while after a refusal nothing is sent, and the refusal is raised again.
+    """
+    global _last_refusal
+    last = _last_refusal
+    if last and last.api_key == api_key:
+        if datetime.now(timezone.utc) - last.at < _REFUSAL_BACKOFF:
+            raise _refused(last.kind)
+
+    try:
+        resp = requests.get(
+            _API_URL, params={"function": function, **params, "apikey": api_key}, timeout=10
+        )
+        if resp.status_code != 429:
+            resp.raise_for_status()
+    except Exception as e:  # noqa: BLE001
+        # Not chained: the original message holds the URL, and so the API key.
+        raise AlphaVantageError(f"network error {type(e).__name__}") from None
+
+    try:
+        if resp.status_code == 429:
+            raise _refused("rate_limited")
+        try:
+            result = parse(resp)
+        except (AttributeError, TypeError, ValueError):
+            raise AlphaVantageError(_MALFORMED_DETAIL) from None
+    except AlphaVantageError as e:
+        if e.refusal:
+            _last_refusal = _Refusal(e.refusal, datetime.now(timezone.utc), api_key)
+        raise
+    return result
+
+
+def _json_body(resp: requests.Response) -> dict:
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise AlphaVantageError(_MALFORMED_DETAIL)
+    _raise_for_error_body(body)
+    return body
+
+
+# --- Next earnings date ---
+
+
 @dataclass(frozen=True)
 class EarningsLookup:
     """``lookup_failed`` carries a ``detail`` that is safe to show to the caller."""
@@ -107,14 +227,6 @@ def _is_fresh(earnings_date: Optional[str], fetched_at: datetime, now: datetime)
     return now - fetched_at < (_CACHE_TTL if earnings_date else _NONE_SCHEDULED_TTL)
 
 
-class CalendarResponseError(Exception):
-    """An ``EARNINGS_CALENDAR`` body that holds no answer. The message is safe to show."""
-
-    def __init__(self, detail: str) -> None:
-        super().__init__(detail)
-        self.detail = detail
-
-
 def _same_symbol(left: str, right: str) -> bool:
     """Compare tickers, treating share-class separators (BRK.B, BRK-B) as equal."""
     return re.sub(r"[./]", "-", left.strip().upper()) == re.sub(
@@ -128,7 +240,7 @@ def parse_earnings_calendar(resp: requests.Response, symbol: str) -> list[date]:
     Alpha Vantage answers HTTP 200 even when it refuses, either with a JSON error
     body or with the usual CSV header over a row that spells out the error key one
     letter per column (``I,n,f,o,r,m,a``). Both, and anything else that is not a
-    calendar for ``symbol``, raise :class:`CalendarResponseError`. An empty list
+    calendar for ``symbol``, raise :class:`AlphaVantageError`. An empty list
     therefore always means that nothing is listed.
     """
     # The content type cannot be trusted: this endpoint labels everything a download.
@@ -139,28 +251,26 @@ def parse_earnings_calendar(resp: requests.Response, symbol: str) -> list[date]:
         except ValueError:
             body = None
         if isinstance(body, dict):
-            if body.get("Note") or body.get("Information"):
-                raise CalendarResponseError(REFUSED_DETAIL)
-            if body.get("Error Message"):
-                raise CalendarResponseError(_REQUEST_ERROR_DETAIL)
+            _raise_for_error_body(body)
 
     reader = csv.DictReader(io.StringIO(resp.text))
     dates = []
     try:
         if "reportDate" not in (reader.fieldnames or []):
-            raise CalendarResponseError(_MALFORMED_DETAIL)
+            raise AlphaVantageError(_MALFORMED_DETAIL)
         for row in reader:
             # Values missing from a short row are None; extra ones are a list under None.
             values = [value or "" for key, value in row.items() if key is not None]
             if any(values) and all(len(value) <= 1 for value in values):
-                raise CalendarResponseError(REFUSED_DETAIL)
+                # Only the key's first letters survive, so there is nothing to classify.
+                raise _refused("refused")
             if not _same_symbol(row.get("symbol") or "", symbol):
-                raise CalendarResponseError(_MALFORMED_DETAIL)
+                raise AlphaVantageError(_MALFORMED_DETAIL)
             report_date = (row["reportDate"] or "").strip()
             if report_date:
                 dates.append(datetime.strptime(report_date, "%Y-%m-%d").date())
     except (csv.Error, ValueError):
-        raise CalendarResponseError(_MALFORMED_DETAIL) from None
+        raise AlphaVantageError(_MALFORMED_DETAIL) from None
     return dates
 
 
@@ -207,25 +317,14 @@ def lookup_next_earnings_date(symbol: str, *, save: bool = True) -> EarningsLook
 
     # Failures are never cached, so the next call tries again.
     try:
-        resp = requests.get(
-            "https://www.alphavantage.co/query",
-            params={
-                "function": "EARNINGS_CALENDAR",
-                "symbol": symbol,
-                "horizon": "3month",
-                "apikey": api_key,
-            },
-            timeout=10,
+        report_dates = _request(
+            "EARNINGS_CALENDAR",
+            api_key,
+            lambda resp: parse_earnings_calendar(resp, symbol),
+            symbol=symbol,
+            horizon="3month",
         )
-        resp.raise_for_status()
-    except Exception as e:
-        logger.warning("Alpha Vantage earnings lookup failed for %s: %s", symbol, type(e).__name__)
-        return EarningsLookup("lookup_failed", detail=f"network error {type(e).__name__}")
-
-    try:
-        report_dates = parse_earnings_calendar(resp, symbol)
-    except CalendarResponseError as e:
-        # The body is not logged: a refusal can quote the API key back.
+    except AlphaVantageError as e:
         logger.warning("Alpha Vantage earnings lookup failed for %s: %s", symbol, e.detail)
         return EarningsLookup("lookup_failed", detail=e.detail)
 
@@ -235,6 +334,24 @@ def lookup_next_earnings_date(symbol: str, *, save: bool = True) -> EarningsLook
     if save:
         _write_db_cache(symbol, result, now)
     return _known(result)
+
+
+def probe() -> Optional[str]:
+    """Ask Alpha Vantage for one symbol. Returns what went wrong, or ``None``."""
+    api_key = get_alpha_vantage_api_key()
+    if not api_key:
+        return "API key not configured"
+    try:
+        _request(
+            "EARNINGS_CALENDAR",
+            api_key,
+            lambda resp: parse_earnings_calendar(resp, "AAPL"),
+            symbol="AAPL",
+            horizon="3month",
+        )
+    except AlphaVantageError as e:
+        return e.detail
+    return None
 
 
 def get_cached_next_earnings_date(symbol: str) -> Optional[str]:
@@ -277,8 +394,11 @@ def clear_cache() -> None:
     and the historical-earnings hot cache. Both worker A (income
     statement) and worker B (historical earnings) attached their own
     in-memory caches to this module; ``clear_cache`` is the single test
-    entry point for resetting them all between tests.
+    entry point for resetting them all between tests. The last refusal is
+    reset too, so one test's failure cannot leak into another.
     """
+    global _last_refusal
+    _last_refusal = None
     _cache.clear()
     _income_cache.clear()
     _earnings_history_cache.clear()
@@ -300,11 +420,6 @@ def clear_cache() -> None:
 
 _income_cache: dict[str, tuple[Optional[list[dict]], datetime]] = {}
 _INCOME_DB_KEY_PREFIX = "av_financials:"
-
-# Error signals returned by Alpha Vantage as HTTP-200 JSON bodies. Mirrors
-# the set ``alpha_vantage_client`` already filters on the EARNINGS_CALENDAR
-# path so the rate-limit semantics are identical across the two endpoints.
-_AV_ERROR_KEYS = ("Error Message", "Note", "Information")
 
 
 def _read_income_db_cache(
@@ -403,65 +518,28 @@ def get_income_statement(symbol: str, n: int = 8) -> Optional[list[dict]]:
         )
         return None
 
-    try:
-        resp = requests.get(
-            "https://www.alphavantage.co/query",
-            params={
-                "function": "INCOME_STATEMENT",
-                "symbol": symbol,
-                "apikey": api_key,
-            },
-            timeout=10,
-        )
-        resp.raise_for_status()
-
-        try:
-            body = resp.json()
-        except ValueError:
-            logger.warning(
-                "Alpha Vantage returned non-JSON income statement for %s",
-                symbol,
-            )
-            return None
-
-        # The documented rate-limit / error envelope
-        for key in _AV_ERROR_KEYS:
-            if key in body:
-                logger.warning(
-                    "Alpha Vantage INCOME_STATEMENT %s for %s: %s",
-                    key,
-                    symbol,
-                    body.get(key),
-                )
-                # Do NOT cache rate-limit responses — caller falls back
-                # to yfinance and we want a fresh attempt on the next
-                # request after the rate-limit window has passed.
-                return None
-
-        quarterly = body.get("quarterlyReports")
+    def parse(resp: requests.Response) -> list[dict]:
+        quarterly = _json_body(resp).get("quarterlyReports")
         if not isinstance(quarterly, list) or not quarterly:
-            logger.warning(
-                "Alpha Vantage INCOME_STATEMENT missing quarterlyReports "
-                "for %s",
-                symbol,
-            )
-            return None
+            raise AlphaVantageError("no quarterlyReports")
+        return quarterly
 
-        # AV returns quarters newest-first. Cache the FULL list (not the
-        # [:n] slice) so a later request with a larger ``n`` can still
-        # satisfy from cache without re-fetching (CR #2).
-        _income_cache[symbol] = (quarterly, now)
-        _write_income_db_cache(symbol, quarterly, now)
-        return quarterly[:n]
-
-    except Exception as e:  # noqa: BLE001
+    try:
+        quarterly = _request("INCOME_STATEMENT", api_key, parse, symbol=symbol)
+    except AlphaVantageError as e:
+        # Failures are not cached — the caller falls back to yfinance and the
+        # next request gets a fresh attempt.
         logger.warning(
-            "Alpha Vantage income statement lookup failed for %s: %s",
-            symbol,
-            e,
+            "Alpha Vantage INCOME_STATEMENT lookup failed for %s: %s", symbol, e.detail
         )
-        # Don't cache transient failures — allow retry on next call
         return None
+
+    # AV returns quarters newest-first. Cache the FULL list (not the [:n]
+    # slice) so a later request with a larger ``n`` can still satisfy from
+    # cache without re-fetching (CR #2).
+    _income_cache[symbol] = (quarterly, now)
+    _write_income_db_cache(symbol, quarterly, now)
+    return quarterly[:n]
 
 
 def clear_income_cache() -> None:
@@ -554,6 +632,27 @@ def _write_earnings_history_db_cache(
         )
 
 
+def _parse_reported_dates(resp: requests.Response) -> list[str]:
+    """Return the report dates in an ``EARNINGS`` response, oldest first."""
+    quarterly = _json_body(resp).get("quarterlyEarnings") or []
+    if not isinstance(quarterly, list):
+        raise AlphaVantageError(_MALFORMED_DETAIL)
+    dates = []
+    for row in quarterly:
+        if not isinstance(row, dict):
+            continue
+        # Prefer reportedDate (the release date — that's what plots on the
+        # price chart). Fall back to fiscalDateEnding because some
+        # thinly-covered tickers omit reportedDate.
+        raw = row.get("reportedDate") or row.get("fiscalDateEnding")
+        try:
+            datetime.strptime(raw or "", "%Y-%m-%d")
+        except ValueError:
+            continue
+        dates.append(raw)
+    return sorted(dates)
+
+
 def get_historical_earnings(
     symbol: str, since: Optional[str] = None, *, save: bool = True
 ) -> list[str]:
@@ -601,71 +700,14 @@ def get_historical_earnings(
         return []
 
     try:
-        resp = requests.get(
-            "https://www.alphavantage.co/query",
-            params={
-                "function": "EARNINGS",
-                "symbol": symbol,
-                "apikey": api_key,
-            },
-            timeout=10,
-        )
-        resp.raise_for_status()
-
-        try:
-            body = resp.json()
-        except ValueError:
-            logger.warning(
-                "Alpha Vantage EARNINGS returned non-JSON body for %s", symbol
-            )
-            return []
-
-        error_msg = (
-            body.get("Error Message")
-            or body.get("Note")
-            or body.get("Information")
-        )
-        if error_msg:
-            logger.warning(
-                "Alpha Vantage EARNINGS returned an error for %s", symbol
-            )
-            return []
-
-        quarterly = body.get("quarterlyEarnings") or []
-        if not isinstance(quarterly, list):
-            logger.warning(
-                "Alpha Vantage EARNINGS payload missing quarterlyEarnings for %s",
-                symbol,
-            )
-            return []
-
-        dates: list[str] = []
-        for row in quarterly:
-            if not isinstance(row, dict):
-                continue
-            # Prefer reportedDate (the release date — that's what plots on
-            # the price chart). Fall back to fiscalDateEnding because some
-            # thinly-covered tickers omit reportedDate.
-            raw = row.get("reportedDate") or row.get("fiscalDateEnding")
-            if not raw:
-                continue
-            try:
-                datetime.strptime(raw, "%Y-%m-%d")
-            except ValueError:
-                continue
-            dates.append(raw)
-
-        dates.sort()
-        _earnings_history_cache[symbol] = (dates, now)
-        if save:
-            _write_earnings_history_db_cache(symbol, dates, now)
-        return _filter_since(dates, since)
-
-    except Exception as e:  # noqa: BLE001 — network errors degrade to []
-        logger.warning(
-            "Alpha Vantage EARNINGS lookup failed for %s: %s", symbol, type(e).__name__
-        )
+        dates = _request("EARNINGS", api_key, _parse_reported_dates, symbol=symbol)
+    except AlphaVantageError as e:
+        logger.warning("Alpha Vantage EARNINGS lookup failed for %s: %s", symbol, e.detail)
         return []
+    _earnings_history_cache[symbol] = (dates, now)
+    if save:
+        _write_earnings_history_db_cache(symbol, dates, now)
+    return _filter_since(dates, since)
 
 
 def _filter_since(dates: list[str], since: Optional[str]) -> list[str]:

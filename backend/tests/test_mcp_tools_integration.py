@@ -716,11 +716,13 @@ def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, r
     assert ford["next_earnings_date_status"] == "unknown"
 
 
-def _fake_alpha_vantage(monkeypatch, calendar: str, reported=()):
+def _fake_alpha_vantage(monkeypatch, calendar: str | Exception, reported=()):
     """Answer EARNINGS_CALENDAR with ``calendar`` and EARNINGS with ``reported`` dates."""
 
     def get(_url, params, **_kwargs):
         if params["function"] == "EARNINGS_CALENDAR":
+            if isinstance(calendar, Exception):
+                raise calendar
             return Mock(text=calendar, headers={"content-type": "application/x-download"})
         rows = [{"reportedDate": day} for day in reported]
         return Mock(json=lambda: {"quarterlyEarnings": rows})
@@ -731,20 +733,17 @@ def _fake_alpha_vantage(monkeypatch, calendar: str, reported=()):
     return fetch
 
 
-_REFUSED_CALENDAR = "symbol,name,reportDate\nI,n,f"
-
-
 @pytest.mark.integration
-def test_scan_estimates_earnings_when_the_calendar_is_refused(mcp, monkeypatch):
+def test_scan_estimates_earnings_when_the_calendar_is_down(mcp, monkeypatch):
     h.seed(mcp.sessions)
     # 364 days after the oldest report is day 32, two days after the only expiration.
     reported = [h.day(offset) for offset in (-332, -241, -150, -59)]
-    fetch = _fake_alpha_vantage(monkeypatch, _REFUSED_CALENDAR, reported)
+    fetch = _fake_alpha_vantage(monkeypatch, TimeoutError(), reported)
     (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
     assert ford["next_earnings_date"] == h.day(32)
     assert ford["next_earnings_date_status"] == "estimated"
     assert "same quarter last year + 364 days" in ford["next_earnings_date_note"]
-    assert ford["null_reasons"]["next_earnings_date"].startswith("lookup_failed: Alpha Vantage")
+    assert ford["null_reasons"]["next_earnings_date"].startswith("lookup_failed: network error TimeoutError")
     assert ford["candidates"] == []
     assert ford["expirations_near_earnings"] == [h.day(30)]
 
