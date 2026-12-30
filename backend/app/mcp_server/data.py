@@ -56,7 +56,6 @@ from app.models.schemas import (
 )
 from app.routers.options import _resolve_scan_rules
 from app.services import journal, realized_pnl_schwab
-from app.services.alpha_vantage_client import EarningsLookup, lookup_next_earnings_date
 from app.services.dashboard import (
     QuoteView,
     _fetch_option_chains_parallel,
@@ -68,6 +67,7 @@ from app.services.dashboard_legs import (
     compute_dte,
     derive_open_legs,
 )
+from app.services.earnings_dates import NextEarnings, list_overrides, resolve_next_earnings
 from app.services.options_scanner import (
     NoExpirationsInWindowError,
     OptionScanner,
@@ -629,16 +629,19 @@ _REJECTION_NAMES = {"fails_10pct_rule": "below_min_call_distance"}
 
 _NO_EARNINGS_DATE = {
     "none_scheduled": "none_scheduled: Alpha Vantage lists no earnings date in the next 3 months.",
-    "no_api_key": (
-        "no_api_key: no Alpha Vantage key is set in Regress, so strikes near earnings were "
-        "not filtered out."
-    ),
-    "lookup_failed": "lookup_failed: {detail}. Strikes near earnings were not filtered out.",
+    "no_api_key": "no_api_key: no Alpha Vantage key is set in Regress.",
+    "lookup_failed": "lookup_failed: {detail}.",
 }
 
 
-def _no_earnings_date(earnings: EarningsLookup) -> str:
-    return _NO_EARNINGS_DATE[earnings.status].format(detail=earnings.detail)
+def _no_earnings_date(earnings: NextEarnings) -> str | None:
+    """Why Alpha Vantage gave no date, even when an estimate stands in for it."""
+    if earnings.lookup is None or earnings.lookup.date:
+        return None
+    reason = _NO_EARNINGS_DATE[earnings.lookup.status].format(detail=earnings.lookup.detail)
+    if earnings.date is None:
+        return f"{reason} Strikes near earnings were not filtered out."
+    return f"{reason} The date shown is an estimate."
 
 
 @dataclass(frozen=True)
@@ -673,6 +676,7 @@ def _not_scanned(ticker: str, reason: str, **fields) -> ScanTickerResult:
             **_null_price("current_price", reason),
             "scanned_at": reason,
             "next_earnings_date": reason,
+            "next_earnings_date_note": reason,
             "cost_basis_per_share": reason,
         },
         **fields,
@@ -728,9 +732,10 @@ def _candidate(strike) -> ScanCandidate:
     )
 
 
-def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
-    # Not saved, because the connector never writes to the database.
-    earnings = lookup_next_earnings_date(request.ticker, save=False)
+def _scan_one(
+    client, request: OptionScanRequest, earnings_override: str | None
+) -> ScanTickerResult:
+    earnings = resolve_next_earnings(request.ticker, earnings_override)
     scanner = OptionScanner(client=client, earnings_lookup=lambda _ticker: earnings.date)
     try:
         result = scanner.scan(request)
@@ -761,8 +766,8 @@ def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
         "quote_unavailable: Schwab returned no price.",
     )
     reasons = price["null_reasons"]
-    if earnings.date is None:
-        reasons["next_earnings_date"] = _no_earnings_date(earnings)
+    if no_date := _no_earnings_date(earnings):
+        reasons["next_earnings_date"] = no_date
     if request.cost_basis is None:
         reasons["cost_basis_per_share"] = "not_applicable: only used for covered calls."
     return ScanTickerResult(
@@ -770,6 +775,9 @@ def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
         status="scanned",
         scanned_at=result["scan_time"],
         next_earnings_date=earnings.date,
+        next_earnings_date_status=earnings.status,
+        next_earnings_date_note=earnings.note,
+        expirations_near_earnings=result["near_earnings_expirations"],
         cost_basis_per_share=request.cost_basis,
         candidates=[_candidate(strike) for strike in result["recommendations"]],
         rejection_counts=Counter(
@@ -787,6 +795,7 @@ def scan_option_chain(
     symbols = _clean_tickers(tickers)
     rules = load_rules_config(db)
     watchlist = list_watchlist(db)
+    overrides = list_overrides(db)
     client, feed_reason = get_readonly_client(db)
     positions = journal.get_positions(db, status="open") if strategy == "covered_call" else []
 
@@ -827,7 +836,11 @@ def scan_option_chain(
 
     if requests:
         with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
-            for result in pool.map(lambda request: _scan_one(client, request), requests):
+            scans = pool.map(
+                lambda request: _scan_one(client, request, overrides.get(request.ticker)),
+                requests,
+            )
+            for result in scans:
                 results[result.ticker] = result
 
     names = _SCAN_RULES | (

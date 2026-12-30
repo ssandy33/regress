@@ -288,6 +288,7 @@ class OptionScanner:
                 "nearest_expirations": self._find_nearest_expirations(
                     client, request, contract_type, today
                 ),
+                "near_earnings_expirations": [],
             }
 
         nearest = nearest_expirations(exp_date_map, request.min_dte, request.max_dte, today)
@@ -318,6 +319,12 @@ class OptionScanner:
             exp_date_map, request.min_dte, request.max_dte,
             earnings_date, request.exclude_earnings_dte,
         ))
+        near_earnings = sorted(
+            key.split(":")[0]
+            for key in exp_date_map
+            if request.min_dte <= _days_out(key, today) <= request.max_dte
+            and key.split(":")[0] not in valid_exps
+        )
 
         for exp_key, strikes_map in exp_date_map.items():
             exp_str = exp_key.split(":")[0]
@@ -473,6 +480,7 @@ class OptionScanner:
             "watchlist_filtered": True,
             "empty_reason": None,
             "nearest_expirations": nearest,
+            "near_earnings_expirations": near_earnings,
         }
 
     def empty_response(self, req: OptionScanRequest, reason: str) -> dict:

@@ -584,7 +584,9 @@ def _write_earnings_history_db_cache(
         )
 
 
-def get_historical_earnings(symbol: str, since: Optional[str] = None) -> list[str]:
+def get_historical_earnings(
+    symbol: str, since: Optional[str] = None, *, save: bool = True
+) -> list[str]:
     """Fetch historical earnings reporting dates for a symbol via Alpha Vantage.
 
     Calls Alpha Vantage's ``EARNINGS`` function (JSON) and returns the
@@ -594,7 +596,8 @@ def get_historical_earnings(symbol: str, since: Optional[str] = None) -> list[st
 
     Two-tier cache (24h TTL) mirrors :func:`get_next_earnings_date`:
     in-memory hot cache backed by SQLite ``AppSetting`` rows under the
-    ``av_earnings_history:`` key prefix.
+    ``av_earnings_history:`` key prefix. With ``save=False`` a fetched
+    history is kept in memory only, for the read-only MCP connector.
 
     On any failure (network error, AV rate-limit signature, malformed
     JSON, missing API key) returns ``[]`` and logs at WARNING. The
@@ -656,9 +659,7 @@ def get_historical_earnings(symbol: str, since: Optional[str] = None) -> list[st
         if error_msg:
             _record_error_body(body)
             logger.warning(
-                "Alpha Vantage EARNINGS returned error for %s: %s",
-                symbol,
-                error_msg,
+                "Alpha Vantage EARNINGS returned an error for %s", symbol
             )
             return []
 
@@ -689,12 +690,13 @@ def get_historical_earnings(symbol: str, since: Optional[str] = None) -> list[st
         provider_status.record_success(provider_status.ALPHA_VANTAGE)
         dates.sort()
         _earnings_history_cache[symbol] = (dates, now)
-        _write_earnings_history_db_cache(symbol, dates, now)
+        if save:
+            _write_earnings_history_db_cache(symbol, dates, now)
         return _filter_since(dates, since)
 
     except Exception as e:  # noqa: BLE001 — network errors degrade to []
         logger.warning(
-            "Alpha Vantage EARNINGS lookup failed for %s: %s", symbol, e
+            "Alpha Vantage EARNINGS lookup failed for %s: %s", symbol, type(e).__name__
         )
         _record_exception(e)
         return []

@@ -2447,6 +2447,59 @@
         "title": "EarningsEvent",
         "type": "object"
       },
+      "EarningsOverride": {
+        "properties": {
+          "active": {
+            "description": "False once the date has passed; scans then ignore it.",
+            "title": "Active",
+            "type": "boolean"
+          },
+          "date": {
+            "title": "Date",
+            "type": "string"
+          },
+          "ticker": {
+            "title": "Ticker",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticker",
+          "date",
+          "active"
+        ],
+        "title": "EarningsOverride",
+        "type": "object"
+      },
+      "EarningsOverrideRequest": {
+        "description": "Request body for ``PUT /api/settings/earnings-overrides/{ticker}``.",
+        "properties": {
+          "date": {
+            "description": "The next earnings date, YYYY-MM-DD.",
+            "title": "Date",
+            "type": "string"
+          }
+        },
+        "required": [
+          "date"
+        ],
+        "title": "EarningsOverrideRequest",
+        "type": "object"
+      },
+      "EarningsOverridesResponse": {
+        "description": "Every saved override. Returned by all three endpoints, so no follow-up read is needed.",
+        "properties": {
+          "overrides": {
+            "items": {
+              "$ref": "#/components/schemas/EarningsOverride"
+            },
+            "title": "Overrides",
+            "type": "array"
+          }
+        },
+        "title": "EarningsOverridesResponse",
+        "type": "object"
+      },
       "EntryComplianceListResponse": {
         "description": "Response shape for ``GET /api/okrs/entry-compliance`` (rolling 30d).",
         "properties": {
@@ -10369,6 +10422,139 @@
           }
         ],
         "summary": "Refresh Stale Cache",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/settings/earnings-overrides": {
+      "get": {
+        "description": "List the earnings dates set by hand, including any that have passed.",
+        "operationId": "get_earnings_overrides_api_settings_earnings_overrides_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EarningsOverridesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Earnings Overrides",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/settings/earnings-overrides/{ticker}": {
+      "delete": {
+        "description": "Remove a ticker's override. Removing one that does not exist does nothing.",
+        "operationId": "delete_earnings_override_api_settings_earnings_overrides__ticker__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ticker",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z][A-Za-z0-9.-]{0,9}$",
+              "title": "Ticker",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EarningsOverridesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Delete Earnings Override",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Set the next earnings date for a ticker, replacing any earlier one.\n\nOption scans over MCP use it ahead of Alpha Vantage's date until it has passed.",
+        "operationId": "put_earnings_override_api_settings_earnings_overrides__ticker__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ticker",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z][A-Za-z0-9.-]{0,9}$",
+              "title": "Ticker",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EarningsOverrideRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EarningsOverridesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Put Earnings Override",
         "tags": [
           "settings"
         ]
