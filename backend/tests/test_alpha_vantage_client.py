@@ -2,7 +2,9 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock
 
 import pytest
+import requests
 
+from app.routers.health import _check_alpha_vantage
 from app.services.alpha_vantage_client import (
     get_cached_next_earnings_date,
     get_next_earnings_date,
@@ -378,6 +380,110 @@ def test_lookup_says_why_there_is_no_date(mock_get, mock_key):
     mock_get.return_value = _mock_resp(_make_csv_response([]))
     assert lookup_next_earnings_date("NONE").status == "none_scheduled"
     mock_get.side_effect = TimeoutError
-    assert lookup_next_earnings_date("DOWN").status == "unavailable"
+    assert lookup_next_earnings_date("DOWN").status == "lookup_failed"
     mock_key.return_value = ""
     assert lookup_next_earnings_date("NOKEY").status == "no_api_key"
+
+
+# --- EARNINGS_CALENDAR refusals (always labelled application/x-download) ---
+
+_CALENDAR_HEADER = "symbol,name,reportDate,fiscalDateEnding,estimate,currency,timeOfTheDay"
+_REFUSED = "Alpha Vantage refused the request (rate limit or key)"
+
+
+def _download(body: str) -> MagicMock:
+    resp = _mock_resp(body)
+    resp.headers = {"content-type": "application/x-download"}
+    return resp
+
+
+@pytest.fixture
+def av_get():
+    with (
+        patch(
+            "app.services.alpha_vantage_client.get_alpha_vantage_api_key", return_value="test_key"
+        ),
+        patch("app.services.alpha_vantage_client.requests.get") as get,
+    ):
+        yield get
+
+
+def _future(days: int = 10) -> str:
+    return (datetime.now(timezone.utc).date() + timedelta(days=days)).isoformat()
+
+
+@pytest.mark.unit
+def test_calendar_with_a_date_is_found(av_get):
+    row = f"AAL,AMERICAN AIRLINES GROUP INCORPORATED,{_future()},2026-12-31,-0.76,USD,"
+    av_get.return_value = _download(f"{_CALENDAR_HEADER}\n{row}\n")
+    lookup = lookup_next_earnings_date("AAL")
+    assert (lookup.status, lookup.date, lookup.detail) == ("found", _future(), None)
+
+
+@pytest.mark.unit
+def test_share_class_separator_does_not_look_like_another_symbol(av_get):
+    av_get.return_value = _download(f"symbol,reportDate\nBRK-B,{_future()}\n")
+    assert lookup_next_earnings_date("BRK.B").status == "found"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "body, detail",
+    [
+        (f"{_CALENDAR_HEADER}\nI,n,f,o,r,m,a\n", _REFUSED),
+        (f"{_CALENDAR_HEADER}\nN,o,t,e\n", _REFUSED),
+        (f"{_CALENDAR_HEADER}\nAAL,American,soon,2026-12-31,,USD,\n", "malformed response"),
+        (f"{_CALENDAR_HEADER}\nAAPL,Apple,2099-01-26,2098-12-31,,USD,\n", "malformed response"),
+        ("<html>busy</html>", "malformed response"),
+        ("", "malformed response"),
+        ('{"Information": "Your key SECRET hit the limit"}', _REFUSED),
+        ('{"Note": "slow down"}', _REFUSED),
+    ],
+)
+def test_refused_calendar_is_a_failure_and_is_not_cached(av_get, caplog, body, detail):
+    av_get.return_value = _download(body)
+    with patch("app.services.alpha_vantage_client._write_db_cache") as write:
+        lookup = lookup_next_earnings_date("AAL")
+        assert (lookup.status, lookup.date, lookup.detail) == ("lookup_failed", None, detail)
+        lookup_next_earnings_date("AAL")
+    assert av_get.call_count == 2
+    write.assert_not_called()
+    assert "SECRET" not in caplog.text
+
+
+@pytest.mark.unit
+def test_network_error_is_a_failure_and_names_the_error(av_get):
+    av_get.side_effect = requests.ConnectionError("https://host/?apikey=SECRET")
+    lookup = lookup_next_earnings_date("AAL")
+    assert (lookup.status, lookup.detail) == ("lookup_failed", "network error ConnectionError")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "cached, age_hours, calls",
+    [(None, 5, 0), (None, 7, 1), (_future(), 23, 0), (_future(), 25, 1), ("2020-01-01", 1, 1)],
+    ids=["none_fresh", "none_expired", "date_fresh", "date_expired", "date_has_passed"],
+)
+def test_none_scheduled_is_cached_for_less_time_than_a_date(av_get, cached, age_hours, calls):
+    av_get.return_value = _download(_CALENDAR_HEADER)
+    fetched_at = datetime.now(timezone.utc) - timedelta(hours=age_hours)
+    with patch(
+        "app.services.alpha_vantage_client._read_db_cache", return_value=(cached, fetched_at)
+    ):
+        assert lookup_next_earnings_date("AAL").date == (None if calls else cached)
+    assert av_get.call_count == calls
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (f"{_CALENDAR_HEADER}\nI,n,f,o,r,m,a\n", {"available": False, "error": _REFUSED}),
+        ('{"Information": "Your key SECRET"}', {"available": False, "error": _REFUSED}),
+        (_CALENDAR_HEADER, {"available": True, "error": None}),
+        (f"{_CALENDAR_HEADER}\nAAPL,Apple,2099-01-26,,,USD,", {"available": True, "error": None}),
+    ],
+)
+def test_health_probe_reads_the_calendar_the_same_way(av_get, body, expected):
+    av_get.return_value = _download(body)
+    assert _check_alpha_vantage() == expected

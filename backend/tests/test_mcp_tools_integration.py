@@ -586,11 +586,33 @@ def test_scan_fetches_a_missing_earnings_date_without_saving_it(mcp, monkeypatch
 
 
 @pytest.mark.integration
+def test_scan_ignores_an_empty_answer_saved_under_the_old_cache_key(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        db.add(AppSetting(key="av_earnings:F", value=f"{h.iso()}|"))
+        db.commit()
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
+    response = Mock(text=f"symbol,reportDate\nF,{h.day(25)}", headers={})
+    monkeypatch.setattr(alpha_vantage_client.requests, "get", Mock(return_value=response))
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["next_earnings_date"] == h.day(25)
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "key,fetch,reason",
     [
         ("", {}, "no_api_key"),
-        ("key", {"side_effect": httpx.ConnectError("down")}, "earnings_unavailable"),
+        ("key", {"side_effect": httpx.ConnectError("down")}, "lookup_failed: network error ConnectError"),
+        (
+            "key",
+            {
+                "return_value": Mock(
+                    text="symbol,name,reportDate\nI,n,f", headers={"content-type": "application/x-download"}
+                )
+            },
+            "lookup_failed: Alpha Vantage refused the request",
+        ),
         (
             "key",
             {"return_value": Mock(text="symbol,reportDate", headers={"content-type": "text/csv"})},
