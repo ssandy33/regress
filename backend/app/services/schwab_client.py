@@ -39,6 +39,18 @@ class SchwabClientError(Exception):
         self.status_code = status_code
 
 
+class EmptyOptionChainError(SchwabClientError):
+    """Schwab answered, but listed no contracts for the dates that were asked for.
+
+    ``failed`` is True when Schwab also marked the response FAILED, which can be a
+    temporary problem. Otherwise it is a definite answer and is not retried.
+    """
+
+    def __init__(self, message: str, *, failed: bool) -> None:
+        super().__init__(message)
+        self.failed = failed
+
+
 def _should_retry_schwab(exc: BaseException) -> bool:
     """Retry on 5xx + network errors; never retry 4xx client errors.
 
@@ -46,6 +58,8 @@ def _should_retry_schwab(exc: BaseException) -> bool:
     is retried. A 4xx is never retried — the request itself is wrong, so backoff is
     pointless and just delays the failure.
     """
+    if isinstance(exc, EmptyOptionChainError) and not exc.failed:
+        return False
     return isinstance(exc, SchwabClientError) and (
         exc.status_code is None or exc.status_code >= 500
     )
@@ -172,8 +186,11 @@ class SchwabClient:
             raise SchwabClientError(SCHWAB_TRANSPORT_ERROR_MSG) from e
 
         data = resp.json()
-        if data.get("status") == "FAILED" or not (data.get("callExpDateMap") or data.get("putExpDateMap")):
-            raise SchwabClientError(f"No option chain data returned for '{ticker}'")
+        failed = data.get("status") == "FAILED"
+        if failed or not (data.get("callExpDateMap") or data.get("putExpDateMap")):
+            raise EmptyOptionChainError(
+                f"No option chain data returned for '{ticker}'", failed=failed
+            )
 
         return data
 

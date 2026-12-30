@@ -1,7 +1,7 @@
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
-from typing import Callable, Optional
+from datetime import date, datetime, timezone, timedelta
+from typing import Callable, Iterable, Optional
 
 from app.models.schemas import (
     MarketContext,
@@ -10,7 +10,7 @@ from app.models.schemas import (
     RuleCompliance,
     StrikeRecommendation,
 )
-from app.services.schwab_client import SchwabClient, SchwabClientError
+from app.services.schwab_client import EmptyOptionChainError, SchwabClient, SchwabClientError
 from app.services.schwab_auth import SchwabAuthError
 from app.services.alpha_vantage_client import get_next_earnings_date
 from app.services.entry_compliance import to_monthly_return_pct
@@ -95,6 +95,51 @@ class OptionScannerError(Exception):
     pass
 
 
+# How far out to look for the expirations nearest to an empty date window.
+NEAREST_EXPIRATION_MAX_DTE = 400
+
+
+@dataclass(frozen=True)
+class NearbyExpiration:
+    expiration: str
+    days_to_expiration: int
+
+
+class NoExpirationsInWindowError(OptionScannerError):
+    """The ticker has options, but none expire inside the requested window."""
+
+    def __init__(
+        self, ticker: str, min_dte: int, max_dte: int, nearest: list[NearbyExpiration]
+    ) -> None:
+        listed = ", ".join(f"{e.expiration} ({e.days_to_expiration} DTE)" for e in nearest)
+        self.explanation = (
+            f"no expirations between {min_dte} and {max_dte} days out. Nearest: {listed}."
+        )
+        super().__init__(f"'{ticker}' has {self.explanation}")
+        self.ticker = ticker
+        self.nearest = nearest
+
+
+def _days_out(exp_key: str, today: date) -> int:
+    """Days from ``today`` to one of Schwab's ``YYYY-MM-DD:DTE`` keys."""
+    return (datetime.strptime(exp_key.split(":")[0], "%Y-%m-%d").date() - today).days
+
+
+def nearest_expirations(
+    exp_keys: Iterable[str], min_dte: int, max_dte: int, today: date
+) -> list[NearbyExpiration]:
+    """The closest expiration below the window and above it.
+
+    With none below, the closest two above. Empty when the window itself has one.
+    """
+    days = sorted({_days_out(key, today) for key in exp_keys})
+    if any(min_dte <= dte <= max_dte for dte in days):
+        return []
+    below = [dte for dte in days if 0 <= dte < min_dte][-1:]
+    above = [dte for dte in days if dte > max_dte][: 1 if below else 2]
+    return [NearbyExpiration((today + timedelta(days=dte)).isoformat(), dte) for dte in below + above]
+
+
 class OptionScanner:
     """Scans option chains for wheel strategy opportunities (CC and CSP).
 
@@ -119,6 +164,11 @@ class OptionScanner:
         ``None`` here — a direct caller that skipped the router — is filled
         defensively from the catalog defaults so ``scan`` never crashes on an
         unresolved rule.
+
+        Raises :class:`NoExpirationsInWindowError` when the ticker has options but
+        Schwab returns none for the requested dates. If a chain does come back
+        without one in the window, the result has no strikes and its
+        ``nearest_expirations`` lists the closest ones.
         """
         self._validate_request(request)
         self._resolve_rule_defaults(request)
@@ -142,6 +192,15 @@ class OptionScanner:
             raise OptionScannerError(
                 "Options scanning is unavailable. Please contact your administrator "
                 "to configure the Schwab API connection."
+            ) from e
+        except EmptyOptionChainError as e:
+            nearest = self._find_nearest_expirations(client, request, contract_type, today)
+            if nearest:
+                raise NoExpirationsInWindowError(
+                    request.ticker, request.min_dte, request.max_dte, nearest
+                ) from e
+            raise OptionScannerError(
+                f"Failed to fetch option chain for '{request.ticker}'. Please try again later."
             ) from e
         except SchwabClientError as e:
             logger.error("Schwab client error scanning '%s': %s", request.ticker, e)
@@ -197,7 +256,12 @@ class OptionScanner:
                 "market_context": market_context,
                 "watchlist_filtered": True,
                 "empty_reason": None,
+                "nearest_expirations": self._find_nearest_expirations(
+                    client, request, contract_type, today
+                ),
             }
+
+        nearest = nearest_expirations(exp_date_map, request.min_dte, request.max_dte, today)
 
         candidates = []
         rejected = []
@@ -376,6 +440,7 @@ class OptionScanner:
             "market_context": market_context,
             "watchlist_filtered": True,
             "empty_reason": None,
+            "nearest_expirations": nearest,
         }
 
     def empty_response(self, req: OptionScanRequest, reason: str) -> dict:
@@ -459,6 +524,28 @@ class OptionScanner:
             raise ValueError("capital_available is required for cash_secured_put strategy")
 
     # ---- Data fetching ----
+
+    def _find_nearest_expirations(
+        self, client: SchwabClient, request: OptionScanRequest, contract_type: str, today: date
+    ) -> list[NearbyExpiration]:
+        """Look past the window for the nearest expirations. Empty if there are none."""
+        try:
+            chain = client.get_option_chain(
+                request.ticker,
+                contract_type=contract_type,
+                from_date=today.isoformat(),
+                to_date=(today + timedelta(days=NEAREST_EXPIRATION_MAX_DTE)).isoformat(),
+                strike_count=1,
+            )
+        except EmptyOptionChainError:
+            return []
+        except (SchwabClientError, SchwabAuthError) as e:
+            logger.error("Schwab error scanning '%s': %s", request.ticker, type(e).__name__)
+            raise OptionScannerError(
+                f"Failed to fetch option chain for '{request.ticker}'. Please try again later."
+            ) from e
+        exp_date_map = chain.get(f"{contract_type.lower()}ExpDateMap") or {}
+        return nearest_expirations(exp_date_map, request.min_dte, request.max_dte, today)
 
     def _get_current_price_fallback(
         self, client: SchwabClient, symbol: str
