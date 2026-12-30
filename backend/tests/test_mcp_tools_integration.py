@@ -657,7 +657,7 @@ def test_iv_rank_is_reported_as_not_applied(mcp):
 def test_scan_fetches_a_missing_earnings_date_without_saving_it(mcp, monkeypatch):
     h.seed(mcp.sessions)
     monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
-    csv = f"symbol,reportDate\nF,{h.day(25)}"
+    csv = h.calendar_csv({"F": h.day(25)})
     response = Mock(status_code=200, text=csv, headers={"content-type": "text/csv"})
     fetch = Mock(return_value=response)
     monkeypatch.setattr(alpha_vantage_client.requests, "get", fetch)
@@ -668,7 +668,7 @@ def test_scan_fetches_a_missing_earnings_date_without_saving_it(mcp, monkeypatch
     fetch.assert_called_once()
     with mcp.sessions() as db:
         saved = [key for (key,) in db.query(AppSetting.key)]
-    assert not [key for key in saved if key.startswith(alpha_vantage_client._DB_KEY_PREFIX)]
+    assert not [key for key in saved if key.startswith("av_")]
 
 
 @pytest.mark.integration
@@ -678,7 +678,7 @@ def test_scan_ignores_an_empty_answer_saved_under_the_old_cache_key(mcp, monkeyp
         db.add(AppSetting(key="av_earnings:F", value=f"{h.iso()}|"))
         db.commit()
     monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
-    response = Mock(text=f"symbol,reportDate\nF,{h.day(25)}", headers={})
+    response = Mock(text=h.calendar_csv({"F": h.day(25)}), headers={})
     monkeypatch.setattr(alpha_vantage_client.requests, "get", Mock(return_value=response))
     (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
     assert ford["next_earnings_date"] == h.day(25)
@@ -701,7 +701,7 @@ def test_scan_ignores_an_empty_answer_saved_under_the_old_cache_key(mcp, monkeyp
         ),
         (
             "key",
-            {"return_value": Mock(text="symbol,reportDate", headers={"content-type": "text/csv"})},
+            {"return_value": Mock(text=h.calendar_csv({}), headers={"content-type": "text/csv"})},
             "none_scheduled",
         ),
     ],
@@ -757,7 +757,7 @@ def test_scan_estimates_earnings_when_the_calendar_is_down(mcp, monkeypatch):
 @pytest.mark.integration
 def test_scan_confirmed_and_overridden_earnings_dates(mcp, overrides, monkeypatch):
     h.seed(mcp.sessions)
-    _fake_alpha_vantage(monkeypatch, f"symbol,reportDate\nF,{h.day(60)}")
+    _fake_alpha_vantage(monkeypatch, h.calendar_csv({"F": h.day(60)}))
 
     def scan():
         (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
