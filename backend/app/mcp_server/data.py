@@ -56,7 +56,7 @@ from app.models.schemas import (
 )
 from app.routers.options import _resolve_scan_rules
 from app.services import journal, realized_pnl_schwab
-from app.services.alpha_vantage_client import lookup_next_earnings_date
+from app.services.alpha_vantage_client import EarningsLookup, lookup_next_earnings_date
 from app.services.dashboard import (
     QuoteView,
     _fetch_option_chains_parallel,
@@ -629,11 +629,12 @@ _NO_EARNINGS_DATE = {
         "no_api_key: no Alpha Vantage key is set in Regress, so strikes near earnings were "
         "not filtered out."
     ),
-    "unavailable": (
-        "earnings_unavailable: Alpha Vantage did not return a date, possibly because its daily "
-        "limit was reached. Strikes near earnings were not filtered out."
-    ),
+    "lookup_failed": "lookup_failed: {detail}. Strikes near earnings were not filtered out.",
 }
+
+
+def _no_earnings_date(earnings: EarningsLookup) -> str:
+    return _NO_EARNINGS_DATE[earnings.status].format(detail=earnings.detail)
 
 
 @dataclass(frozen=True)
@@ -740,7 +741,7 @@ def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
     )
     reasons = price["null_reasons"]
     if earnings.date is None:
-        reasons["next_earnings_date"] = _NO_EARNINGS_DATE[earnings.status]
+        reasons["next_earnings_date"] = _no_earnings_date(earnings)
     if request.cost_basis is None:
         reasons["cost_basis_per_share"] = "not_applicable: only used for covered calls."
     return ScanTickerResult(

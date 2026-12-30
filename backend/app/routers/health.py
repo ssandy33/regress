@@ -145,7 +145,11 @@ def _build_logging_stats() -> dict:
 def _check_alpha_vantage() -> dict:
     """Check Alpha Vantage API availability."""
     try:
-        from app.services.alpha_vantage_client import get_alpha_vantage_api_key
+        from app.services.alpha_vantage_client import (
+            CalendarResponseError,
+            get_alpha_vantage_api_key,
+            parse_earnings_calendar,
+        )
         api_key = get_alpha_vantage_api_key()
         if not api_key:
             return {"available": False, "error": "API key not configured"}
@@ -156,14 +160,12 @@ def _check_alpha_vantage() -> dict:
         )
         if resp.status_code != 200:
             return {"available": False, "error": f"HTTP {resp.status_code}"}
-        # Alpha Vantage returns HTTP 200 with JSON error body on failures
+        # A refusal is also HTTP 200, so the body has to be read. Only the parser's own
+        # wording is returned: Alpha Vantage's message can quote the API key back.
         try:
-            body = resp.json()
-            error_msg = body.get("Error Message") or body.get("Note") or body.get("Information")
-            if error_msg:
-                return {"available": False, "error": error_msg}
-        except ValueError:
-            pass  # Not JSON — likely valid CSV response
+            parse_earnings_calendar(resp, "AAPL")
+        except CalendarResponseError as e:
+            return {"available": False, "error": e.detail}
         return {"available": True, "error": None}
     except Exception as e:
         logger.debug("Alpha Vantage health check failed: %s", e)
