@@ -180,7 +180,8 @@ def test_schwab_client_offers_only_reads_the_tools_need():
     assert public == {
         "get_quote",
         "get_option_chain",
-        "get_cash_balances",
+        "get_account_snapshots",
+        "get_short_options",
         "get_account_hashes",
         "get_transactions",
         "get_holdings",

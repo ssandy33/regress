@@ -1,3 +1,8 @@
+import os
+
+# Before the app is imported: no test may start the background Schwab sync by accident.
+os.environ["JOURNAL_SYNC_ENABLED"] = "false"
+
 import numpy as np
 import pandas as pd
 import pytest

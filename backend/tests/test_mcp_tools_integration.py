@@ -14,6 +14,7 @@ from app.mcp_server import data
 from app.models.database import AppSetting, Position, Trade, WatchlistTicker
 from app.services import alpha_vantage_client, schwab_account_value, schwab_auth, schwab_client
 from app.services.dashboard import QuoteView, _build_position_rows
+from app.services.journal_sync import run_sync
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
 from app.services.schwab_client import SchwabClient, SchwabClientError
 
@@ -52,7 +53,7 @@ def mcp(tmp_path, monkeypatch):
     monkeypatch.setattr(SchwabClient, "get_accounts", h.fake_accounts)
     monkeypatch.setattr(SchwabClient, "get_account_numbers", h.fake_account_numbers)
     monkeypatch.setattr(SchwabClient, "get_transactions", h.fake_transactions)
-    monkeypatch.setattr(SchwabClient, "get_account_positions", h.fake_positions)
+    monkeypatch.setattr(SchwabClient, "get_account_positions", h.seeded_positions)
     with h.mcp_app(tmp_path, monkeypatch) as (client, sessions):
         # ``set_rules`` requires ``rules:write`` and the watchlist add/remove
         # tools require ``watchlist:write`` — the shared tool fixture therefore
@@ -235,7 +236,11 @@ def test_open_option_chain_failure_and_expiry(mcp, monkeypatch):
 
     monkeypatch.setattr(SchwabClient, "get_option_chain", fail)
     options = mcp("get_open_options")["structuredContent"]["options"]
-    reasons = {o["ticker"]: o["null_reasons"]["current_price"].split(":")[0] for o in options}
+    reasons = {
+        o["ticker"]: o["null_reasons"]["current_price"].split(":")[0]
+        for o in options
+        if o["source"] == "journal"
+    }
     assert reasons == {"AAPL": "expired", "F": "chain_unavailable"}
 
 
@@ -248,7 +253,8 @@ def test_cash_values(mcp):
     assert cash["total_free_cash"] == 7600.0
     (account,) = cash["accounts"]
     assert (account["account"], account["cash_balance"]) == ("Account 1", 10000.0)
-    assert account["cash_securing_puts"] is None
+    assert (account["cash_securing_puts"], account["free_cash"]) == (2400.0, 7600.0)
+    assert cash["cash_securing_puts_source"] == "schwab_positions"
 
 
 @pytest.mark.integration
@@ -1666,3 +1672,143 @@ def test_schwab_connection_block_signals_not_connected(mcp):
     assert (
         body["schwab_connection"]["null_reasons"]["expires_at"].startswith("not_connected")
     )
+
+
+# --- Schwab positions against the journal ---
+
+
+def _schwab_shows(monkeypatch, by_account: dict[str, list[dict] | Exception]):
+    """Link the given accounts, each holding these raw positions."""
+    numbers = [{"accountNumber": f"N{n}", "hashValue": n} for n in by_account]
+    accounts = [
+        {
+            "securitiesAccount": {
+                "accountNumber": f"N{n}", "type": "CASH",
+                "currentBalances": {"cashBalance": 5000.0},
+            }
+        }
+        for n in by_account
+    ]
+
+    def positions(_self, account_hash):
+        held = by_account[account_hash]
+        if isinstance(held, Exception):
+            raise held
+        return held
+
+    monkeypatch.setattr(SchwabClient, "get_account_numbers", lambda _self: numbers)
+    # Another order than the numbers: they are matched, not zipped.
+    monkeypatch.setattr(SchwabClient, "get_accounts", lambda _self: accounts[::-1])
+    monkeypatch.setattr(SchwabClient, "get_account_positions", positions)
+
+
+def _out_of_sync(body) -> list[str]:
+    return [note for note in body["notes"] if note.startswith("journal_out_of_sync")]
+
+
+@pytest.mark.integration
+def test_options_only_schwab_has_are_listed(mcp, monkeypatch):
+    """The Dec 30 bug: two fills the journal had not imported."""
+    h.seed(mcp.sessions)
+    _schwab_shows(
+        monkeypatch,
+        {
+            "A": [
+                h.short_option("F", "PUT", 12.0, h.day(30), 3, 0.4),
+                h.short_option("AAPL", "CALL", 170.0, h.day(30), 1, 2.0),
+            ],
+            "B": [h.short_option("VALE", "PUT", 9.0, h.day(30), 1, 0.18)],
+        },
+    )
+    body = mcp("get_open_options")["structuredContent"]
+    assert _nulls_without_reason(body) == []
+    rows = {
+        (o["ticker"], o["source"]): (o["contracts"], o["at_schwab"], o["premium_received_total"])
+        for o in body["options"]
+    }
+    assert rows == {
+        ("AAPL", "journal"): (1, True, 200.0),
+        ("F", "journal"): (2, True, 100.0),
+        ("F", "schwab_position"): (1, True, 40.0),
+        ("VALE", "schwab_position"): (1, True, 18.0),
+    }
+    vale = next(o for o in body["options"] if o["ticker"] == "VALE")
+    assert vale["null_reasons"]["opened_at"].startswith("not_in_journal")
+    (note,) = _out_of_sync(body)
+    assert "Schwab shows 2 short option(s)" in note
+    assert "Last journal sync: never." in note
+
+
+@pytest.mark.integration
+def test_journal_options_schwab_no_longer_shows_are_flagged(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    _schwab_shows(monkeypatch, {"A": [h.short_option("AAPL", "CALL", 170.0, h.day(30), 1, 2.0)]})
+    body = mcp("get_open_options")["structuredContent"]
+    assert {o["ticker"]: o["at_schwab"] for o in body["options"]} == {"AAPL": True, "F": False}
+    assert "Schwab does not" in _out_of_sync(body)[0]
+
+
+@pytest.mark.integration
+def test_open_options_fall_back_to_the_journal(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    _schwab_shows(monkeypatch, {"A": SchwabClientError("boom")})
+    body = mcp("get_open_options")["structuredContent"]
+    assert _nulls_without_reason(body) == []
+    assert [o["at_schwab"] for o in body["options"]] == [None, None]
+    assert any(note.startswith("journal_only") for note in body["notes"])
+
+
+@pytest.mark.integration
+def test_cash_securing_puts_come_from_schwab_by_account(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    _schwab_shows(
+        monkeypatch,
+        {
+            "A": [
+                h.short_option("VALE", "PUT", 9.0, h.day(30), 2, 0.18),
+                h.short_option("F", "CALL", 14.0, h.day(30), 1, 0.17),
+                h.short_option("F", "PUT", 11.0, h.day(-2), 1, 0.1),
+            ],
+            "B": [],
+        },
+    )
+    cash = mcp("get_cash")["structuredContent"]
+    assert _nulls_without_reason(cash) == []
+    accounts = [(a["cash_securing_puts"], a["free_cash"]) for a in cash["accounts"]]
+    assert accounts == [(0.0, 5000.0), (1800.0, 3200.0)]
+    assert (cash["total_cash_securing_puts"], cash["total_free_cash"]) == (1800.0, 8200.0)
+    assert any("Left out 1 expired put(s) still open at Schwab" in n for n in cash["notes"])
+    assert _out_of_sync(cash)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_cash_securing_puts_fall_back_to_the_journal(mcp, monkeypatch, unreadable):
+    h.seed(mcp.sessions)
+    broken = h.short_option("X", "PUT", 1.0, h.day(30), 1, 0.1)
+    broken["instrument"] = {"assetType": "OPTION", "symbol": "???"}
+    _schwab_shows(
+        monkeypatch, {"A": [], "B": [broken] if unreadable else SchwabClientError("boom")}
+    )
+    cash = mcp("get_cash")["structuredContent"]
+    assert _nulls_without_reason(cash) == []
+    assert cash["cash_securing_puts_source"] == "journal"
+    assert (cash["total_cash_securing_puts"], cash["total_free_cash"]) == (2400.0, 7600.0)
+    assert [a["cash_securing_puts"] for a in cash["accounts"]] == [None, 0.0]
+    assert any(note.startswith("journal_only") for note in cash["notes"])
+
+
+@pytest.mark.integration
+def test_connection_status_shows_the_journal_sync(mcp, monkeypatch):
+    never = mcp("get_connection_status")["structuredContent"]["journal_sync"]
+    assert never["null_reasons"]["last_success_at"].startswith("never_run")
+    h.seed(mcp.sessions)
+    # The importer asks for the default transaction types.
+    monkeypatch.setattr(SchwabClient, "get_transactions", lambda *_args: [])
+    with mcp.sessions() as db:
+        assert run_sync(db)["status"] == "success"
+    body = mcp("get_connection_status")["structuredContent"]
+    assert _nulls_without_reason(body) == []
+    synced = body["journal_sync"]
+    assert synced["last_success_at"]
+    assert synced["null_reasons"]["last_error"].startswith("no_error")

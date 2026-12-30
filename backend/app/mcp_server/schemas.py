@@ -104,12 +104,32 @@ class PositionsResponse(ToolResponse):
 
 
 class OpenOptionItem(WithPriceStatus):
+    source: Literal["journal", "schwab_position"] = Field(
+        default="journal",
+        description=(
+            "journal: recorded in Regress. schwab_position: Schwab shows this short option but "
+            "the journal does not have it yet; it is just as real."
+        ),
+    )
+    at_schwab: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether Schwab shows these contracts short right now. False on a journal row "
+            "means the journal is out of date: the option is probably closed."
+        ),
+    )
+    opened_at: Optional[str] = Field(
+        default=None, description="When it was sold, from the journal."
+    )
     ticker: str
     put_or_call: Literal["put", "call"]
     strike: float
     expiration: str
     contracts: int
-    premium_received_per_share: Optional[float] = None
+    premium_received_per_share: Optional[float] = Field(
+        default=None,
+        description="On a schwab_position row, Schwab's average price for the position.",
+    )
     premium_received_total: Optional[float] = Field(
         default=None, description="Dollars, before fees."
     )
@@ -132,11 +152,22 @@ class CashAccountItem(WithReasons):
     cash_balance: Optional[float] = Field(
         default=None, description="Cash and money market, including cash securing puts."
     )
-    cash_securing_puts: Optional[float] = None
-    free_cash: Optional[float] = None
+    cash_securing_puts: Optional[float] = Field(
+        default=None, description="Strike x 100 x contracts over this account's short puts."
+    )
+    free_cash: Optional[float] = Field(
+        default=None, description="Cash balance less cash securing puts."
+    )
 
 
 class CashResponse(ToolResponse):
+    cash_securing_puts_source: Literal["schwab_positions", "journal"] = Field(
+        default="journal",
+        description=(
+            "Where the short puts come from. journal is the fallback when Schwab's positions "
+            "cannot be read: it can miss a new put, which overstates free cash."
+        ),
+    )
     balances_as_of: Optional[str] = None
     accounts: list[CashAccountItem]
     total_cash_balance: Optional[float] = None
@@ -337,8 +368,36 @@ class SchwabConnection(WithReasons):
     )
 
 
+class JournalSync(WithReasons):
+    """The background job that copies new Schwab option trades into the journal."""
+
+    enabled: bool = Field(description="False when the background job is turned off.")
+    last_run_at: Optional[str] = Field(default=None, description="UTC, ISO 8601.")
+    last_success_at: Optional[str] = Field(default=None, description="UTC, ISO 8601.")
+    last_error: Optional[str] = Field(
+        default=None, description="Why the last run failed. Null when it worked."
+    )
+    cursor_date: Optional[str] = Field(
+        default=None, description="Schwab trades are read up to and including this day."
+    )
+    last_imported: Optional[int] = Field(
+        default=None, description="Trades the last successful run added."
+    )
+    last_duplicates: Optional[int] = Field(
+        default=None, description="Trades the last successful run found already journaled."
+    )
+    last_skip_reasons: dict[str, int] = Field(
+        default_factory=dict,
+        description=(
+            "Schwab records the last successful run left out, by reason. The sync copies "
+            "short options only; stock counts share trades it did not copy."
+        ),
+    )
+
+
 class ConnectionStatusResponse(ToolResponse):
     connections: list[SchwabConnection]
+    journal_sync: JournalSync
 
 
 class RulesResponse(ToolResponse):
