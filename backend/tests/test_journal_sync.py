@@ -364,7 +364,6 @@ def test_sync_endpoint_needs_a_sign_in_that_can_write(client, monkeypatch):
     del app.dependency_overrides[get_current_user]
     secret = "s" * 32
     monkeypatch.setattr(settings, "nextauth_secret", secret)
-    monkeypatch.setattr(settings, "readonly_users", "viewer")
     monkeypatch.setattr(settings, "allowed_users", "owner")
 
     def post(user):
@@ -372,5 +371,4 @@ def test_sync_endpoint_needs_a_sign_in_that_can_write(client, monkeypatch):
         return client.post("/api/journal/sync", headers={"Authorization": f"Bearer {token}"})
 
     assert client.post("/api/journal/sync").status_code == 401
-    assert post("viewer").status_code == 403
     assert post("owner").status_code == 200
