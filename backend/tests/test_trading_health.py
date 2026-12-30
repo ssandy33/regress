@@ -431,7 +431,7 @@ def test_alpha_vantage_error_bodies(app_client, answer, failure):
         alpha_vantage_client.get_income_statement,
         alpha_vantage_client.get_historical_earnings,
     ):
-        provider_status.clear()
+        alpha_vantage_client.clear_cache()  # also ends the backoff after a refusal
         lookup("F")
         assert provider_status.get_record(ALPHA_VANTAGE).failure == failure, lookup.__name__
 
@@ -443,7 +443,7 @@ def test_a_successful_lookup_clears_an_outage(app_client):
         alpha_vantage_client.lookup_next_earnings_date("F", save=False)
     app_client.av_get.side_effect = None
     app_client.av_get.return_value = Mock(
-        headers={"content-type": "text/csv"}, text=f"symbol,reportDate\nF,{h.day(20)}\n"
+        headers={"content-type": "text/csv"}, text=h.calendar_csv({"F": h.day(20)})
     )
     alpha_vantage_client.lookup_next_earnings_date("F", save=False)
     body = by_mcp(app_client)

@@ -10,7 +10,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from app.services.earnings_dates import EarningsDateStatus
+from app.services.earnings_dates import EarningsDateSource, EarningsDateStatus
 from app.services.quote_freshness import PriceStatus
 from app.services.rules_config import RulesConfig
 
@@ -229,16 +229,31 @@ class ScanTickerResult(WithPriceStatus):
         default=None,
         description=(
             "The date the earnings buffer was measured from. Check next_earnings_date_status: "
-            "it can be an estimate. When Alpha Vantage gave no date, null_reasons says why even "
-            "if an estimate is returned here."
+            "it can be an estimate. When Alpha Vantage's calendar gave no date, null_reasons "
+            "says why for each source that failed, even if another one supplied this date."
         ),
     )
     next_earnings_date_status: EarningsDateStatus = Field(
         default="unknown",
         description=(
-            "confirmed: listed in Alpha Vantage's earnings calendar. override: set by hand in "
-            "Regress. estimated: projected from past report dates, not announced. unknown: no "
-            "date, so no strike was filtered for earnings."
+            "confirmed: listed in Alpha Vantage's earnings calendar, or expected by Nasdaq. "
+            "override: set by hand in Regress. estimated: worked out from past report dates, by "
+            "Nasdaq or by Regress, not announced. unknown: no date, so no strike was filtered "
+            "for earnings."
+        ),
+    )
+    next_earnings_date_source: Optional[EarningsDateSource] = Field(
+        default=None,
+        description=(
+            "Which source gave next_earnings_date, best first: override, "
+            "alpha_vantage_calendar, nasdaq, projected_from_history. Null when none did."
+        ),
+    )
+    earnings_sources_tried: list[EarningsDateSource] = Field(
+        default_factory=list,
+        description=(
+            "The outside sources asked for the date, in order, including answers from a cache. "
+            "Empty when an override was used."
         ),
     )
     next_earnings_date_note: Optional[str] = Field(

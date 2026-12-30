@@ -1,12 +1,12 @@
 """The next earnings date an option scan should steer around, and how sure it is.
 
 In order of preference: a date the trader set by hand, the one in Alpha Vantage's
-earnings calendar, then an estimate projected from past report dates. The trader's
-dates live in ``app_settings``, one row per ticker, so two edits cannot overwrite
+earnings calendar, the one Nasdaq shows, then an estimate projected from past report
+dates. The trader's dates live in ``app_settings``, one row per ticker, so two edits cannot overwrite
 each other.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from statistics import median
 from typing import Literal, Optional
@@ -15,14 +15,17 @@ from sqlalchemy.orm import Session
 
 from app.models.database import AppSetting
 from app.services.alpha_vantage_client import (
-    EarningsLookup,
-    get_historical_earnings,
+    lookup_historical_earnings,
     lookup_next_earnings_date,
 )
+from app.services.nasdaq_client import lookup_earnings_date as lookup_nasdaq
 
 EARNINGS_OVERRIDE_PREFIX = "earnings_override:"
 
 EarningsDateStatus = Literal["confirmed", "estimated", "override", "unknown"]
+EarningsDateSource = Literal[
+    "override", "alpha_vantage_calendar", "nasdaq", "projected_from_history"
+]
 
 _REPORTS_PER_YEAR = 4
 # 52 weeks, not a calendar year, because companies tend to report on the same weekday.
@@ -39,8 +42,15 @@ class NextEarnings:
     status: EarningsDateStatus
     note: str
     date: Optional[str] = None
-    # What the calendar said. ``None`` when an override made asking unnecessary.
-    lookup: Optional[EarningsLookup] = None
+    source: Optional[EarningsDateSource] = None
+    # Why each source asked before ``source`` gave no date, in order.
+    misses: dict[EarningsDateSource, str] = field(default_factory=dict)
+
+    @property
+    def sources_tried(self) -> list[EarningsDateSource]:
+        """Every outside source asked. An override is not one."""
+        found = [self.source] if self.source not in (None, "override") else []
+        return [*self.misses, *found]
 
 
 def today_utc() -> date:
@@ -111,26 +121,57 @@ def estimate_next_earnings(history: list[str], today: date) -> Optional[tuple[st
 # --- Resolution ---
 
 
-def resolve_next_earnings(ticker: str, override: Optional[str]) -> NextEarnings:
-    """Pick the date to use for ``ticker``. Never writes to the database."""
+_NO_CALENDAR_DATE = {
+    "none_scheduled": "none_scheduled: Alpha Vantage lists no earnings date in the next 3 months",
+    "no_api_key": "no_api_key: no Alpha Vantage key is set in Regress",
+    "lookup_failed": "lookup_failed: {detail}",
+}
+_NASDAQ_NOTES = {
+    "confirmed": "confirmed: Nasdaq shows it as the expected report date.",
+    "estimated": "estimated: Nasdaq derived it from past report dates; not confirmed.",
+}
+
+
+def resolve_next_earnings(
+    ticker: str, override: Optional[str], *, asked_at: Optional[datetime] = None
+) -> NextEarnings:
+    """Pick the date to use for ``ticker``. Never writes to the database.
+
+    Tickers resolved with the same ``asked_at`` share one calendar request, even if it
+    fails.
+    """
     today = today_utc()
     if override and override >= today.isoformat():
-        return NextEarnings("override", "override: this date was set by hand in Regress.", override)
+        note = "override: this date was set by hand in Regress."
+        return NextEarnings("override", note, override, "override")
 
-    lookup = lookup_next_earnings_date(ticker, save=False)
-    if lookup.date:
+    misses: dict[EarningsDateSource, str] = {}
+    calendar = lookup_next_earnings_date(ticker, save=False, asked_at=asked_at)
+    if calendar.date:
+        note = "confirmed: listed in Alpha Vantage's earnings calendar."
+        return NextEarnings("confirmed", note, calendar.date, "alpha_vantage_calendar")
+    misses["alpha_vantage_calendar"] = _NO_CALENDAR_DATE[calendar.status].format(
+        detail=calendar.detail
+    )
+
+    # Asked even when the calendar worked, because it leaves some companies out.
+    nasdaq = lookup_nasdaq(ticker)
+    if nasdaq.date:
         return NextEarnings(
-            "confirmed", "confirmed: listed in Alpha Vantage's earnings calendar.", lookup.date, lookup
+            nasdaq.status, _NASDAQ_NOTES[nasdaq.status], nasdaq.date, "nasdaq", misses
         )
+    misses["nasdaq"] = nasdaq.failure
 
-    estimate = estimate_next_earnings(get_historical_earnings(ticker, save=False), today)
-    if estimate:
+    history = lookup_historical_earnings(ticker, save=False)
+    if estimate := estimate_next_earnings(history.dates, today):
         projected, how = estimate
         note = f"estimated: projected from past report dates ({how}); not confirmed."
-        return NextEarnings("estimated", note, projected, lookup)
+        return NextEarnings("estimated", note, projected, "projected_from_history", misses)
+    misses["projected_from_history"] = (
+        history.failure or "not_enough_history: too few recent reports to project from"
+    )
     return NextEarnings(
         "unknown",
-        "unknown: no calendar date and not enough report history to estimate one, so strikes "
-        "near earnings were not filtered out.",
-        lookup=lookup,
+        "unknown: no source gave a date, so strikes near earnings were not filtered out.",
+        misses=misses,
     )
