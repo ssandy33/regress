@@ -431,7 +431,7 @@ def test_alpha_vantage_error_bodies(app_client, answer, failure):
         alpha_vantage_client.get_income_statement,
         alpha_vantage_client.get_historical_earnings,
     ):
-        provider_status.clear()
+        alpha_vantage_client.clear_cache()  # also ends the backoff after a refusal
         lookup("F")
         assert provider_status.get_record(ALPHA_VANTAGE).failure == failure, lookup.__name__
 
