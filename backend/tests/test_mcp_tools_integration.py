@@ -717,10 +717,14 @@ def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, r
     assert ford["next_earnings_date_status"] == "unknown"
 
 
-def _fake_alpha_vantage(monkeypatch, calendar: str | Exception, reported=()):
-    """Answer EARNINGS_CALENDAR with ``calendar`` and EARNINGS with ``reported`` dates."""
+def _fake_sources(monkeypatch, calendar: str | Exception, reported=(), nasdaq: str | None = None):
+    """Answer Alpha Vantage's calendar and EARNINGS (``reported`` dates), and Nasdaq."""
 
-    def get(_url, params, **_kwargs):
+    def get(url, params=None, **_kwargs):
+        if "nasdaq.com" in url:
+            if nasdaq is None:
+                return Mock(status_code=403)
+            return Mock(status_code=200, json=lambda: {"data": {"reportText": nasdaq}})
         if params["function"] == "EARNINGS_CALENDAR":
             if isinstance(calendar, Exception):
                 raise calendar
@@ -729,36 +733,95 @@ def _fake_alpha_vantage(monkeypatch, calendar: str | Exception, reported=()):
         return Mock(json=lambda: {"quarterlyEarnings": rows})
 
     fetch = Mock(side_effect=get)
-    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "av-secret")
     monkeypatch.setattr(alpha_vantage_client.requests, "get", fetch)
     return fetch
 
 
+def _alpha_vantage_calls(fetch) -> list[str]:
+    params = [call.kwargs.get("params") for call in fetch.call_args_list]
+    return [each["function"] for each in params if each]
+
+
 @pytest.mark.integration
-def test_scan_estimates_earnings_when_the_calendar_is_down(mcp, monkeypatch):
+def test_scan_estimates_earnings_when_the_calendar_and_nasdaq_fail(mcp, monkeypatch):
     h.seed(mcp.sessions)
     # 364 days after the oldest report is day 32, two days after the only expiration.
     reported = [h.day(offset) for offset in (-332, -241, -150, -59)]
-    fetch = _fake_alpha_vantage(monkeypatch, TimeoutError(), reported)
+    fetch = _fake_sources(monkeypatch, TimeoutError(), reported)
     (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
     assert ford["next_earnings_date"] == h.day(32)
     assert ford["next_earnings_date_status"] == "estimated"
+    assert ford["next_earnings_date_source"] == "projected_from_history"
     assert "same quarter last year + 364 days" in ford["next_earnings_date_note"]
-    assert ford["null_reasons"]["next_earnings_date"].startswith("lookup_failed: network error TimeoutError")
+    assert ford["null_reasons"]["next_earnings_date"] == (
+        "lookup_failed: network error TimeoutError. Nasdaq: lookup_failed: HTTP 403. "
+        "The date shown is from: Alpha Vantage report history."
+    )
     assert ford["candidates"] == []
     assert ford["expirations_near_earnings"] == [h.day(30)]
 
     mcp("scan_option_chain", tickers=["F"])
-    functions = [call.kwargs["params"]["function"] for call in fetch.call_args_list]
-    assert functions.count("EARNINGS") == 1  # kept in memory
+    assert _alpha_vantage_calls(fetch).count("EARNINGS") == 1  # kept in memory
     with mcp.sessions() as db:
         assert not [key for (key,) in db.query(AppSetting.key) if key.startswith("av_")]
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("wording, status", [("estimated", "estimated"), ("expected*", "confirmed")])
+def test_scan_uses_nasdaq_when_alpha_vantage_refuses(mcp, monkeypatch, caplog, wording, status):
+    h.seed(mcp.sessions)
+    day = datetime.fromisoformat(h.day(34))
+    refusal = '{"Information": "Your API key av-secret: the rate limit is 25 requests per day"}'
+    fetch = _fake_sources(
+        monkeypatch, refusal, nasdaq=f"Ford is {wording} to report earnings on  {day:%m/%d/%Y}."
+    )
+    for _ in range(2):
+        response = mcp("scan_option_chain", tickers=["F"])
+    (ford,) = response["structuredContent"]["results"]
+    assert _nulls_without_reason(ford) == []
+    assert (
+        ford["next_earnings_date"],
+        ford["next_earnings_date_status"],
+        ford["next_earnings_date_source"],
+        ford["earnings_sources_tried"],
+    ) == (h.day(34), status, "nasdaq", ["alpha_vantage_calendar", "nasdaq"])
+    # Day 30 is within 7 days of the report, whatever the source of the date.
+    assert (ford["candidates"], ford["expirations_near_earnings"]) == ([], [h.day(30)])
+    assert ford["null_reasons"]["next_earnings_date"] == (
+        "lookup_failed: Alpha Vantage refused the request (rate_limited). "
+        "The date shown is from: Nasdaq."
+    )
+    assert _alpha_vantage_calls(fetch) == ["EARNINGS_CALENDAR"]  # the second scan backed off
+    assert "av-secret" not in str(response) + caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("works", [True, False])
+def test_scanning_seven_tickers_asks_for_the_calendar_once(mcp, monkeypatch, caplog, works):
+    h.seed(mcp.sessions)
+    tickers = ["F", "AAL", "VALE", "HBAN", "T", "SOFI", "NOK"]
+    with mcp.sessions() as db:
+        db.add_all(WatchlistTicker(ticker=t, added_at=h.iso()) for t in tickers[1:])
+        db.commit()
+    calendar = h.calendar_csv({ticker: h.day(60) for ticker in tickers})
+    fetch = _fake_sources(monkeypatch, calendar if works else "symbol,reportDate\nI,n")
+    with caplog.at_level("DEBUG", logger="app.mcp_server.data"):
+        results = mcp("scan_option_chain", tickers=tickers)["structuredContent"]["results"]
+    assert {r["status"] for r in results} == {"scanned"}
+    assert {r["next_earnings_date"] for r in results} == {h.day(60) if works else None}
+    assert _alpha_vantage_calls(fetch) == ["EARNINGS_CALENDAR"]
+    assert "Alpha Vantage HTTP calls in this scan: 1" in caplog.text
+    if works:
+        fetch.assert_called_once()
+    else:
+        assert all(_nulls_without_reason(r) == [] for r in results)
+
+
+@pytest.mark.integration
 def test_scan_confirmed_and_overridden_earnings_dates(mcp, overrides, monkeypatch):
     h.seed(mcp.sessions)
-    _fake_alpha_vantage(monkeypatch, h.calendar_csv({"F": h.day(60)}))
+    _fake_sources(monkeypatch, h.calendar_csv({"F": h.day(60)}))
 
     def scan():
         (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]

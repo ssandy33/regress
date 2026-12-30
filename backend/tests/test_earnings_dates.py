@@ -7,8 +7,9 @@ import pytest
 
 from app.models.schemas import OptionScanRequest
 from app.services import earnings_dates, options_scanner
-from app.services.alpha_vantage_client import EarningsLookup
+from app.services.alpha_vantage_client import EarningsHistory, EarningsLookup
 from app.services.earnings_dates import estimate_next_earnings, resolve_next_earnings
+from app.services.nasdaq_client import NasdaqEarnings
 from app.services.options_scanner import OptionScanner
 
 TODAY = date(2026, 12, 30)
@@ -40,61 +41,114 @@ def test_estimate(history, today, expected):
     assert (estimate and estimate[0]) == expected
 
 
+NO_NASDAQ = NasdaqEarnings(failure="lookup_failed: HTTP 403")
+
+
 @pytest.fixture
 def sources():
-    """Fix today, and stand in for the calendar and the report history."""
+    """Fix today, and stand in for the calendar, Nasdaq and the report history.
+
+    Every source has a date, and each has a different one.
+    """
     with (
         patch.object(earnings_dates, "today_utc", return_value=TODAY),
         patch.object(earnings_dates, "lookup_next_earnings_date") as calendar,
-        patch.object(earnings_dates, "get_historical_earnings", return_value=AAL_HISTORY) as history,
+        patch.object(earnings_dates, "lookup_nasdaq") as nasdaq,
+        patch.object(earnings_dates, "lookup_historical_earnings") as history,
     ):
         calendar.return_value = EarningsLookup("found", "2027-01-28")
-        yield calendar, history
+        nasdaq.return_value = NasdaqEarnings("2027-01-27", "confirmed")
+        history.return_value = EarningsHistory(AAL_HISTORY)
+        yield calendar, nasdaq, history
 
 
 @pytest.mark.unit
-def test_override_wins_without_calling_alpha_vantage(sources):
-    calendar, history = sources
-    chosen = resolve_next_earnings("AAL", "2026-12-30")
-    assert (chosen.status, chosen.date) == ("override", "2026-12-30")
-    calendar.assert_not_called()
-    history.assert_not_called()
+def test_sources_are_asked_in_order_until_one_has_a_date(sources):
+    calendar, nasdaq, history = sources
+
+    def resolve(override=None):
+        chosen = resolve_next_earnings("AAL", override)
+        asked = [source.called for source in sources]
+        for source in sources:
+            source.reset_mock()
+        assert chosen.note.startswith(f"{chosen.status}: ")
+        return (chosen.status, chosen.date, chosen.source), chosen.sources_tried, asked
+
+    assert resolve("2026-12-30") == (
+        ("override", "2026-12-30", "override"), [], [False, False, False]
+    )
+    # An override in the past is ignored.
+    assert resolve("2026-12-29") == (
+        ("confirmed", "2027-01-28", "alpha_vantage_calendar"),
+        ["alpha_vantage_calendar"],
+        [True, False, False],
+    )
+    calendar.return_value = EarningsLookup("lookup_failed", detail="down")
+    assert resolve() == (
+        ("confirmed", "2027-01-27", "nasdaq"),
+        ["alpha_vantage_calendar", "nasdaq"],
+        [True, True, False],
+    )
+    nasdaq.return_value = NO_NASDAQ
+    everything = ["alpha_vantage_calendar", "nasdaq", "projected_from_history"]
+    assert resolve() == (
+        ("estimated", "2027-01-26", "projected_from_history"), everything, [True, True, True]
+    )
+    history.return_value = EarningsHistory([], "lookup_failed: down")
+    assert resolve() == (("unknown", None, None), everything, [True, True, True])
 
 
 @pytest.mark.unit
-def test_confirmed_date_beats_an_expired_override_and_an_estimate(sources):
-    _calendar, history = sources
-    chosen = resolve_next_earnings("AAL", "2026-12-29")
-    assert (chosen.status, chosen.date) == ("confirmed", "2027-01-28")
-    history.assert_not_called()
+@pytest.mark.parametrize("calendar_status", ["none_scheduled", "lookup_failed", "no_api_key"])
+@pytest.mark.parametrize("status", ["confirmed", "estimated"])
+def test_nasdaq_is_asked_whenever_the_calendar_has_no_date(sources, calendar_status, status):
+    calendar, nasdaq, _history = sources
+    calendar.return_value = EarningsLookup(calendar_status, detail="down")
+    nasdaq.return_value = NasdaqEarnings("2027-02-11", status)
+    chosen = resolve_next_earnings("VALE", None)
+    assert (chosen.status, chosen.date) == (status, "2027-02-11")
+    assert chosen.misses["alpha_vantage_calendar"].startswith(f"{calendar_status}: ")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", ["none_scheduled", "lookup_failed", "no_api_key"])
-def test_estimate_is_used_whenever_the_calendar_has_no_date(sources, status):
-    calendar, history = sources
-    calendar.return_value = EarningsLookup(status)
+def test_projection_says_how_and_why_it_was_needed(sources):
+    calendar, nasdaq, history = sources
+    calendar.return_value = EarningsLookup("none_scheduled")
+    nasdaq.return_value = NO_NASDAQ
     chosen = resolve_next_earnings("AAL", None)
-    assert (chosen.status, chosen.date) == ("estimated", "2027-01-26")
     assert chosen.note == (
         "estimated: projected from past report dates (same quarter last year + 364 days); "
         "not confirmed."
     )
-    assert chosen.lookup.status == status
+    assert chosen.misses["nasdaq"] == "lookup_failed: HTTP 403"
     history.assert_called_once_with("AAL", save=False)
+    assert calendar.call_args.kwargs["save"] is False
 
 
 @pytest.mark.unit
-def test_unknown_without_a_date_or_history(sources):
-    calendar, history = sources
-    calendar.return_value, history.return_value = EarningsLookup("none_scheduled"), []
+def test_unknown_with_too_little_history(sources):
+    calendar, nasdaq, history = sources
+    calendar.return_value, nasdaq.return_value = EarningsLookup("none_scheduled"), NO_NASDAQ
+    history.return_value = EarningsHistory([])
     chosen = resolve_next_earnings("AAL", None)
-    assert (chosen.status, chosen.date) == ("unknown", None)
+    assert (chosen.status, chosen.date, chosen.source) == ("unknown", None, None)
+    assert chosen.misses["projected_from_history"].startswith("not_enough_history")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", ["confirmed", "estimated", "override"])
-def test_aal_put_expiring_four_days_before_earnings_is_left_out(sources, monkeypatch, status):
+@pytest.mark.parametrize(
+    "source, status",
+    [
+        ("override", "override"),
+        ("alpha_vantage_calendar", "confirmed"),
+        ("nasdaq", "confirmed"),
+        ("nasdaq", "estimated"),
+        ("projected_from_history", "estimated"),
+    ],
+)
+def test_aal_put_expiring_four_days_before_earnings_is_left_out(
+    sources, monkeypatch, source, status
+):
     """Earnings on 2027-01-26 with the 7-day buffer rules out the 2027-01-22 expiration."""
 
     class Clock(datetime):
@@ -103,14 +157,17 @@ def test_aal_put_expiring_four_days_before_earnings_is_left_out(sources, monkeyp
             return cls(TODAY.year, TODAY.month, TODAY.day, 12, tzinfo=tz)
 
     monkeypatch.setattr(options_scanner, "datetime", Clock)
-    calendar, _history = sources
+    calendar, nasdaq, _history = sources
     calendar.return_value = (
         EarningsLookup("found", "2027-01-26")
-        if status == "confirmed"
+        if source == "alpha_vantage_calendar"
         else EarningsLookup("lookup_failed")
     )
-    earnings = resolve_next_earnings("AAL", "2027-01-26" if status == "override" else None)
-    assert (earnings.status, earnings.date) == (status, "2027-01-26")
+    nasdaq.return_value = (
+        NasdaqEarnings("2027-01-26", status) if source == "nasdaq" else NO_NASDAQ
+    )
+    earnings = resolve_next_earnings("AAL", "2027-01-26" if source == "override" else None)
+    assert (earnings.source, earnings.status, earnings.date) == (source, status, "2027-01-26")
 
     put = {"strikePrice": 14.0, "bid": 0.48, "ask": 0.50, "mark": 0.49, "delta": -0.25,
            "openInterest": 5000, "totalVolume": 100}
