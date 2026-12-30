@@ -12,8 +12,10 @@ There is one deliberate exception. When the saved Schwab access token has expire
 connection, exactly as it does for the web app.
 """
 
+import logging
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Literal
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
@@ -25,6 +27,9 @@ from app.services.realized_pnl import Holding
 from app.services.schwab_account_value import _extract_cash
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError, SchwabTokenManager
 from app.services.schwab_client import SchwabClient
+
+
+logger = logging.getLogger(__name__)
 
 
 def make_readonly_engine(url: str) -> Engine:
@@ -65,6 +70,26 @@ class CashBalance:
     cash: float | None
 
 
+@dataclass(frozen=True)
+class ShortOption:
+    """An option sold short that an account holds now."""
+
+    ticker: str
+    put_call: Literal["put", "call"]
+    strike: float
+    expiration: str  # YYYY-MM-DD
+    contracts: int
+    average_price: float | None  # per share, what Schwab says it was sold for
+
+
+@dataclass(frozen=True)
+class AccountSnapshot:
+    """One account's cash, and its short options: None when they could not be read."""
+
+    balance: CashBalance
+    short_options: list[ShortOption] | None
+
+
 class ReadOnlySchwabClient:
     """Quotes, option chains, balances, past transactions and holdings. Only reads."""
 
@@ -77,13 +102,38 @@ class ReadOnlySchwabClient:
     def get_option_chain(self, ticker: str, **kwargs) -> dict:
         return self._client.get_option_chain(ticker, **kwargs)
 
-    def get_cash_balances(self) -> list[CashBalance]:
-        """Read each account's type and cash live. Everything else is dropped here."""
+    def get_account_snapshots(self) -> list[AccountSnapshot]:
+        """Each account's type, cash and short options, live. The rest is dropped here."""
         accounts = [raw["securitiesAccount"] for raw in self._client.get_accounts()]
-        return [
-            CashBalance(account_type=account.get("type"), cash=_extract_cash(account))
-            for account in accounts
-        ]
+        hashes: dict[str, str] = {}
+        try:
+            hashes = {
+                account["accountNumber"]: account["hashValue"]
+                for account in self._client.get_account_numbers()
+            }
+        except Exception as exc:  # noqa: BLE001 — the balances are still worth returning.
+            _log_positions_failure(exc)
+        snapshots = []
+        for account in accounts:
+            account_hash = hashes.get(account.get("accountNumber"))
+            options = None
+            if account_hash:
+                try:
+                    options = self.get_short_options(account_hash)
+                except Exception as exc:  # noqa: BLE001 — same as above.
+                    _log_positions_failure(exc)
+            balance = CashBalance(account_type=account.get("type"), cash=_extract_cash(account))
+            snapshots.append(AccountSnapshot(balance, options))
+        return snapshots
+
+    def get_short_options(self, account_hash: str) -> list[ShortOption]:
+        """The options one account is short now. Everything else is dropped here.
+
+        Raises ``ValueError`` when one cannot be read: leaving it out would overstate
+        free cash.
+        """
+        options = (_short_option(p) for p in self._client.get_account_positions(account_hash))
+        return [option for option in options if option]
 
     def get_account_hashes(self) -> list[str]:
         """The opaque id of each account. The account numbers are dropped here."""
@@ -111,6 +161,35 @@ def _holding(position: dict) -> Holding:
         quantity=quantity,
         average_price=abs(Decimal(str(average))) if average else None,
         is_option=position["instrument"].get("assetType") == "OPTION",
+    )
+
+
+def _short_option(position: dict) -> ShortOption | None:
+    # Imported here because that module imports this one.
+    from app.services.realized_pnl_schwab import _read_contract
+
+    instrument = position.get("instrument") or {}
+    contracts = int(position.get("shortQuantity") or 0)
+    if instrument.get("assetType") != "OPTION" or contracts <= 0:
+        return None
+    contract = _read_contract(instrument)
+    if contract is None or contract.expiration is None:
+        raise ValueError("a short option position could not be read")
+    average = position.get("averagePrice") or position.get("averageShortPrice")
+    return ShortOption(
+        ticker=contract.underlying,
+        put_call=contract.put_call,
+        strike=float(contract.strike),
+        expiration=contract.expiration.isoformat(),
+        contracts=contracts,
+        average_price=abs(float(average)) if average else None,
+    )
+
+
+def _log_positions_failure(exc: Exception) -> None:
+    logger.warning(
+        "mcp.positions",
+        extra={"event": "mcp.positions", "outcome": "failed", "error_class": type(exc).__name__},
     )
 
 

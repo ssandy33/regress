@@ -365,6 +365,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/journal/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Journal Sync
+         * @description When the journal was last synced from Schwab, and how it went.
+         */
+        get: operations["get_journal_sync_api_journal_sync_get"];
+        put?: never;
+        /**
+         * Sync Journal
+         * @description Import new Schwab trades from every linked account now.
+         *
+         *     Runs the same sync as the background job. A sync that fails, or finds another one
+         *     running, still answers 200: read ``status`` and ``error``.
+         */
+        post: operations["sync_journal_api_journal_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/journal/trades": {
         parameters: {
             query?: never;
@@ -2796,6 +2823,78 @@ export interface components {
              * @default []
              */
             skipped_unmatched: components["schemas"]["SkippedUnmatched"][];
+        };
+        /**
+         * JournalSyncResponse
+         * @description Result of ``POST /api/journal/sync``.
+         */
+        JournalSyncResponse: {
+            /**
+             * Accounts Read
+             * @default 0
+             */
+            accounts_read: number;
+            /** End Date */
+            end_date?: string | null;
+            /** Error */
+            error?: string | null;
+            /**
+             * Imported
+             * @default 0
+             */
+            imported: number;
+            /**
+             * Positions Created
+             * @default 0
+             */
+            positions_created: number;
+            /**
+             * Skip Reasons
+             * @default {}
+             */
+            skip_reasons: {
+                [key: string]: number;
+            };
+            /**
+             * Skipped Duplicates
+             * @default 0
+             */
+            skipped_duplicates: number;
+            /** Start Date */
+            start_date?: string | null;
+            state: components["schemas"]["JournalSyncStatusResponse"];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "success" | "failed" | "already_running";
+        };
+        /**
+         * JournalSyncStatusResponse
+         * @description State of the background Schwab -> journal sync (``GET /api/journal/sync``).
+         */
+        JournalSyncStatusResponse: {
+            /** Cursor Date */
+            cursor_date?: string | null;
+            /** Enabled */
+            enabled: boolean;
+            /** Last Duplicates */
+            last_duplicates?: number | null;
+            /** Last Error */
+            last_error?: string | null;
+            /** Last Imported */
+            last_imported?: number | null;
+            /** Last Run At */
+            last_run_at?: string | null;
+            /**
+             * Last Skip Reasons
+             * @default {}
+             */
+            last_skip_reasons: {
+                [key: string]: number;
+            };
+            /** Last Success At */
+            last_success_at?: string | null;
         };
         /** LinearRegressionRequest */
         LinearRegressionRequest: {
@@ -5284,6 +5383,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_journal_sync_api_journal_sync_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JournalSyncStatusResponse"];
+                };
+            };
+        };
+    };
+    sync_journal_api_journal_sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JournalSyncResponse"];
                 };
             };
         };

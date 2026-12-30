@@ -322,3 +322,24 @@ def fake_positions(_self, _account_hash):
          "instrument": {"assetType": "EQUITY", "symbol": symbol}}
         for symbol, holding in realized_pnl_demo.HOLDINGS.items()
     ]
+
+
+def short_option(ticker, put_call, strike, expiration, contracts, price) -> dict:
+    """A short option in Schwab's raw position shape. It has no strike or expiration field."""
+    code = f"{expiration[2:].replace('-', '')}{put_call[0]}{round(strike * 1000):08d}"
+    return {
+        "longQuantity": 0.0, "shortQuantity": float(contracts), "averagePrice": price,
+        "instrument": {
+            "assetType": "OPTION", "symbol": f"{ticker:<6}{code}", "putCall": put_call,
+            "underlyingSymbol": ticker,
+        },
+    }
+
+
+def seeded_positions(client, account_hash):
+    """What Schwab shows when it agrees with :func:`seed`."""
+    return [
+        *fake_positions(client, account_hash),
+        short_option("AAPL", "CALL", 170.0, day(30), 1, 2.0),
+        short_option("F", "PUT", 12.0, day(30), 2, 0.5),
+    ]

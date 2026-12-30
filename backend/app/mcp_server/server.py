@@ -239,12 +239,20 @@ def build_server() -> FastMCP:
 
     @read_only("Get open options", live=True)
     async def get_open_options() -> OpenOptionsResponse:
-        """List open short puts and calls: premium, last price with its age, percent of max profit."""
+        """List open short puts and calls: premium, last price with its age, percent of max profit.
+
+        Checked against Schwab's live positions. source schwab_position marks an option Schwab
+        has and the journal lacks; at_schwab false marks a journal row Schwab no longer shows.
+        """
         return await _run("get_open_options", data.get_open_options)
 
     @read_only("Get cash", live=True)
     async def get_cash() -> CashResponse:
-        """Get cash by account, plus the total cash securing puts and the total free cash."""
+        """Get cash, cash securing puts and free cash, by account and in total.
+
+        The puts come from Schwab's live positions. When cash_securing_puts_source is journal
+        they could not be read, and free cash can be too high.
+        """
         return await _run("get_cash", data.get_cash)
 
     @read_only("Get trade history")

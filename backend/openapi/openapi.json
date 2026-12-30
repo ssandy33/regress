@@ -3039,6 +3039,178 @@
         "title": "ImportResultResponse",
         "type": "object"
       },
+      "JournalSyncResponse": {
+        "description": "Result of ``POST /api/journal/sync``.",
+        "properties": {
+          "accounts_read": {
+            "default": 0,
+            "title": "Accounts Read",
+            "type": "integer"
+          },
+          "end_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Date"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "imported": {
+            "default": 0,
+            "title": "Imported",
+            "type": "integer"
+          },
+          "positions_created": {
+            "default": 0,
+            "title": "Positions Created",
+            "type": "integer"
+          },
+          "skip_reasons": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "default": {},
+            "title": "Skip Reasons",
+            "type": "object"
+          },
+          "skipped_duplicates": {
+            "default": 0,
+            "title": "Skipped Duplicates",
+            "type": "integer"
+          },
+          "start_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Date"
+          },
+          "state": {
+            "$ref": "#/components/schemas/JournalSyncStatusResponse"
+          },
+          "status": {
+            "enum": [
+              "success",
+              "failed",
+              "already_running"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "state"
+        ],
+        "title": "JournalSyncResponse",
+        "type": "object"
+      },
+      "JournalSyncStatusResponse": {
+        "description": "State of the background Schwab -> journal sync (``GET /api/journal/sync``).",
+        "properties": {
+          "cursor_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor Date"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "last_duplicates": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Duplicates"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "last_imported": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Imported"
+          },
+          "last_run_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At"
+          },
+          "last_skip_reasons": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "default": {},
+            "title": "Last Skip Reasons",
+            "type": "object"
+          },
+          "last_success_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Success At"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "JournalSyncStatusResponse",
+        "type": "object"
+      },
       "LinearRegressionRequest": {
         "properties": {
           "asset": {
@@ -8452,6 +8624,58 @@
           }
         ],
         "summary": "Reconcile Journal",
+        "tags": [
+          "journal"
+        ]
+      }
+    },
+    "/api/journal/sync": {
+      "get": {
+        "description": "When the journal was last synced from Schwab, and how it went.",
+        "operationId": "get_journal_sync_api_journal_sync_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JournalSyncStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Journal Sync",
+        "tags": [
+          "journal"
+        ]
+      },
+      "post": {
+        "description": "Import new Schwab trades from every linked account now.\n\nRuns the same sync as the background job. A sync that fails, or finds another one\nrunning, still answers 200: read ``status`` and ``error``.",
+        "operationId": "sync_journal_api_journal_sync_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JournalSyncResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Sync Journal",
         "tags": [
           "journal"
         ]

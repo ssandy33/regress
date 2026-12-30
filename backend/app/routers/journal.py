@@ -12,6 +12,8 @@ from app.models.schemas import (
     ImportPreviewResponse,
     ImportRequest,
     ImportResultResponse,
+    JournalSyncResponse,
+    JournalSyncStatusResponse,
     PositionCreate,
     PositionListResponse,
     PositionResponse,
@@ -34,6 +36,7 @@ from app.services.journal import (
     update_position,
     update_trade,
 )
+from app.services.journal_sync import read_sync_status, run_sync
 from app.services.reconcile import reconcile as reconcile_journal_state
 from app.services.schwab_auth import SchwabAuthCode, SchwabAuthError
 from app.services.schwab_client import SchwabClientError
@@ -277,6 +280,22 @@ def import_transactions(req: ImportRequest, db: DBSession = Depends(get_db)):
     except Exception:
         logger.exception("Unexpected error during import")
         raise HTTPException(status_code=500, detail="An unexpected error occurred")
+
+
+@router.post("/sync", response_model=JournalSyncResponse)
+def sync_journal(db: DBSession = Depends(get_db)):
+    """Import new Schwab trades from every linked account now.
+
+    Runs the same sync as the background job. A sync that fails, or finds another one
+    running, still answers 200: read ``status`` and ``error``.
+    """
+    return run_sync(db)
+
+
+@router.get("/sync", response_model=JournalSyncStatusResponse)
+def get_journal_sync(db: DBSession = Depends(get_db)):
+    """When the journal was last synced from Schwab, and how it went."""
+    return read_sync_status(db)
 
 
 @router.post("/import/csv/preview", response_model=ImportPreviewResponse)

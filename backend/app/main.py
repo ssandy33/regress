@@ -23,6 +23,7 @@ from app.models.database import init_db, SessionLocal
 from app.routers import assets, covered_call, dashboard, data, health, journal, legs, okrs, options, pnl, positions, regression, research, sessions, settings, watchlist
 from app.services.backup import create_backup
 from app.services.cache import CacheService
+from app.services.journal_sync import JournalSyncScheduler
 from app.services.data_fetcher import DataFetcher, DataFetchError, InvalidTickerError, DataAlignmentError
 from app.services.options_scanner import OptionScannerError
 from app.services.schwab_auth import SchwabAuthError
@@ -78,8 +79,14 @@ async def lifespan(app: FastAPI):
     if notifier.is_configured:
         notifier.notify_startup()
 
-    async with mcp_endpoint.run():
-        yield
+    scheduler = JournalSyncScheduler()
+    if app_settings.journal_sync_enabled:
+        scheduler.start()
+    try:
+        async with mcp_endpoint.run():
+            yield
+    finally:
+        scheduler.stop()
 
 
 def _run_security_checks():

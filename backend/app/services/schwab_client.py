@@ -52,16 +52,17 @@ class EmptyOptionChainError(SchwabClientError):
 
 
 def _should_retry_schwab(exc: BaseException) -> bool:
-    """Retry on 5xx + network errors; never retry 4xx client errors.
+    """Retry on 429, 5xx + network errors; never retry other 4xx client errors.
 
     A ``SchwabClientError`` with ``status_code=None`` is a transport/no-data error and
-    is retried. A 4xx is never retried — the request itself is wrong, so backoff is
-    pointless and just delays the failure.
+    is retried, and so is a 429: Schwab is only asking us to slow down. Any other 4xx
+    is never retried — the request itself is wrong, so backoff is pointless and just
+    delays the failure.
     """
     if isinstance(exc, EmptyOptionChainError) and not exc.failed:
         return False
     return isinstance(exc, SchwabClientError) and (
-        exc.status_code is None or exc.status_code >= 500
+        exc.status_code is None or exc.status_code == 429 or exc.status_code >= 500
     )
 
 
