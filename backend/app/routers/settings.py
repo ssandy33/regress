@@ -3,13 +3,14 @@ import logging
 import math
 import os
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from typing import Annotated
 from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel
 from sqlalchemy.orm import Session as DBSession
 from sqlalchemy import func, text
 
@@ -25,8 +26,21 @@ from app.services.schwab_auth import (
 )
 from app.services.schwab_client import SchwabClientError
 from app.models.database import AppSetting, CacheEntry, get_db
-from app.models.schemas import CacheStatsResponse, SettingUpdate, SettingsResponse
+from app.models.schemas import (
+    CacheStatsResponse,
+    EarningsOverride,
+    EarningsOverrideRequest,
+    EarningsOverridesResponse,
+    SettingUpdate,
+    SettingsResponse,
+)
 from app.services.backup import create_backup, list_backups, restore_backup
+from app.services.earnings_dates import (
+    delete_override,
+    list_overrides,
+    set_override,
+    today_utc,
+)
 from app.services.rules_config import (
     RULES_CONFIG_KEY,
     RULES_CONFIG_SCHEMA_VERSION,
@@ -39,6 +53,7 @@ from app.services.schwab_account_value import (
     get_account_value,
     get_cached_account_value,
 )
+from app.services.watchlist import normalize_ticker
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +127,49 @@ def update_setting(req: SettingUpdate, db: DBSession = Depends(get_db)):
         db.add(entry)
     db.commit()
     return {"status": "ok", "key": req.key}
+
+
+# --- Earnings date overrides (read by the MCP option scan) ---
+
+
+OverrideTicker = Annotated[
+    str, Path(pattern=r"^[A-Za-z][A-Za-z0-9.-]{0,9}$"), AfterValidator(normalize_ticker)
+]
+
+
+def _overrides_response(db: DBSession) -> EarningsOverridesResponse:
+    today = today_utc().isoformat()
+    return EarningsOverridesResponse(
+        overrides=[
+            EarningsOverride(ticker=ticker, date=day, active=day >= today)
+            for ticker, day in list_overrides(db).items()
+        ]
+    )
+
+
+@router.get("/earnings-overrides", response_model=EarningsOverridesResponse)
+def get_earnings_overrides(db: DBSession = Depends(get_db)):
+    """List the earnings dates set by hand, including any that have passed."""
+    return _overrides_response(db)
+
+
+@router.put("/earnings-overrides/{ticker}", response_model=EarningsOverridesResponse)
+def put_earnings_override(
+    ticker: OverrideTicker, req: EarningsOverrideRequest, db: DBSession = Depends(get_db)
+):
+    """Set the next earnings date for a ticker, replacing any earlier one.
+
+    Option scans over MCP use it ahead of Alpha Vantage's date until it has passed.
+    """
+    set_override(db, ticker, date.fromisoformat(req.date))
+    return _overrides_response(db)
+
+
+@router.delete("/earnings-overrides/{ticker}", response_model=EarningsOverridesResponse)
+def delete_earnings_override(ticker: OverrideTicker, db: DBSession = Depends(get_db)):
+    """Remove a ticker's override. Removing one that does not exist does nothing."""
+    delete_override(db, ticker)
+    return _overrides_response(db)
 
 
 # --- Trading Rules config (issue #158 — edit surface for the #156 keystone) ---

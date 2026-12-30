@@ -1184,6 +1184,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/settings/earnings-overrides": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Earnings Overrides
+         * @description List the earnings dates set by hand, including any that have passed.
+         */
+        get: operations["get_earnings_overrides_api_settings_earnings_overrides_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/earnings-overrides/{ticker}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Earnings Override
+         * @description Set the next earnings date for a ticker, replacing any earlier one.
+         *
+         *     Option scans over MCP use it ahead of Alpha Vantage's date until it has passed.
+         */
+        put: operations["put_earnings_override_api_settings_earnings_overrides__ticker__put"];
+        post?: never;
+        /**
+         * Delete Earnings Override
+         * @description Remove a ticker's override. Removing one that does not exist does nothing.
+         */
+        delete: operations["delete_earnings_override_api_settings_earnings_overrides__ticker__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/settings/health/fred": {
         parameters: {
             query?: never;
@@ -2426,6 +2472,37 @@ export interface components {
             date: string;
             /** Label */
             label: string;
+        };
+        /** EarningsOverride */
+        EarningsOverride: {
+            /**
+             * Active
+             * @description False once the date has passed; scans then ignore it.
+             */
+            active: boolean;
+            /** Date */
+            date: string;
+            /** Ticker */
+            ticker: string;
+        };
+        /**
+         * EarningsOverrideRequest
+         * @description Request body for ``PUT /api/settings/earnings-overrides/{ticker}``.
+         */
+        EarningsOverrideRequest: {
+            /**
+             * Date
+             * @description The next earnings date, YYYY-MM-DD.
+             */
+            date: string;
+        };
+        /**
+         * EarningsOverridesResponse
+         * @description Every saved override. Returned by all three endpoints, so no follow-up read is needed.
+         */
+        EarningsOverridesResponse: {
+            /** Overrides */
+            overrides?: components["schemas"]["EarningsOverride"][];
         };
         /**
          * EntryComplianceListResponse
@@ -6296,6 +6373,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_earnings_overrides_api_settings_earnings_overrides_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EarningsOverridesResponse"];
+                };
+            };
+        };
+    };
+    put_earnings_override_api_settings_earnings_overrides__ticker__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticker: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EarningsOverrideRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EarningsOverridesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_earnings_override_api_settings_earnings_overrides__ticker__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ticker: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EarningsOverridesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

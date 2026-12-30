@@ -1,3 +1,4 @@
+from datetime import date as _date
 from typing import Literal, Optional
 
 import re
@@ -1692,6 +1693,35 @@ class WatchlistAddRequest(BaseModel):
         if not normalized:
             raise ValueError("ticker must not be empty")
         return normalized
+
+
+# --- earnings date overrides ---
+
+
+class EarningsOverrideRequest(BaseModel):
+    """Request body for ``PUT /api/settings/earnings-overrides/{ticker}``."""
+
+    date: str = Field(..., description="The next earnings date, YYYY-MM-DD.")
+
+    @field_validator("date")
+    @classmethod
+    def _iso_date(cls, v: str) -> str:
+        """Accept only YYYY-MM-DD; ``fromisoformat`` alone also takes other ISO forms."""
+        if len(v) != 10 or _date.fromisoformat(v).isoformat() != v:
+            raise ValueError("date must be YYYY-MM-DD")
+        return v
+
+
+class EarningsOverride(BaseModel):
+    ticker: str
+    date: str
+    active: bool = Field(description="False once the date has passed; scans then ignore it.")
+
+
+class EarningsOverridesResponse(BaseModel):
+    """Every saved override. Returned by all three endpoints, so no follow-up read is needed."""
+
+    overrides: list[EarningsOverride] = Field(default_factory=list)
 
 
 # --- realized P&L ---

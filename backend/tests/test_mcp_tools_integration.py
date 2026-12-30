@@ -2,10 +2,11 @@
 
 import hashlib
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import httpx
+import jwt
 import pytest
 
 from app.config import settings
@@ -629,6 +630,141 @@ def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, r
     (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
     assert ford["status"] == "scanned"
     assert ford["null_reasons"]["next_earnings_date"].startswith(reason)
+    assert ford["next_earnings_date_status"] == "unknown"
+
+
+def _fake_alpha_vantage(monkeypatch, calendar: str, reported=()):
+    """Answer EARNINGS_CALENDAR with ``calendar`` and EARNINGS with ``reported`` dates."""
+
+    def get(_url, params, **_kwargs):
+        if params["function"] == "EARNINGS_CALENDAR":
+            return Mock(text=calendar, headers={"content-type": "application/x-download"})
+        rows = [{"reportedDate": day} for day in reported]
+        return Mock(json=lambda: {"quarterlyEarnings": rows})
+
+    fetch = Mock(side_effect=get)
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
+    monkeypatch.setattr(alpha_vantage_client.requests, "get", fetch)
+    return fetch
+
+
+_REFUSED_CALENDAR = "symbol,name,reportDate\nI,n,f"
+
+
+@pytest.mark.integration
+def test_scan_estimates_earnings_when_the_calendar_is_refused(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    # 364 days after the oldest report is day 32, two days after the only expiration.
+    reported = [h.day(offset) for offset in (-332, -241, -150, -59)]
+    fetch = _fake_alpha_vantage(monkeypatch, _REFUSED_CALENDAR, reported)
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["next_earnings_date"] == h.day(32)
+    assert ford["next_earnings_date_status"] == "estimated"
+    assert "same quarter last year + 364 days" in ford["next_earnings_date_note"]
+    assert ford["null_reasons"]["next_earnings_date"].startswith("lookup_failed: Alpha Vantage")
+    assert ford["candidates"] == []
+    assert ford["expirations_near_earnings"] == [h.day(30)]
+
+    mcp("scan_option_chain", tickers=["F"])
+    functions = [call.kwargs["params"]["function"] for call in fetch.call_args_list]
+    assert functions.count("EARNINGS") == 1  # kept in memory
+    with mcp.sessions() as db:
+        assert not [key for (key,) in db.query(AppSetting.key) if key.startswith("av_")]
+
+
+@pytest.mark.integration
+def test_scan_confirmed_and_overridden_earnings_dates(mcp, overrides, monkeypatch):
+    h.seed(mcp.sessions)
+    _fake_alpha_vantage(monkeypatch, f"symbol,reportDate\nF,{h.day(60)}")
+
+    def scan():
+        (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+        assert _nulls_without_reason(ford) == []
+        assert "next_earnings_date" not in ford["null_reasons"]
+        return ford["next_earnings_date_status"], ford["next_earnings_date"], len(ford["candidates"])
+
+    def override(offset):
+        assert overrides("PUT", "/f", json={"date": h.day(offset)}).status_code == 200
+
+    assert scan() == ("confirmed", h.day(60), 1)
+    override(33)
+    assert scan() == ("override", h.day(33), 0)
+    override(-1)
+    assert scan() == ("confirmed", h.day(60), 1)
+
+
+# --- The REST API that sets the overrides ---
+
+
+@pytest.fixture()
+def overrides(mcp, monkeypatch):
+    """Call ``/api/settings/earnings-overrides`` on the same app, signed in."""
+    secret = "a-secret-for-this-test-of-32-bytes"
+    monkeypatch.setattr(settings, "nextauth_secret", secret)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=5)
+    token = jwt.encode({"sub": "1", "username": "Owner", "exp": expires}, secret)
+
+    def call(method, path="", signed_in=True, **kwargs):
+        headers = {"Authorization": f"Bearer {token}"} if signed_in else {}
+        url = f"/api/settings/earnings-overrides{path}"
+        return mcp.client.request(method, url, headers=headers, **kwargs)
+
+    return call
+
+
+@pytest.mark.integration
+def test_overrides_set_replace_list_and_delete(overrides):
+    assert overrides("GET").json() == {"overrides": []}
+    overrides("PUT", "/aal", json={"date": h.day(5)})
+    overrides("PUT", "/BRK.B", json={"date": h.day(-1)})
+    response = overrides("PUT", "/AAL", json={"date": h.day(20)})
+    saved = [
+        {"ticker": "AAL", "date": h.day(20), "active": True},
+        {"ticker": "BRK.B", "date": h.day(-1), "active": False},
+    ]
+    assert response.status_code == 200
+    assert response.json() == overrides("GET").json() == {"overrides": saved}
+
+    for _ in range(2):  # deleting again changes nothing
+        response = overrides("DELETE", "/aal")
+        assert (response.status_code, response.json()) == (200, {"overrides": saved[1:]})
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "ticker, body",
+    [
+        ("AAL", {"date": "01/26/2027"}),
+        ("AAL", {"date": "2027-02-30"}),
+        ("AAL", {"date": "20270126"}),
+        ("AAL", {"date": "2027-W04-2"}),
+        ("AAL", {"date": 1800000000}),
+        ("AAL", {}),
+        ("A$L", {"date": "2027-01-26"}),
+        ("TOOLONGTICKER", {"date": "2027-01-26"}),
+    ],
+)
+def test_overrides_refuse_bad_input(overrides, ticker, body):
+    assert overrides("PUT", f"/{ticker}", json=body).status_code == 422
+    assert overrides("GET").json() == {"overrides": []}
+
+
+@pytest.mark.integration
+def test_overrides_skip_an_unreadable_saved_value(mcp, overrides):
+    with mcp.sessions() as db:
+        db.add(AppSetting(key="earnings_override:AAL", value="soon"))
+        db.commit()
+    assert overrides("GET").json() == {"overrides": []}
+
+
+@pytest.mark.integration
+def test_overrides_need_a_sign_in_that_can_write(overrides, monkeypatch):
+    body = {"date": h.day(5)}
+    for method, path in (("GET", ""), ("PUT", "/AAL"), ("DELETE", "/AAL")):
+        assert overrides(method, path, signed_in=False, json=body).status_code == 401
+    monkeypatch.setattr(settings, "readonly_users", "Owner")
+    assert overrides("PUT", "/AAL", json=body).status_code == 403
+    assert overrides("GET").status_code == 200
 
 
 def _out(days: int) -> str:

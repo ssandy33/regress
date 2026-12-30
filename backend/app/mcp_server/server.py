@@ -326,7 +326,16 @@ def build_server() -> FastMCP:
             Optional[float], Field(gt=0, le=200, description="Bid/ask spread over the mid.")
         ] = None,
     ) -> ScanResponse:
-        """Find put or call strikes that fit the wheel rules. Unset filters use the saved rules."""
+        """Find put or call strikes that fit the wheel rules. Unset filters use the saved rules.
+
+        - Expirations within the earnings buffer of next_earnings_date, before or after it, are
+          left out and listed in expirations_near_earnings.
+        - Check next_earnings_date_status. confirmed is from the earnings calendar and override
+          was set by the owner. estimated is projected from past reports: say so when giving it.
+          unknown means no strike was filtered for earnings; next_earnings_date_note says why.
+        - not_scanned with no_expirations_in_window means the ticker has options, only not in
+          the date window. nearest_expirations lists the closest ones.
+        """
         user = _username.get()
         filters = data.ScanFilters(
             min_dte=min_days_to_expiration,
