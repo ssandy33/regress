@@ -695,6 +695,38 @@ class ImportResultResponse(BaseModel):
     skipped_assignment_legs: list[SuppressedAssignmentLeg] = []
 
 
+class JournalSyncStatusResponse(BaseModel):
+    """State of the background Schwab -> journal sync (``GET /api/journal/sync``)."""
+
+    enabled: bool  # the background job; an on-demand sync works either way
+    last_run_at: Optional[str] = None
+    last_success_at: Optional[str] = None
+    # Why the last run failed, None after a success. Never a raw exception message.
+    last_error: Optional[str] = None
+    # Transactions have been read up to and including this day (Arizona time).
+    cursor_date: Optional[str] = None
+    # Counts of the last successful run.
+    last_imported: Optional[int] = None
+    last_duplicates: Optional[int] = None
+    # Schwab records that are not option trades the journal tracks, by reason.
+    last_skip_reasons: dict[str, int] = {}
+
+
+class JournalSyncResponse(BaseModel):
+    """Result of ``POST /api/journal/sync``."""
+
+    status: Literal["success", "failed", "already_running"]
+    error: Optional[str] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    accounts_read: int = 0
+    imported: int = 0
+    skipped_duplicates: int = 0
+    positions_created: int = 0
+    skip_reasons: dict[str, int] = {}
+    state: JournalSyncStatusResponse
+
+
 class ClearJournalResponse(BaseModel):
     """Pre-delete row counts returned by ``DELETE /api/journal/all``."""
 

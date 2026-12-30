@@ -590,6 +590,22 @@ embedded in `get_cash` and `get_positions`, so a caller sees expiry without an e
 call. `issued_at` is the last real Schwab login; the automatic access-token refresh does
 not extend the 7 days. No tokens are ever returned or logged.
 
+**Journal sync and open options**
+
+New option trades are copied from every linked Schwab account into the journal by a
+background job: shortly after startup, every 10 minutes on weekdays from 6:00 to 14:30
+Arizona time, and hourly otherwise (`JOURNAL_SYNC_*` in `.env.example`). The first sync
+starts the day after the newest trade in the journal, so CSV history is not read again.
+Stock trades are not copied. `get_connection_status` has a `journal_sync` block with the
+last run, last success and last error; `GET /api/journal/sync` returns the same, and
+`POST /api/journal/sync` runs a sync now.
+
+`get_open_options` and `get_cash` also check Schwab's live positions. An option Schwab has
+and the journal lacks is listed with `source: schwab_position`, a journal row Schwab no
+longer shows has `at_schwab: false`, and a `journal_out_of_sync` note says what differs.
+The cash securing puts comes from Schwab's short puts, per account; if they cannot be read,
+`cash_securing_puts_source` is `journal` and free cash can be too high.
+
 **Realized gains by tax year**
 
 `get_realized_pnl` takes an optional `year` (the current one by default, up to six back) and

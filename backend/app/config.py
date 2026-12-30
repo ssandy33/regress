@@ -73,6 +73,15 @@ class Settings(BaseSettings):
     # round.
     mcp_writes_enabled: bool = True
 
+    # Schwab -> journal sync (app/services/journal_sync.py). Runs shortly after
+    # startup, then every ``market_minutes`` around US market hours on weekdays and
+    # every ``idle_minutes`` the rest of the time. ``enabled=false`` stops only the
+    # background job: POST /api/journal/sync still works.
+    journal_sync_enabled: bool = True
+    journal_sync_startup_delay_seconds: int = Field(default=30, ge=0)
+    journal_sync_market_minutes: int = Field(default=10, ge=1)
+    journal_sync_idle_minutes: int = Field(default=60, ge=1)
+
     # ``extra="ignore"`` so undeclared keys in ``.env`` (e.g. the
     # frontend-only NextAuth ``GITHUB_ID`` / ``GITHUB_SECRET``) do not trip
     # pydantic-settings v2's default ``extra="forbid"`` — which raises a

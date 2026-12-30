@@ -21,8 +21,9 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.mcp_server.readonly import (
-    CashBalance,
+    AccountSnapshot,
     ReadOnlySchwabClient,
+    ShortOption,
     get_readonly_client,
     market_source,
 )
@@ -30,6 +31,7 @@ from app.mcp_server.schemas import (
     CashAccountItem,
     CashResponse,
     ConnectionStatusResponse,
+    JournalSync,
     OpenOptionItem,
     OpenOptionsResponse,
     PositionItem,
@@ -65,10 +67,12 @@ from app.services.dashboard import (
 )
 from app.services.dashboard_legs import (
     OPTION_MULTIPLIER,
+    TRADE_TYPE_TO_OPTION_TYPE,
     build_option_leg_index,
     compute_dte,
     derive_open_legs,
 )
+from app.services.journal_sync import read_sync_status
 from app.services.earnings_dates import NextEarnings, list_overrides, resolve_next_earnings
 from app.services.options_scanner import (
     NoExpirationsInWindowError,
@@ -166,6 +170,20 @@ def _schwab_connection_summary(db: Session) -> SchwabConnectionSummary:
     )
 
 
+def _journal_sync(db: Session) -> JournalSync:
+    state = read_sync_status(db)
+    if state["last_run_at"] is None:
+        never = "never_run: the journal has not been synced from Schwab yet."
+    else:
+        never = "no_success: no sync has succeeded yet. See last_error."
+    reasons = {name: never for name, value in state.items() if value is None}
+    if state["last_run_at"] and state["last_error"] is None:
+        reasons["last_error"] = "no_error: the last sync worked."
+    if state["last_success_at"] and state["cursor_date"] is None:
+        reasons["cursor_date"] = "nothing_read: the journal already has trades from today."
+    return JournalSync(**state, null_reasons=reasons)
+
+
 def get_connection_status(db: Session) -> ConnectionStatusResponse:
     facts = read_connection_facts(db)
     reconnect = _reconnect_url()
@@ -189,6 +207,7 @@ def get_connection_status(db: Session) -> ConnectionStatusResponse:
                 "prices and cash stay null until the owner reconnects at reconnect_url."
             ],
             connections=[connection],
+            journal_sync=_journal_sync(db),
         )
 
     issued_dt = parse_iso(facts["issued_at"])
@@ -222,6 +241,7 @@ def get_connection_status(db: Session) -> ConnectionStatusResponse:
             "prices and cash stay null until the owner reconnects at reconnect_url."
         ],
         connections=[connection],
+        journal_sync=_journal_sync(db),
     )
 
 
@@ -333,7 +353,110 @@ def get_positions(db: Session) -> PositionsResponse:
 # --- get_open_options ---
 
 
-def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptionItem:
+# (ticker, "put" | "call", strike, expiration). BRK/B and BRK.B are the same stock.
+_Contract = tuple[str, str, float, str]
+
+
+def _contract(ticker: str, put_call: str, strike: float, expiration: str) -> _Contract:
+    return (ticker.replace("/", "."), put_call, round(float(strike), 4), str(expiration)[:10])
+
+
+def _short_contracts(options: list[ShortOption]) -> Counter[_Contract]:
+    held: Counter[_Contract] = Counter()
+    for option in options:
+        key = _contract(option.ticker, option.put_call, option.strike, option.expiration)
+        held[key] += option.contracts
+    return held
+
+
+def _journal_contracts(positions: list[dict]) -> Counter[_Contract]:
+    held: Counter[_Contract] = Counter()
+    for position in positions:
+        for trade in position["trades"]:
+            put_call = TRADE_TYPE_TO_OPTION_TYPE.get(trade["trade_type"])
+            if put_call and not trade["closed_at"]:
+                key = _contract(
+                    position["ticker"], put_call, trade["strike"], trade["expiration"]
+                )
+                held[key] += trade["quantity"]
+    return held
+
+
+def _sync_note(
+    db: Session, journal_held: Counter[_Contract], schwab_held: Counter[_Contract]
+) -> list[str]:
+    """One note when the journal and Schwab disagree about the open short options."""
+
+    def describe(contracts: Counter[_Contract]) -> str:
+        names = ", ".join(
+            f"{count}x {ticker} {expiration} ${strike:g} {put_call}"
+            for (ticker, put_call, strike, expiration), count in sorted(contracts.items())
+        )
+        return f"{contracts.total()} short option(s) ({names})"
+
+    missing, extra = schwab_held - journal_held, journal_held - schwab_held
+    found = []
+    if missing:
+        found.append(f"Schwab shows {describe(missing)} the journal does not")
+    if extra:
+        found.append(f"the journal shows {describe(extra)} Schwab does not")
+    if not found:
+        return []
+    last = read_sync_status(db)["last_success_at"] or "never"
+    return [f"journal_out_of_sync: {'; '.join(found)}. Last journal sync: {last}."]
+
+
+def _live_short_options(client) -> tuple[list[ShortOption] | None, str | None]:
+    """Every account's short options at Schwab now, or ``(None, reason)``."""
+    if not isinstance(client, ReadOnlySchwabClient):
+        return None, "not_available: the synthetic QA feed has no option positions."
+    try:
+        hashes = client.get_account_hashes()
+        return [o for account in hashes for o in client.get_short_options(account)], None
+    except Exception as exc:  # noqa: BLE001 — the journal's options are still worth returning.
+        logger.warning(
+            "mcp.positions",
+            extra={
+                "event": "mcp.positions",
+                "outcome": "failed",
+                "error_class": type(exc).__name__,
+            },
+        )
+        return None, "positions_unavailable: Schwab did not return positions. Try again later."
+
+
+def _schwab_only(
+    options: list[ShortOption], journal_held: Counter[_Contract]
+) -> list[dict]:
+    """Schwab's contracts the journal lacks, shaped like the journal's positions."""
+    known = Counter(journal_held)
+    rows = []
+    for option in options:
+        key = _contract(option.ticker, option.put_call, option.strike, option.expiration)
+        covered = min(known[key], option.contracts)
+        known[key] -= covered
+        if option.contracts > covered:
+            trade = {
+                "id": None,
+                "trade_type": f"sell_{option.put_call}",
+                "strike": option.strike,
+                "expiration": option.expiration,
+                "premium": option.average_price,
+                "quantity": option.contracts - covered,
+                "closed_at": None,
+            }
+            rows.append({"id": None, "ticker": option.ticker, "shares": 0, "trades": [trade]})
+    return rows
+
+
+def _open_option(
+    leg: dict,
+    feed_reason: str | None,
+    fetched: bool,
+    opened_at: str | None,
+    at_schwab: bool | None,
+    not_checked: str | None,
+) -> OpenOptionItem:
     premium, mark = leg["premium"], leg["current_mid"]
     if leg["dte"] < 0:
         # An expired contract has no price, whatever a chain might still show.
@@ -353,14 +476,29 @@ def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptio
         reasons["percent_of_max_profit_captured"] = reasons.get(
             "current_price", "no_credit: no premium was received to measure against."
         )
+    in_journal = leg["id"] is not None
+    if not in_journal:
+        reasons["opened_at"] = "not_in_journal: Schwab's positions do not say when it was sold."
+    if premium is None:
+        for name in ("premium_received_per_share", "premium_received_total"):
+            reasons[name] = "missing: Schwab sent no average price for this position."
+    if at_schwab is None:
+        reasons["at_schwab"] = not_checked
     return OpenOptionItem(
+        source="journal" if in_journal else "schwab_position",
+        at_schwab=at_schwab,
+        opened_at=opened_at,
         ticker=leg["ticker"],
         put_or_call=leg["type"],
         strike=leg["strike"],
         expiration=str(leg["expiration"])[:10],
         contracts=leg["quantity"],
         premium_received_per_share=premium,
-        premium_received_total=round(premium * OPTION_MULTIPLIER * leg["quantity"], 2),
+        premium_received_total=(
+            None
+            if premium is None
+            else round(premium * OPTION_MULTIPLIER * leg["quantity"], 2)
+        ),
         percent_of_max_profit_captured=None if captured is None else round(captured * 100, 2),
         **price,
     )
@@ -368,42 +506,72 @@ def _open_option(leg: dict, feed_reason: str | None, fetched: bool) -> OpenOptio
 
 def get_open_options(db: Session) -> OpenOptionsResponse:
     positions = journal.get_positions(db, status="open")
-    tickers = {
-        position["ticker"]
-        for position in positions
-        for trade in position["trades"]
-        if trade["trade_type"] in ("sell_put", "sell_call") and not trade["closed_at"]
-    }
     client, feed_reason = get_readonly_client(db)
+    held, not_checked = (
+        (None, feed_reason) if client is None else _live_short_options(client)
+    )
+    journal_held = _journal_contracts(positions)
+    notes = [
+        "Each option price is that contract's own last quote, so a thinly traded contract "
+        "can be older than its stock. Check price_status and quote_age_minutes."
+    ]
+    if held is None:
+        unmatched: Counter[_Contract] = Counter()
+        notes.append(
+            "journal_only: Schwab's positions could not be checked, so an option sold since "
+            "the last journal sync can be missing."
+        )
+    else:
+        unmatched = _short_contracts(held)
+        notes += _sync_note(db, journal_held, unmatched)
+        positions = [*positions, *_schwab_only(held, journal_held)]
+
+    opened_at = {t["id"]: t["opened_at"] for p in positions for t in p["trades"] if t["id"]}
+    tickers = {p["ticker"] for p in positions if _journal_contracts([p])}
     chains: dict[str, dict] = {}
     if client is not None:
         chains, _failed = _fetch_option_chains_parallel(
             tickers, schwab_configured=True, db=db, client=client
         )
-    legs = derive_open_legs(positions, {}, option_marks=build_option_leg_index(chains))
+    options = []
+    for leg in derive_open_legs(positions, {}, option_marks=build_option_leg_index(chains)):
+        at_schwab = None
+        if held is not None:
+            key = _contract(leg["ticker"], leg["type"], leg["strike"], leg["expiration"])
+            at_schwab = leg["id"] is None or unmatched[key] >= leg["quantity"]
+            if leg["id"] is not None:
+                unmatched[key] -= min(unmatched[key], leg["quantity"])
+        options.append(
+            _open_option(
+                leg,
+                feed_reason,
+                leg["ticker"] in chains,
+                opened_at.get(leg["id"]),
+                at_schwab,
+                not_checked,
+            )
+        )
     return OpenOptionsResponse(
         as_of=_now(),
-        source=f"{JOURNAL}; prices: {market_source()}",
-        notes=[
-            "Each option price is that contract's own last quote, so a thinly traded contract "
-            "can be older than its stock. Check price_status and quote_age_minutes."
-        ],
-        options=[_open_option(leg, feed_reason, leg["ticker"] in chains) for leg in legs],
+        source=f"{JOURNAL}{'' if held is None else ' and Schwab positions'}; "
+        f"prices: {market_source()}",
+        notes=notes,
+        options=options,
     )
 
 
 # --- get_cash ---
 
 
-def _live_balances(db: Session) -> tuple[list[CashBalance], str | None]:
-    """Read balances from Schwab now. Returns ``([], reason)`` when that fails."""
+def _live_accounts(db: Session) -> tuple[list[AccountSnapshot], str | None]:
+    """Read balances and short options from Schwab now. Returns ``([], reason)`` when that fails."""
     client, reason = get_readonly_client(db)
     if reason:
         return [], reason
     if not isinstance(client, ReadOnlySchwabClient):
         return [], "not_available: the synthetic QA feed has no account balances."
     try:
-        balances = client.get_cash_balances()
+        accounts = client.get_account_snapshots()
     except Exception as exc:  # noqa: BLE001 — the secured total is still worth returning.
         logger.warning(
             "mcp.balances",
@@ -414,9 +582,22 @@ def _live_balances(db: Session) -> tuple[list[CashBalance], str | None]:
             },
         )
         return [], "balances_unavailable: Schwab did not return balances. Try again later."
-    if not balances:
+    if not accounts:
         return [], "no_accounts: Schwab returned no accounts."
-    return balances, None
+    return accounts, None
+
+
+def _cash_securing(contracts: Counter[_Contract]) -> tuple[float, int]:
+    """``(cash securing the puts, how many expired puts were left out)``."""
+    secured, expired = 0.0, 0
+    for (_ticker, put_call, strike, expiration), count in contracts.items():
+        if put_call != "put":
+            continue
+        if compute_dte(expiration) < 0:
+            expired += count
+        else:
+            secured += strike * OPTION_MULTIPLIER * count
+    return round(secured, 2), expired
 
 
 def get_cash(db: Session) -> CashResponse:
@@ -424,71 +605,79 @@ def get_cash(db: Session) -> CashResponse:
         "Cash balances include the cash securing puts. Free cash is the balance less that cash.",
         "Every short put is treated as fully cash-secured, even in a margin account.",
     ]
-    secured, expired = 0.0, 0
-    for position in journal.get_positions(db, status="open"):
-        for trade in position["trades"]:
-            if trade["trade_type"] != "sell_put" or trade["closed_at"]:
-                continue
-            if compute_dte(trade["expiration"]) < 0:
-                expired += 1
-            else:
-                secured += trade["strike"] * OPTION_MULTIPLIER * trade["quantity"]
-    if expired:
-        notes.append(f"Left out {expired} expired put(s) still open in the journal.")
-    secured = round(secured, 2)
-
-    balances, unavailable = _live_balances(db)
+    journal_held = _journal_contracts(journal.get_positions(db, status="open"))
+    snapshots, unavailable = _live_accounts(db)
     balances_as_of = _now()
-    source = f"{JOURNAL}; balances: Schwab, read live"
-    schwab_connection = _schwab_connection_summary(db)
+    live = bool(snapshots) and all(s.short_options is not None for s in snapshots)
+    if live:
+        schwab_held = _short_contracts([o for s in snapshots for o in s.short_options])
+        secured, expired = _cash_securing(schwab_held)
+        notes += _sync_note(db, journal_held, schwab_held)
+    else:
+        secured, expired = _cash_securing(journal_held)
+        notes.append(
+            "journal_only: Schwab's positions could not be read, so the cash securing puts "
+            "comes from the journal. A put sold since the last journal sync is not counted, "
+            "and free cash would then be too high."
+        )
+    if expired:
+        where = "at Schwab" if live else "in the journal"
+        notes.append(f"Left out {expired} expired put(s) still open {where}.")
+    common: dict = {
+        "as_of": _now(),
+        "source": f"{'Schwab positions' if live else JOURNAL}; balances: Schwab, read live",
+        "notes": notes,
+        "cash_securing_puts_source": "schwab_positions" if live else "journal",
+        "total_cash_securing_puts": secured,
+        "schwab_connection": _schwab_connection_summary(db),
+    }
     if unavailable:
         return CashResponse(
-            as_of=_now(),
-            source=source,
-            notes=notes,
+            **common,
             accounts=[],
-            total_cash_securing_puts=secured,
             null_reasons=dict.fromkeys(
                 ("balances_as_of", "total_cash_balance", "total_free_cash"), unavailable
             ),
-            schwab_connection=schwab_connection,
         )
 
-    not_tracked = "not_tracked: the journal does not record which account a put is in."
     accounts = []
-    for number, account in enumerate(balances, start=1):
-        reasons = {"cash_securing_puts": not_tracked, "free_cash": not_tracked}
-        if account.cash is None:
+    for number, snapshot in enumerate(snapshots, start=1):
+        cash, reasons = snapshot.balance.cash, {}
+        account_secured = free = None
+        if cash is None:
             reasons["cash_balance"] = "missing: Schwab did not report cash for this account."
-        if account.account_type is None:
+            reasons["free_cash"] = reasons["cash_balance"]
+        if snapshot.short_options is None:
+            reasons["cash_securing_puts"] = reasons["free_cash"] = (
+                "positions_unavailable: Schwab did not return this account's positions, and "
+                "the journal does not record which account a put is in."
+            )
+        else:
+            account_secured, _ = _cash_securing(_short_contracts(snapshot.short_options))
+            if cash is not None:
+                free = round(cash - account_secured, 2)
+        if snapshot.balance.account_type is None:
             reasons["account_type"] = "missing: Schwab did not report an account type."
         accounts.append(
             CashAccountItem(
                 account=f"Account {number}",
-                account_type=account.account_type,
-                cash_balance=account.cash,
+                account_type=snapshot.balance.account_type,
+                cash_balance=cash,
+                cash_securing_puts=account_secured,
+                free_cash=free,
                 null_reasons=reasons,
             )
         )
 
-    if any(account.cash is None for account in balances):
+    if any(account.cash_balance is None for account in accounts):
         reason = "missing: at least one account has no cash balance."
         totals: dict = {
             "null_reasons": {"total_cash_balance": reason, "total_free_cash": reason}
         }
     else:
-        total = round(sum(account.cash for account in balances), 2)
+        total = round(sum(account.cash_balance for account in accounts), 2)
         totals = {"total_cash_balance": total, "total_free_cash": round(total - secured, 2)}
-    return CashResponse(
-        as_of=_now(),
-        source=source,
-        notes=notes,
-        balances_as_of=balances_as_of,
-        accounts=accounts,
-        total_cash_securing_puts=secured,
-        schwab_connection=schwab_connection,
-        **totals,
-    )
+    return CashResponse(**common, balances_as_of=balances_as_of, accounts=accounts, **totals)
 
 
 # --- get_trade_history ---

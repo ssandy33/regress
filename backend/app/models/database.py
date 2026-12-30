@@ -382,6 +382,30 @@ class McpOAuthPending(Base):
     used_at = Column(Integer, nullable=True)  # epoch seconds; set when consumed
 
 
+class JournalSyncState(Base):
+    """State and lock of the Schwab -> journal sync. One row, ``id`` 1.
+
+    ``lock_owner`` / ``lock_expires_at`` are a lease: a sync takes it with a single
+    conditional UPDATE, so two threads or processes can never both hold it, and one
+    that dies loses it when it expires. A new table, so ``create_all`` is the whole
+    migration and rollback is a manual ``DROP TABLE journal_sync_state``.
+    """
+
+    __tablename__ = "journal_sync_state"
+
+    id = Column(Integer, primary_key=True)
+    last_run_at = Column(String, nullable=True)  # ISO datetime
+    last_success_at = Column(String, nullable=True)  # ISO datetime
+    last_error = Column(Text, nullable=True)  # sanitized reason; NULL after a success
+    start_date = Column(String, nullable=True)  # YYYY-MM-DD; never read before this
+    cursor_date = Column(String, nullable=True)  # YYYY-MM-DD; read up to and including
+    last_imported = Column(Integer, nullable=True)
+    last_duplicates = Column(Integer, nullable=True)
+    last_skip_reasons = Column(Text, nullable=True)  # JSON object: reason -> count
+    lock_owner = Column(String, nullable=True)
+    lock_expires_at = Column(Integer, nullable=True)  # epoch seconds
+
+
 def init_db():
     """Create missing tables and run the equity-import schema migration.
 

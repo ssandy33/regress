@@ -2,17 +2,35 @@
 
 import logging
 import re
+import threading
 from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models.database import Position, Trade
 from app.models.schemas import PositionCreate, TradeCreate
 from app.services.journal import create_position, create_trade
 from app.services.positions import recompute_position_state
+from app.services.realized_pnl_schwab import TRADER_TZ, _read_window
 from app.services.schwab_client import SchwabClient
+from app.services.schwab_mapping import (
+    OPENING_TYPES,
+    JournalOption,
+    local_day,
+    map_transactions,
+)
 
 logger = logging.getLogger(__name__)
+
+# The background sync, the API import and the CSV import can run at the same time. Each
+# checks for duplicates and then inserts, so only one may do that at a time.
+_import_lock = threading.Lock()
+
+# Schwab returns at most a year of transactions per call.
+_MAX_WINDOW = timedelta(days=360)
 
 # Schwab instruction + putCall → journal trade_type.
 #
@@ -34,16 +52,20 @@ _INSTRUCTION_MAP = {
 
 
 def map_schwab_transaction(txn: dict) -> dict | None:
-    """Map a Schwab transaction dict to journal trade fields.
+    """Map a transaction whose option item carries an ``instruction``.
 
-    Returns None for non-option or unrecognized transactions.
+    Returns None for anything else. The live Trader API sends ``positionEffect`` and
+    signed amounts instead; :mod:`app.services.schwab_mapping` reads those.
     """
-    transfer_items = txn.get("transferItems", [])
-    if not transfer_items:
-        return None
+    for item in txn.get("transferItems") or []:
+        mapped = _map_instruction_item(txn, item)
+        if mapped:
+            return mapped
+    return None
 
-    item = transfer_items[0]
-    instrument = item.get("instrument", {})
+
+def _map_instruction_item(txn: dict, item: dict) -> dict | None:
+    instrument = item.get("instrument") or {}
 
     if instrument.get("assetType") != "OPTION":
         return None
@@ -165,8 +187,9 @@ def is_duplicate(
 ) -> bool:
     """Check if a matching trade already exists in the journal.
 
-    Option rows dedup on the historical 5-tuple ``(ticker, strike, expiration,
-    trade_type, opened_at)`` — byte-for-byte unchanged.
+    Option rows dedup on the 5-tuple ``(ticker, strike, expiration, trade_type,
+    opened_at)``. When either side has only a date (CSV exports do), the day is
+    compared: the same fill can arrive once from a CSV and once from the API.
 
     Equity / dividend rows (``trade_type`` in :data:`_EQUITY_TRADE_TYPES`) carry
     ``strike=None`` / ``expiration=None``, so that 5-tuple collapses to
@@ -184,9 +207,16 @@ def is_duplicate(
         .filter(
             Position.ticker == ticker,
             Trade.trade_type == trade_type,
-            Trade.opened_at == opened_at,
         )
     )
+    if trade_type in _EQUITY_TRADE_TYPES:
+        query = query.filter(Trade.opened_at == opened_at)
+    elif len(opened_at) == 10:
+        query = query.filter(func.substr(Trade.opened_at, 1, 10) == opened_at)
+    else:
+        query = query.filter(
+            or_(Trade.opened_at == opened_at, Trade.opened_at == opened_at[:10])
+        )
 
     # Strike / expiration: ``.is_(None)`` when absent (equity rows), else ``==``.
     query = query.filter(
@@ -398,7 +428,7 @@ def build_preview(
     unmatched = 0
     assignment_legs = 0
     for idx, mapped in enumerate(mapped_trades):
-        dup = is_duplicate(
+        dup = mapped.get("already_journaled") or is_duplicate(
             db,
             mapped["ticker"],
             mapped.get("strike"),
@@ -441,7 +471,38 @@ def build_preview(
     }
 
 
-def execute_mapped_import(
+def _find_position(db: Session, mapped: dict) -> Position | None:
+    """The position a trade belongs to.
+
+    A trade that closes an option goes where that option was opened, even if the
+    position has since been closed by the calendar. Anything else goes to the ticker's
+    open position.
+    """
+    positions = db.query(Position).filter(Position.ticker == mapped["ticker"])
+    newest_first = Position.opened_at.desc()
+    if mapped["trade_type"] not in OPENING_TYPES | _EQUITY_TRADE_TYPES:
+        opened_here = (
+            positions.join(Trade, Trade.position_id == Position.id)
+            .filter(
+                Trade.trade_type.in_(OPENING_TYPES),
+                Trade.strike == mapped.get("strike"),
+                Trade.expiration == mapped.get("expiration"),
+            )
+            .order_by(Trade.closed_at.is_not(None), Position.status != "open", newest_first)
+            .first()
+        )
+        if opened_here:
+            return opened_here
+    return positions.filter(Position.status == "open").order_by(newest_first).first()
+
+
+def execute_mapped_import(db: Session, mapped_trades: list[dict]) -> dict:
+    """Persist mapped trades, one import at a time. See :func:`_import_mapped`."""
+    with _import_lock:
+        return _import_mapped(db, mapped_trades)
+
+
+def _import_mapped(
     db: Session,
     mapped_trades: list[dict],
 ) -> dict:
@@ -499,7 +560,7 @@ def execute_mapped_import(
         ticker = mapped["ticker"]
         trade_type = mapped["trade_type"]
 
-        if is_duplicate(
+        if mapped.get("already_journaled") or is_duplicate(
             db,
             ticker,
             mapped.get("strike"),
@@ -549,12 +610,7 @@ def execute_mapped_import(
             )
             continue
 
-        position = (
-            db.query(Position)
-            .filter(Position.ticker == ticker, Position.status == "open")
-            .order_by(Position.opened_at.desc())
-            .first()
-        )
+        position = _find_position(db, mapped)
         if position is None:
             # Neutral initial state — the recomputer below overwrites these
             # from the trade ledger once the batch finishes inserting.
@@ -610,46 +666,96 @@ def execute_mapped_import(
     }
 
 
-def preview_import(db: Session, start_date: str, end_date: str) -> dict:
-    """Preview Schwab transactions for import.
+@dataclass
+class SchwabTrades:
+    """Trades read from every linked account, mapped for the journal."""
 
-    Returns dict with account info, trade list, and duplicate counts.
+    trades: list[dict]
+    skipped: Counter
+    account_numbers: list[str]
+
+
+def _instruction_trades(raws: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split off transactions with an ``instruction``: ``(their trades, the other raws)``."""
+    trades: list[dict] = []
+    others: list[dict] = []
+    for raw in raws:
+        items = raw.get("transferItems") or []
+        mapped = [m for m in (_map_instruction_item(raw, item) for item in items) if m]
+        trades += mapped
+        if not mapped:
+            others.append(raw)
+    return trades, others
+
+
+def _journal_options(db: Session) -> list[JournalOption]:
+    rows = (
+        db.query(Trade, Position.ticker)
+        .join(Position, Trade.position_id == Position.id)
+        .filter(Trade.strike.is_not(None), Trade.expiration.is_not(None))
+    )
+    return [
+        JournalOption(
+            ticker=ticker,
+            trade_type=trade.trade_type,
+            strike=trade.strike,
+            expiration=trade.expiration[:10],
+            contracts=trade.quantity,
+            opened_at=trade.opened_at,
+        )
+        for trade, ticker in rows
+    ]
+
+
+def read_schwab_trades(db: Session, start_date: str, end_date: str) -> SchwabTrades:
+    """Read every linked account from ``start_date`` through all of ``end_date``.
+
+    The days are the trader's (Arizona). Only reads: nothing is saved.
     """
     client = SchwabClient()
-    account_numbers = client.get_account_numbers()
+    start = datetime.combine(date.fromisoformat(start_date), datetime.min.time(), TRADER_TZ)
+    last_day = datetime.combine(date.fromisoformat(end_date), datetime.max.time(), TRADER_TZ)
+    # A bare end date would mean midnight, which leaves out that whole day.
+    end = min(last_day, datetime.now(TRADER_TZ))
+    trades: list[dict] = []
+    raws_by_account: list[list[dict]] = []
+    numbers: list[str] = []
+    for account in client.get_account_numbers():
+        numbers.append(account.get("accountNumber", ""))
+        raws: list[dict] = []
+        since = start
+        while since < end:
+            until = min(since + _MAX_WINDOW, end)
+            raws += _read_window(client, account.get("hashValue", ""), since, until)
+            since = until + timedelta(milliseconds=1)
+        mapped, others = _instruction_trades(raws)
+        trades += mapped
+        raws_by_account.append(others)
+    mapped, skipped = map_transactions(raws_by_account, _journal_options(db))
+    return SchwabTrades(trades + mapped, skipped, numbers)
 
-    if not account_numbers:
-        return {
-            "account_number": "",
-            "trades": [],
-            "total": 0,
-            "duplicates": 0,
-            "new_count": 0,
-        }
 
-    account = account_numbers[0]
-    account_hash = account.get("hashValue", "")
-    account_number = account.get("accountNumber", "")
+def newest_trade_day(db: Session, today: date) -> date | None:
+    """The day of the newest trade in the journal. Dates after ``today`` are ignored."""
+    days = (local_day(opened_at) for (opened_at,) in db.query(Trade.opened_at))
+    return max((day for day in days if day and day <= today), default=None)
 
-    transactions = client.get_transactions(account_hash, start_date, end_date)
-    mapped_trades = [m for m in (map_schwab_transaction(t) for t in transactions) if m]
-    return build_preview(db, mapped_trades, account_number=account_number)
+
+def preview_import(db: Session, start_date: str, end_date: str) -> dict:
+    """Preview Schwab transactions for import, from every linked account.
+
+    Returns dict with the masked accounts, trade list, and duplicate counts.
+    """
+    read = read_schwab_trades(db, start_date, end_date)
+    preview = build_preview(db, read.trades)
+    preview["account_number"] = ", ".join(f"****{number[-4:]}" for number in read.account_numbers)
+    return preview
 
 
 def execute_import(db: Session, start_date: str, end_date: str) -> dict:
-    """Import Schwab transactions into the journal.
+    """Import every linked account's Schwab transactions into the journal.
 
     Creates positions as needed and logs trades. Strategy labels are derived
     by the recomputer (issue #131) — there is no per-import strategy override.
     """
-    client = SchwabClient()
-    account_numbers = client.get_account_numbers()
-
-    if not account_numbers:
-        return {"imported": 0, "skipped_duplicates": 0, "positions_created": 0}
-
-    account = account_numbers[0]
-    account_hash = account.get("hashValue", "")
-    transactions = client.get_transactions(account_hash, start_date, end_date)
-    mapped_trades = [m for m in (map_schwab_transaction(t) for t in transactions) if m]
-    return execute_mapped_import(db, mapped_trades)
+    return execute_mapped_import(db, read_schwab_trades(db, start_date, end_date).trades)
