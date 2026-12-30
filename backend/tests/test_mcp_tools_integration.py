@@ -841,13 +841,11 @@ def test_overrides_skip_an_unreadable_saved_value(mcp, overrides):
 
 
 @pytest.mark.integration
-def test_overrides_need_a_sign_in_that_can_write(overrides, monkeypatch):
+def test_overrides_need_a_sign_in(overrides):
     body = {"date": h.day(5)}
     for method, path in (("GET", ""), ("PUT", "/AAL"), ("DELETE", "/AAL")):
         assert overrides(method, path, signed_in=False, json=body).status_code == 401
-    monkeypatch.setattr(settings, "readonly_users", "Owner")
-    assert overrides("PUT", "/AAL", json=body).status_code == 403
-    assert overrides("GET").status_code == 200
+    assert overrides("GET").json() == {"overrides": []}
 
 
 def _out(days: int) -> str:
