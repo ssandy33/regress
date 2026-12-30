@@ -2,9 +2,11 @@
 
 import hashlib
 import logging
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import httpx
+import jwt
 import pytest
 
 from app.config import settings
@@ -18,6 +20,7 @@ from app.services.schwab_client import SchwabClient, SchwabClientError
 from . import mcp_helpers as h
 
 REAL_GET_ACCOUNTS = SchwabClient.get_accounts
+REAL_GET_OPTION_CHAIN = SchwabClient.get_option_chain
 
 READ_ONLY_TOOLS = {
     "get_positions": {},
@@ -339,7 +342,90 @@ def test_scan_covered_call_uses_held_basis(mcp):
     )["structuredContent"]
     apple, ford = body["results"]
     assert apple["candidates"][0]["strike"] == 170.0
-    assert ford["null_reasons"]["current_price"].startswith("no_cost_basis")
+    # F is on the watchlist and has an open put, but no shares.
+    assert ford["null_reasons"]["current_price"].startswith("not_held")
+
+
+def _hold(mcp, *holdings):
+    """Add open positions as ``(ticker, shares)``, each share costing $10."""
+    with mcp.sessions() as db:
+        db.add_all(
+            Position(
+                id=f"h{index}", ticker=ticker, shares=shares, broker_cost_basis=shares * 10.0,
+                strategy="wheel", opened_at=h.iso(days=-60),
+            )
+            for index, (ticker, shares) in enumerate(holdings)
+        )
+        db.commit()
+
+
+def _scan_calls(mcp, **arguments):
+    result = mcp("scan_option_chain", strategy="covered_call", **arguments)
+    assert not result.get("isError"), result
+    body = result["structuredContent"]
+    assert _nulls_without_reason(body) == []
+    return body, {item["ticker"]: item for item in body["results"]}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("arguments", [{}, {"tickers": []}, {"tickers": None}])
+def test_covered_calls_scan_everything_held_off_the_watchlist(mcp, arguments):
+    h.seed(mcp.sessions)
+    _hold(mcp, ("BB", 100), ("PLUG", 60), ("PLUG", 60), ("SOFI", 50))
+    body, results = _scan_calls(mcp, **arguments)
+    assert {ticker: item["scan_reason"] for ticker, item in results.items()} == {
+        "AAPL": "held_shares: 100 shares held",
+        "BB": "held_shares: 100 shares held",
+        "PLUG": "held_shares: 120 shares held",
+    }
+    assert {item["status"] for item in results.values()} == {"scanned"}
+    assert results["BB"]["cost_basis_per_share"] == 10.0
+    assert "the watchlist is only for put candidates" in body["notes"][0]
+    assert "watchlist" not in body["source"]
+
+
+@pytest.mark.integration
+def test_covered_calls_for_named_tickers_need_100_shares(mcp):
+    h.seed(mcp.sessions)
+    _hold(mcp, ("BB", 100), ("SOFI", 50))
+    _body, results = _scan_calls(mcp, tickers=["bb", "SOFI", "TSLA"])
+    assert (results["BB"]["status"], results["SOFI"]["status"]) == ("scanned", "not_scanned")
+    assert results["SOFI"]["scan_reason"] is None
+    assert results["SOFI"]["null_reasons"]["scan_reason"] == (
+        "insufficient_shares: you hold 50 shares; a covered call needs 100."
+    )
+    assert results["TSLA"]["null_reasons"]["current_price"].startswith("not_held")
+
+
+@pytest.mark.integration
+def test_covered_calls_stop_at_the_scan_limit_and_say_so(mcp, monkeypatch):
+    monkeypatch.setattr(data, "MAX_SCAN_TICKERS", 2)
+    h.seed(mcp.sessions)
+    _hold(mcp, ("SOFI", 100), ("BB", 100))
+    body, results = _scan_calls(mcp)
+    assert list(results) == ["AAPL", "BB"]
+    assert "Only the first 2 alphabetically were scanned" in body["notes"][1]
+    assert "SOFI" in body["notes"][1]
+
+
+@pytest.mark.integration
+def test_covered_calls_with_nothing_held(mcp):
+    body, results = _scan_calls(mcp)
+    assert results == {}
+    assert "nothing was scanned" in body["notes"][1]
+
+
+@pytest.mark.integration
+def test_puts_still_need_tickers_on_the_watchlist(mcp):
+    h.seed(mcp.sessions)
+    _hold(mcp, ("BB", 100))
+    body = mcp("scan_option_chain", tickers=["F", "BB"])["structuredContent"]
+    ford, blackberry = body["results"]
+    assert (ford["status"], ford["scan_reason"]) == ("scanned", "watchlist")
+    assert blackberry["null_reasons"]["scan_reason"].startswith("not_on_watchlist")
+    missing = mcp("scan_option_chain")
+    assert missing["isError"]
+    assert "Give at least one ticker" in missing["content"][0]["text"]
 
 
 @pytest.mark.integration
@@ -587,11 +673,33 @@ def test_scan_fetches_a_missing_earnings_date_without_saving_it(mcp, monkeypatch
 
 
 @pytest.mark.integration
+def test_scan_ignores_an_empty_answer_saved_under_the_old_cache_key(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    with mcp.sessions() as db:
+        db.add(AppSetting(key="av_earnings:F", value=f"{h.iso()}|"))
+        db.commit()
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
+    response = Mock(text=f"symbol,reportDate\nF,{h.day(25)}", headers={})
+    monkeypatch.setattr(alpha_vantage_client.requests, "get", Mock(return_value=response))
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["next_earnings_date"] == h.day(25)
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "key,fetch,reason",
     [
         ("", {}, "no_api_key"),
-        ("key", {"side_effect": httpx.ConnectError("down")}, "earnings_unavailable"),
+        ("key", {"side_effect": httpx.ConnectError("down")}, "lookup_failed: network error ConnectError"),
+        (
+            "key",
+            {
+                "return_value": Mock(
+                    text="symbol,name,reportDate\nI,n,f", headers={"content-type": "application/x-download"}
+                )
+            },
+            "lookup_failed: Alpha Vantage refused the request",
+        ),
         (
             "key",
             {"return_value": Mock(text="symbol,reportDate", headers={"content-type": "text/csv"})},
@@ -606,6 +714,220 @@ def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, r
     (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
     assert ford["status"] == "scanned"
     assert ford["null_reasons"]["next_earnings_date"].startswith(reason)
+    assert ford["next_earnings_date_status"] == "unknown"
+
+
+def _fake_alpha_vantage(monkeypatch, calendar: str, reported=()):
+    """Answer EARNINGS_CALENDAR with ``calendar`` and EARNINGS with ``reported`` dates."""
+
+    def get(_url, params, **_kwargs):
+        if params["function"] == "EARNINGS_CALENDAR":
+            return Mock(text=calendar, headers={"content-type": "application/x-download"})
+        rows = [{"reportedDate": day} for day in reported]
+        return Mock(json=lambda: {"quarterlyEarnings": rows})
+
+    fetch = Mock(side_effect=get)
+    monkeypatch.setattr(alpha_vantage_client, "get_alpha_vantage_api_key", lambda: "key")
+    monkeypatch.setattr(alpha_vantage_client.requests, "get", fetch)
+    return fetch
+
+
+_REFUSED_CALENDAR = "symbol,name,reportDate\nI,n,f"
+
+
+@pytest.mark.integration
+def test_scan_estimates_earnings_when_the_calendar_is_refused(mcp, monkeypatch):
+    h.seed(mcp.sessions)
+    # 364 days after the oldest report is day 32, two days after the only expiration.
+    reported = [h.day(offset) for offset in (-332, -241, -150, -59)]
+    fetch = _fake_alpha_vantage(monkeypatch, _REFUSED_CALENDAR, reported)
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["next_earnings_date"] == h.day(32)
+    assert ford["next_earnings_date_status"] == "estimated"
+    assert "same quarter last year + 364 days" in ford["next_earnings_date_note"]
+    assert ford["null_reasons"]["next_earnings_date"].startswith("lookup_failed: Alpha Vantage")
+    assert ford["candidates"] == []
+    assert ford["expirations_near_earnings"] == [h.day(30)]
+
+    mcp("scan_option_chain", tickers=["F"])
+    functions = [call.kwargs["params"]["function"] for call in fetch.call_args_list]
+    assert functions.count("EARNINGS") == 1  # kept in memory
+    with mcp.sessions() as db:
+        assert not [key for (key,) in db.query(AppSetting.key) if key.startswith("av_")]
+
+
+@pytest.mark.integration
+def test_scan_confirmed_and_overridden_earnings_dates(mcp, overrides, monkeypatch):
+    h.seed(mcp.sessions)
+    _fake_alpha_vantage(monkeypatch, f"symbol,reportDate\nF,{h.day(60)}")
+
+    def scan():
+        (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+        assert _nulls_without_reason(ford) == []
+        assert "next_earnings_date" not in ford["null_reasons"]
+        return ford["next_earnings_date_status"], ford["next_earnings_date"], len(ford["candidates"])
+
+    def override(offset):
+        assert overrides("PUT", "/f", json={"date": h.day(offset)}).status_code == 200
+
+    assert scan() == ("confirmed", h.day(60), 1)
+    override(33)
+    assert scan() == ("override", h.day(33), 0)
+    override(-1)
+    assert scan() == ("confirmed", h.day(60), 1)
+
+
+# --- The REST API that sets the overrides ---
+
+
+@pytest.fixture()
+def overrides(mcp, monkeypatch):
+    """Call ``/api/settings/earnings-overrides`` on the same app, signed in."""
+    secret = "a-secret-for-this-test-of-32-bytes"
+    monkeypatch.setattr(settings, "nextauth_secret", secret)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=5)
+    token = jwt.encode({"sub": "1", "username": "Owner", "exp": expires}, secret)
+
+    def call(method, path="", signed_in=True, **kwargs):
+        headers = {"Authorization": f"Bearer {token}"} if signed_in else {}
+        url = f"/api/settings/earnings-overrides{path}"
+        return mcp.client.request(method, url, headers=headers, **kwargs)
+
+    return call
+
+
+@pytest.mark.integration
+def test_overrides_set_replace_list_and_delete(overrides):
+    assert overrides("GET").json() == {"overrides": []}
+    overrides("PUT", "/aal", json={"date": h.day(5)})
+    overrides("PUT", "/BRK.B", json={"date": h.day(-1)})
+    response = overrides("PUT", "/AAL", json={"date": h.day(20)})
+    saved = [
+        {"ticker": "AAL", "date": h.day(20), "active": True},
+        {"ticker": "BRK.B", "date": h.day(-1), "active": False},
+    ]
+    assert response.status_code == 200
+    assert response.json() == overrides("GET").json() == {"overrides": saved}
+
+    for _ in range(2):  # deleting again changes nothing
+        response = overrides("DELETE", "/aal")
+        assert (response.status_code, response.json()) == (200, {"overrides": saved[1:]})
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "ticker, body",
+    [
+        ("AAL", {"date": "01/26/2027"}),
+        ("AAL", {"date": "2027-02-30"}),
+        ("AAL", {"date": "20270126"}),
+        ("AAL", {"date": "2027-W04-2"}),
+        ("AAL", {"date": 1800000000}),
+        ("AAL", {}),
+        ("A$L", {"date": "2027-01-26"}),
+        ("TOOLONGTICKER", {"date": "2027-01-26"}),
+    ],
+)
+def test_overrides_refuse_bad_input(overrides, ticker, body):
+    assert overrides("PUT", f"/{ticker}", json=body).status_code == 422
+    assert overrides("GET").json() == {"overrides": []}
+
+
+@pytest.mark.integration
+def test_overrides_skip_an_unreadable_saved_value(mcp, overrides):
+    with mcp.sessions() as db:
+        db.add(AppSetting(key="earnings_override:AAL", value="soon"))
+        db.commit()
+    assert overrides("GET").json() == {"overrides": []}
+
+
+@pytest.mark.integration
+def test_overrides_need_a_sign_in_that_can_write(overrides, monkeypatch):
+    body = {"date": h.day(5)}
+    for method, path in (("GET", ""), ("PUT", "/AAL"), ("DELETE", "/AAL")):
+        assert overrides(method, path, signed_in=False, json=body).status_code == 401
+    monkeypatch.setattr(settings, "readonly_users", "Owner")
+    assert overrides("PUT", "/AAL", json=body).status_code == 403
+    assert overrides("GET").status_code == 200
+
+
+def _out(days: int) -> str:
+    """A date ``days`` from today by the local clock, which is what the scanner counts from."""
+    return (date.today() + timedelta(days=days)).isoformat()
+
+
+def _put_chain(*days_out):
+    contract = {"strikePrice": 12.0, "mark": 0.25, "bid": 0.24, "ask": 0.26, "delta": -0.25,
+                "openInterest": 5000, "totalVolume": 100}
+    return {
+        "status": "SUCCESS",
+        "underlying": {"last": 13.0, "quoteTime": h.ms_ago(minutes=1)},
+        "callExpDateMap": {},
+        "putExpDateMap": {f"{_out(d)}:{d}": {"12.0": [dict(contract)]} for d in days_out},
+    }
+
+
+@pytest.fixture()
+def monthly_expirations(monkeypatch):
+    """Schwab's HTTP chain endpoint for a stock with expirations 16, 51 and 79 days out."""
+    requests_made = []
+
+    def get(_url, params, **_kwargs):
+        requests_made.append(params)
+        chain = _put_chain(
+            *(d for d in (16, 51, 79) if params["fromDate"] <= _out(d) <= params["toDate"])
+        )
+        return Mock(json=lambda: chain, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(SchwabClient, "get_option_chain", REAL_GET_OPTION_CHAIN)
+    monkeypatch.setattr(schwab_client.httpx, "get", get)
+    return requests_made
+
+
+@pytest.mark.integration
+def test_scan_without_expirations_in_the_window_lists_the_nearest(mcp, monthly_expirations):
+    h.seed(mcp.sessions)
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["status"] == "not_scanned"
+    assert ford["null_reasons"]["current_price"] == (
+        "no_expirations_in_window: no expirations between 21 and 45 days out. "
+        f"Nearest: {_out(16)} (16 DTE), {_out(51)} (51 DTE)."
+    )
+    assert ford["nearest_expirations"] == [
+        {"expiration": _out(16), "days_to_expiration": 16},
+        {"expiration": _out(51), "days_to_expiration": 51},
+    ]
+    assert len(monthly_expirations) == 2  # an empty window is an answer, so it is not retried
+
+    wider = mcp("scan_option_chain", tickers=["F"], min_days_to_expiration=0,
+                max_days_to_expiration=120)["structuredContent"]["results"][0]
+    assert (wider["status"], wider["nearest_expirations"]) == ("scanned", [])
+
+
+@pytest.mark.integration
+def test_scan_with_only_out_of_window_expirations_returned(mcp, monkeypatch):
+    """A feed that ignores the requested dates, like the QA one, gives the same answer."""
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(SchwabClient, "get_option_chain", lambda *_a, **_k: _put_chain(16, 51))
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["null_reasons"]["scanned_at"].startswith("no_expirations_in_window")
+    assert [e["days_to_expiration"] for e in ford["nearest_expirations"]] == [16, 51]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "error", [SchwabClientError("secret detail"), SchwabAuthError("secret detail")]
+)
+def test_failed_scan_names_the_error_class_only(mcp, monkeypatch, caplog, error):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(SchwabClient, "get_option_chain", Mock(side_effect=error))
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["null_reasons"]["current_price"] == (
+        f"scan_failed: {type(error).__name__} while loading the option chain."
+    )
+    assert ford["nearest_expirations"] == []
+    (record,) = [r for r in caplog.records if getattr(r, "event", "") == "mcp.scan_ticker"]
+    assert record.error_class == "OptionScannerError"
 
 
 # --- Watchlist tools (get / add / remove) ---

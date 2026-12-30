@@ -943,3 +943,79 @@ class TestCoveredCallDistanceRule:
         assert not any(r.startswith("fails_10pct_rule") for r in reasons)
         assert not any(r.startswith("below_cost_basis") for r in reasons)
         assert any(r.startswith("itm_put") for r in reasons)
+
+
+# --- No expirations inside the date window ---
+
+from datetime import date  # noqa: E402
+
+from app.services.options_scanner import (  # noqa: E402
+    NoExpirationsInWindowError,
+    nearest_expirations,
+)
+from app.services.schwab_client import EmptyOptionChainError, SchwabClientError  # noqa: E402
+
+_JAN_15, _JAN_22, _FEB_19, _MAR_19 = "2027-01-15", "2027-01-22", "2027-02-19", "2027-03-19"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "expirations, expected",
+    [
+        ([_MAR_19, _JAN_15, _FEB_19], [(_JAN_15, 16), (_FEB_19, 51)]),
+        ([_FEB_19, _MAR_19], [(_FEB_19, 51), (_MAR_19, 79)]),
+        ([_JAN_15], [(_JAN_15, 16)]),
+        ([_JAN_15, _JAN_22, _FEB_19], []),  # Jan 22 is inside the window
+        (["2026-12-18"], []),  # already expired
+        ([], []),
+    ],
+)
+def test_nearest_expirations(expirations, expected):
+    keys = [f"{expiration}:0" for expiration in expirations]
+    found = nearest_expirations(keys, 21, 45, date(2026, 12, 30))
+    assert [(e.expiration, e.days_to_expiration) for e in found] == expected
+
+
+def _chain_client(window, wide):
+    """A client that answers the dated request with ``window`` and the wide one with ``wide``."""
+    client = MagicMock()
+    client.get_option_chain.side_effect = [window, wide]
+    client.get_quote.return_value = {"lastPrice": 14.0}
+    return client
+
+
+def _chain_at(dte):
+    return _make_schwab_chain_response(
+        underlying_price=14.0,
+        contracts=[_make_schwab_contract(strike=10.0, dte=dte)],
+        contract_type="put",
+        dte=dte,
+    )
+
+
+@pytest.mark.unit
+def test_scan_names_the_nearest_expirations_when_the_window_is_empty(csp_request):
+    csp_request.min_dte, csp_request.max_dte = 21, 45
+    client = _chain_client(EmptyOptionChainError("empty", failed=False), _chain_at(51))
+    with pytest.raises(NoExpirationsInWindowError) as raised:
+        OptionScanner(client=client, earnings_lookup=lambda _t: None).scan(csp_request)
+    assert [e.days_to_expiration for e in raised.value.nearest] == [51]
+    assert "no expirations between 21 and 45 days out" in str(raised.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "wide",
+    [
+        EmptyOptionChainError("empty", failed=True),
+        SchwabClientError("down", status_code=500),
+        _chain_at(30),  # contradicts the first answer, so the first one was a fault
+    ],
+    ids=["no_options_at_all", "second_request_fails", "window_was_not_empty"],
+)
+def test_empty_chain_is_still_an_error_when_nothing_explains_it(csp_request, wide):
+    csp_request.min_dte, csp_request.max_dte = 21, 45
+    client = _chain_client(EmptyOptionChainError("empty", failed=True), wide)
+    with pytest.raises(OptionScannerError) as raised:
+        OptionScanner(client=client, earnings_lookup=lambda _t: None).scan(csp_request)
+    assert not isinstance(raised.value, NoExpirationsInWindowError)

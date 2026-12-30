@@ -10,6 +10,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from app.services.earnings_dates import EarningsDateStatus
 from app.services.quote_freshness import PriceStatus
 from app.services.rules_config import RulesConfig
 
@@ -202,9 +203,21 @@ class ScanCandidate(WithReasons):
     breakeven: Optional[float] = None
 
 
+class ScanExpiration(BaseModel):
+    expiration: str
+    days_to_expiration: int
+
+
 class ScanTickerResult(WithPriceStatus):
     ticker: str
     status: Literal["scanned", "not_scanned"]
+    scan_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why this ticker qualified: 'watchlist' for puts, 'held_shares: N shares held' for "
+            "covered calls. Null when it did not qualify; null_reasons says why."
+        ),
+    )
     current_price: Optional[float] = Field(
         default=None, description="The stock price. price_status describes this price."
     )
@@ -212,7 +225,32 @@ class ScanTickerResult(WithPriceStatus):
         default=None, description="When the stock price was quoted (UTC)."
     )
     scanned_at: Optional[str] = None
-    next_earnings_date: Optional[str] = None
+    next_earnings_date: Optional[str] = Field(
+        default=None,
+        description=(
+            "The date the earnings buffer was measured from. Check next_earnings_date_status: "
+            "it can be an estimate. When Alpha Vantage gave no date, null_reasons says why even "
+            "if an estimate is returned here."
+        ),
+    )
+    next_earnings_date_status: EarningsDateStatus = Field(
+        default="unknown",
+        description=(
+            "confirmed: listed in Alpha Vantage's earnings calendar. override: set by hand in "
+            "Regress. estimated: projected from past report dates, not announced. unknown: no "
+            "date, so no strike was filtered for earnings."
+        ),
+    )
+    next_earnings_date_note: Optional[str] = Field(
+        default=None, description="Where the earnings date comes from, or why there is none."
+    )
+    expirations_near_earnings: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Expirations left out because they fall within entry.earnings_buffer_days of "
+            "next_earnings_date, before or after it."
+        ),
+    )
     cost_basis_per_share: Optional[float] = Field(
         default=None,
         description=(
@@ -224,6 +262,13 @@ class ScanTickerResult(WithPriceStatus):
     rejection_counts: dict[str, int] = Field(
         default_factory=dict,
         description="Why strikes were rejected, from the first 50 rejected strikes.",
+    )
+    nearest_expirations: list[ScanExpiration] = Field(
+        default_factory=list,
+        description=(
+            "The closest expirations outside the date window. Filled only when the reason is "
+            "no_expirations_in_window; to scan one, widen the days-to-expiration limits."
+        ),
     )
 
 

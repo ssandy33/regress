@@ -464,6 +464,34 @@ only, supports `dry_run` for a validate-only preview), and `add_to_watchlist` /
 `remove_from_watchlist` (edit the watchlist only; `add_to_watchlist` checks the ticker
 with Schwab first).
 
+**What an option scan covers**
+
+- `cash_secured_put` scans the tickers you name, and only those on your Regress watchlist.
+- `covered_call` scans every stock you hold 100 or more shares of (up to 20 at a time).
+  Name tickers to scan only some of them. The watchlist plays no part.
+
+**Earnings dates in option scans**
+
+`scan_option_chain` leaves out expirations within the earnings buffer (a saved trading
+rule, 7 days by default) of the next earnings date. `next_earnings_date_status` says where
+that date comes from, in order of preference:
+
+| Status | Source |
+|--------|--------|
+| `override` | A date you set by hand. Ignored once it has passed. |
+| `confirmed` | Alpha Vantage's earnings calendar. |
+| `estimated` | Projected from past report dates: the same quarter last year plus 364 days, or the usual gap between reports. Not announced by the company. |
+| `unknown` | None of the above, so nothing was filtered for earnings. |
+
+Set, list and remove your own dates with the signed-in REST API. The connector only reads
+them, and the scanner in the web app does not use them:
+
+```
+GET    /api/settings/earnings-overrides
+PUT    /api/settings/earnings-overrides/AAL   {"date": "2027-01-26"}
+DELETE /api/settings/earnings-overrides/AAL
+```
+
 **Reading and writing are approved separately**
 
 Each kind of writing is gated by its own OAuth scope (`rules:write` for the trading
