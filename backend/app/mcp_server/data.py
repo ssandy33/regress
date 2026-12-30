@@ -68,7 +68,11 @@ from app.services.dashboard_legs import (
     compute_dte,
     derive_open_legs,
 )
-from app.services.options_scanner import OptionScanner, evaluate_watchlist_gate
+from app.services.options_scanner import (
+    NoExpirationsInWindowError,
+    OptionScanner,
+    evaluate_watchlist_gate,
+)
 from app.mcp_auth.config import public_url
 from app.models.database import AppSetting
 from app.services.quote_freshness import assess_quote
@@ -661,7 +665,7 @@ def _clean_tickers(tickers: list[str]) -> list[str]:
     return cleaned
 
 
-def _not_scanned(ticker: str, reason: str) -> ScanTickerResult:
+def _not_scanned(ticker: str, reason: str, **fields) -> ScanTickerResult:
     return ScanTickerResult(
         ticker=ticker,
         status="not_scanned",
@@ -671,6 +675,15 @@ def _not_scanned(ticker: str, reason: str) -> ScanTickerResult:
             "next_earnings_date": reason,
             "cost_basis_per_share": reason,
         },
+        **fields,
+    )
+
+
+def _no_expirations(error: NoExpirationsInWindowError) -> ScanTickerResult:
+    return _not_scanned(
+        error.ticker,
+        f"no_expirations_in_window: {error.explanation}",
+        nearest_expirations=[vars(expiration) for expiration in error.nearest],
     )
 
 
@@ -721,6 +734,12 @@ def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
     scanner = OptionScanner(client=client, earnings_lookup=lambda _ticker: earnings.date)
     try:
         result = scanner.scan(request)
+        if result["nearest_expirations"]:
+            raise NoExpirationsInWindowError(
+                request.ticker, request.min_dte, request.max_dte, result["nearest_expirations"]
+            )
+    except NoExpirationsInWindowError as exc:
+        return _no_expirations(exc)
     except Exception as exc:  # noqa: BLE001 — one bad ticker must not fail the rest.
         logger.warning(
             "mcp.scan_ticker",
@@ -730,8 +749,10 @@ def _scan_one(client, request: OptionScanRequest) -> ScanTickerResult:
                 "error_class": type(exc).__name__,
             },
         )
+        # The scanner wraps Schwab's error in its own, so name the one underneath.
+        cause = type(exc.__cause__ or exc).__name__
         return _not_scanned(
-            request.ticker, "scan_failed: no option chain could be loaded for these dates."
+            request.ticker, f"scan_failed: {cause} while loading the option chain."
         )
     price = _price_fields(
         "current_price",

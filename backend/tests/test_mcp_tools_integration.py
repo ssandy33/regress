@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+from datetime import date, timedelta
 from unittest.mock import Mock
 
 import httpx
@@ -18,6 +19,7 @@ from app.services.schwab_client import SchwabClient, SchwabClientError
 from . import mcp_helpers as h
 
 REAL_GET_ACCOUNTS = SchwabClient.get_accounts
+REAL_GET_OPTION_CHAIN = SchwabClient.get_option_chain
 
 READ_ONLY_TOOLS = {
     "get_positions": {},
@@ -628,6 +630,85 @@ def test_scan_says_why_there_is_no_earnings_date(mcp, monkeypatch, key, fetch, r
     (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
     assert ford["status"] == "scanned"
     assert ford["null_reasons"]["next_earnings_date"].startswith(reason)
+
+
+def _out(days: int) -> str:
+    """A date ``days`` from today by the local clock, which is what the scanner counts from."""
+    return (date.today() + timedelta(days=days)).isoformat()
+
+
+def _put_chain(*days_out):
+    contract = {"strikePrice": 12.0, "mark": 0.25, "bid": 0.24, "ask": 0.26, "delta": -0.25,
+                "openInterest": 5000, "totalVolume": 100}
+    return {
+        "status": "SUCCESS",
+        "underlying": {"last": 13.0, "quoteTime": h.ms_ago(minutes=1)},
+        "callExpDateMap": {},
+        "putExpDateMap": {f"{_out(d)}:{d}": {"12.0": [dict(contract)]} for d in days_out},
+    }
+
+
+@pytest.fixture()
+def monthly_expirations(monkeypatch):
+    """Schwab's HTTP chain endpoint for a stock with expirations 16, 51 and 79 days out."""
+    requests_made = []
+
+    def get(_url, params, **_kwargs):
+        requests_made.append(params)
+        chain = _put_chain(
+            *(d for d in (16, 51, 79) if params["fromDate"] <= _out(d) <= params["toDate"])
+        )
+        return Mock(json=lambda: chain, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(SchwabClient, "get_option_chain", REAL_GET_OPTION_CHAIN)
+    monkeypatch.setattr(schwab_client.httpx, "get", get)
+    return requests_made
+
+
+@pytest.mark.integration
+def test_scan_without_expirations_in_the_window_lists_the_nearest(mcp, monthly_expirations):
+    h.seed(mcp.sessions)
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["status"] == "not_scanned"
+    assert ford["null_reasons"]["current_price"] == (
+        "no_expirations_in_window: no expirations between 21 and 45 days out. "
+        f"Nearest: {_out(16)} (16 DTE), {_out(51)} (51 DTE)."
+    )
+    assert ford["nearest_expirations"] == [
+        {"expiration": _out(16), "days_to_expiration": 16},
+        {"expiration": _out(51), "days_to_expiration": 51},
+    ]
+    assert len(monthly_expirations) == 2  # an empty window is an answer, so it is not retried
+
+    wider = mcp("scan_option_chain", tickers=["F"], min_days_to_expiration=0,
+                max_days_to_expiration=120)["structuredContent"]["results"][0]
+    assert (wider["status"], wider["nearest_expirations"]) == ("scanned", [])
+
+
+@pytest.mark.integration
+def test_scan_with_only_out_of_window_expirations_returned(mcp, monkeypatch):
+    """A feed that ignores the requested dates, like the QA one, gives the same answer."""
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(SchwabClient, "get_option_chain", lambda *_a, **_k: _put_chain(16, 51))
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["null_reasons"]["scanned_at"].startswith("no_expirations_in_window")
+    assert [e["days_to_expiration"] for e in ford["nearest_expirations"]] == [16, 51]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "error", [SchwabClientError("secret detail"), SchwabAuthError("secret detail")]
+)
+def test_failed_scan_names_the_error_class_only(mcp, monkeypatch, caplog, error):
+    h.seed(mcp.sessions)
+    monkeypatch.setattr(SchwabClient, "get_option_chain", Mock(side_effect=error))
+    (ford,) = mcp("scan_option_chain", tickers=["F"])["structuredContent"]["results"]
+    assert ford["null_reasons"]["current_price"] == (
+        f"scan_failed: {type(error).__name__} while loading the option chain."
+    )
+    assert ford["nearest_expirations"] == []
+    (record,) = [r for r in caplog.records if getattr(r, "event", "") == "mcp.scan_ticker"]
+    assert record.error_class == "OptionScannerError"
 
 
 # --- Watchlist tools (get / add / remove) ---

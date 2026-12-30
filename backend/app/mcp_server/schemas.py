@@ -202,6 +202,11 @@ class ScanCandidate(WithReasons):
     breakeven: Optional[float] = None
 
 
+class ScanExpiration(BaseModel):
+    expiration: str
+    days_to_expiration: int
+
+
 class ScanTickerResult(WithPriceStatus):
     ticker: str
     status: Literal["scanned", "not_scanned"]
@@ -224,6 +229,13 @@ class ScanTickerResult(WithPriceStatus):
     rejection_counts: dict[str, int] = Field(
         default_factory=dict,
         description="Why strikes were rejected, from the first 50 rejected strikes.",
+    )
+    nearest_expirations: list[ScanExpiration] = Field(
+        default_factory=list,
+        description=(
+            "The closest expirations outside the date window. Filled only when the reason is "
+            "no_expirations_in_window; to scan one, widen the days-to-expiration limits."
+        ),
     )
 
 
