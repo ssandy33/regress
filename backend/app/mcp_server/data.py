@@ -12,6 +12,7 @@ import logging
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional
@@ -52,6 +53,7 @@ from app.models.database import AppSetting, Position, Trade, WatchlistTicker
 from app.models.schemas import OptionScanRequest, RealizedPnlResponse
 from app.routers.options import _resolve_scan_rules
 from app.services import journal, realized_pnl_schwab
+from app.services.alpha_vantage_client import count_calls
 from app.services.dashboard import (
     QuoteView,
     _fetch_option_chains_parallel,
@@ -614,21 +616,27 @@ _NOT_ENFORCED = {
 # ``fails_10pct_rule`` dates from when the rule was always 10%. It is a saved setting now.
 _REJECTION_NAMES = {"fails_10pct_rule": "below_min_call_distance"}
 
-_NO_EARNINGS_DATE = {
-    "none_scheduled": "none_scheduled: Alpha Vantage lists no earnings date in the next 3 months.",
-    "no_api_key": "no_api_key: no Alpha Vantage key is set in Regress.",
-    "lookup_failed": "lookup_failed: {detail}.",
+_EARNINGS_SOURCE_NAMES = {
+    "alpha_vantage_calendar": "Alpha Vantage calendar",
+    "nasdaq": "Nasdaq",
+    "projected_from_history": "Alpha Vantage report history",
 }
 
 
-def _no_earnings_date(earnings: NextEarnings) -> str | None:
-    """Why Alpha Vantage gave no date, even when an estimate stands in for it."""
-    if earnings.lookup is None or earnings.lookup.date:
+def _missed_earnings_sources(earnings: NextEarnings) -> str | None:
+    """Why the better sources gave no date, even when another one did."""
+    if not earnings.misses:
         return None
-    reason = _NO_EARNINGS_DATE[earnings.lookup.status].format(detail=earnings.lookup.detail)
+    reasons = [
+        # The first reason leads with its code, like every other null reason.
+        f"{reason}." if n == 0 else f"{_EARNINGS_SOURCE_NAMES[source]}: {reason}."
+        for n, (source, reason) in enumerate(earnings.misses.items())
+    ]
     if earnings.date is None:
-        return f"{reason} Strikes near earnings were not filtered out."
-    return f"{reason} The date shown is an estimate."
+        reasons.append("Strikes near earnings were not filtered out.")
+    else:
+        reasons.append(f"The date shown is from: {_EARNINGS_SOURCE_NAMES[earnings.source]}.")
+    return " ".join(reasons)
 
 
 @dataclass(frozen=True)
@@ -667,6 +675,7 @@ def _not_scanned(
             "scanned_at": reason,
             "next_earnings_date": reason,
             "next_earnings_date_note": reason,
+            "next_earnings_date_source": reason,
             "cost_basis_per_share": reason,
         },
         **fields,
@@ -751,9 +760,13 @@ def _candidate(strike) -> ScanCandidate:
 
 
 def _scan_one(
-    client, request: OptionScanRequest, scan_reason: str, earnings_override: str | None
+    client,
+    request: OptionScanRequest,
+    scan_reason: str,
+    earnings_override: str | None,
+    started_at: datetime,
 ) -> ScanTickerResult:
-    earnings = resolve_next_earnings(request.ticker, earnings_override)
+    earnings = resolve_next_earnings(request.ticker, earnings_override, asked_at=started_at)
     scanner = OptionScanner(client=client, earnings_lookup=lambda _ticker: earnings.date)
     try:
         result = scanner.scan(request)
@@ -786,8 +799,10 @@ def _scan_one(
         "quote_unavailable: Schwab returned no price.",
     )
     reasons = price["null_reasons"]
-    if no_date := _no_earnings_date(earnings):
-        reasons["next_earnings_date"] = no_date
+    if missed := _missed_earnings_sources(earnings):
+        reasons["next_earnings_date"] = missed
+    if earnings.source is None:
+        reasons["next_earnings_date_source"] = "not_available: no source gave a date."
     if request.cost_basis is None:
         reasons["cost_basis_per_share"] = "not_applicable: only used for covered calls."
     return ScanTickerResult(
@@ -797,7 +812,9 @@ def _scan_one(
         scanned_at=result["scan_time"],
         next_earnings_date=earnings.date,
         next_earnings_date_status=earnings.status,
+        next_earnings_date_source=earnings.source,
         next_earnings_date_note=earnings.note,
+        earnings_sources_tried=earnings.sources_tried,
         expirations_near_earnings=result["near_earnings_expirations"],
         cost_basis_per_share=request.cost_basis,
         candidates=[_candidate(strike) for strike in result["recommendations"]],
@@ -885,12 +902,29 @@ def scan_option_chain(
             requests.append((build_request(ticker, basis), scan_reason))
 
     if requests:
-        with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
-            scans = pool.map(
-                lambda item: _scan_one(client, *item, overrides.get(item[0].ticker)), requests
-            )
-            for result in scans:
+        started_at = datetime.now(timezone.utc)
+        with count_calls() as av_calls, ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
+            scans = [
+                # A copied context, so that the worker's calls are counted too.
+                pool.submit(
+                    copy_context().run,
+                    _scan_one,
+                    client,
+                    request,
+                    scan_reason,
+                    overrides.get(request.ticker),
+                    started_at,
+                )
+                for request, scan_reason in requests
+            ]
+            for scan in scans:
+                result = scan.result()
                 results[result.ticker] = result
+        logger.debug(
+            "Alpha Vantage HTTP calls in this scan: %d",
+            av_calls.value,
+            extra={"event": "provider_call", "provider": "alpha_vantage"},
+        )
 
     names = _SCAN_RULES | (
         _COVERED_CALL_RULES if strategy == "covered_call" else _CASH_SECURED_PUT_RULES

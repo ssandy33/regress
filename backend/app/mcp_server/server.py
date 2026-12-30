@@ -340,9 +340,12 @@ def build_server() -> FastMCP:
           held with 100+ shares. scan_reason says why each ticker qualified.
         - Expirations within the earnings buffer of next_earnings_date, before or after it, are
           left out and listed in expirations_near_earnings.
-        - Check next_earnings_date_status. confirmed is from the earnings calendar and override
-          was set by the owner. estimated is projected from past reports: say so when giving it.
-          unknown means no strike was filtered for earnings; next_earnings_date_note says why.
+        - Check next_earnings_date_status. confirmed is from an earnings calendar and override
+          was set by the owner. estimated is worked out from past reports: say so when giving it.
+          unknown means no strike was filtered for earnings; null_reasons says why.
+        - next_earnings_date_source names where the date came from. Alpha Vantage's calendar is
+          asked first, then Nasdaq, then past report dates. If an earlier one failed,
+          null_reasons.next_earnings_date says why.
         - not_scanned with no_expirations_in_window means the ticker has options, only not in
           the date window. nearest_expirations lists the closest ones.
         """

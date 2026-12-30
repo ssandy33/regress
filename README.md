@@ -479,9 +479,25 @@ that date comes from, in order of preference:
 | Status | Source |
 |--------|--------|
 | `override` | A date you set by hand. Ignored once it has passed. |
-| `confirmed` | Alpha Vantage's earnings calendar. |
-| `estimated` | Projected from past report dates: the same quarter last year plus 364 days, or the usual gap between reports. Not announced by the company. |
+| `confirmed` | Alpha Vantage's earnings calendar, or else a date Nasdaq shows as expected. |
+| `estimated` | A date Nasdaq worked out from past reports. Failing that, one projected by Regress: the same quarter last year plus 364 days, or the usual gap between reports. Not announced by the company. |
 | `unknown` | None of the above, so nothing was filtered for earnings. |
+
+`next_earnings_date_source` names the source: `override`, `alpha_vantage_calendar`,
+`nasdaq` or `projected_from_history`. `earnings_sources_tried` lists the ones asked. When
+Alpha Vantage's calendar gave no date, `null_reasons.next_earnings_date` says why for each
+source that failed. If Alpha Vantage refused the request, the reason is one of:
+
+| Reason | Meaning |
+|--------|---------|
+| `rate_limited` | The request limit is used up (25 a day on the free tier). |
+| `invalid_key` | The API key is wrong or missing. |
+| `premium_only` | The request needs a paid plan. |
+| `refused` | Alpha Vantage gave no reason. Its earnings calendar never does. |
+
+After a refusal Regress does not call Alpha Vantage again for 15 minutes. One calendar
+request covers every ticker and is reused for 12 hours, as are Nasdaq's dates. Report
+history is reused for 7 days. Nasdaq needs no key.
 
 Set, list and remove your own dates with the signed-in REST API. The connector only reads
 them, and the scanner in the web app does not use them:

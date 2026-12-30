@@ -5,9 +5,10 @@ import hashlib
 import re
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+import requests
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -21,6 +22,7 @@ from app.models import database
 from app.models.database import AppSetting, Base, Position, Trade, WatchlistTicker
 from app.services import (
     alpha_vantage_client,
+    nasdaq_client,
     realized_pnl_demo,
     realized_pnl_schwab,
     schwab_account_value,
@@ -76,10 +78,14 @@ def mcp_app(tmp_path, monkeypatch):
         "schwab_encryption_key": "",
     }.items():
         monkeypatch.setattr(settings, name, value)
+    if not isinstance(requests.get, Mock):
+        # The earnings lookups use this. Tests replace it to supply answers.
+        monkeypatch.setattr(requests, "get", Mock(side_effect=requests.ConnectionError))
     SchwabTokenManager().invalidate_token()
     schwab_account_value.clear_cache()
     realized_pnl_schwab.clear_cache()
     alpha_vantage_client.clear_cache()
+    nasdaq_client.clear_cache()
     scan_limiter._buckets.clear()
 
     from app.main import app
@@ -96,6 +102,7 @@ def mcp_app(tmp_path, monkeypatch):
     schwab_account_value.clear_cache()
     realized_pnl_schwab.clear_cache()
     alpha_vantage_client.clear_cache()
+    nasdaq_client.clear_cache()
     engine.dispose()
     readonly_engine.dispose()
 
