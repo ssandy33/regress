@@ -615,7 +615,9 @@ _CASH_SECURED_PUT_RULES = {
 }
 # Checks that are part of the scan itself, with no saved setting.
 _BUILT_IN_SCAN_CHECKS = [
-    "watchlist: only tickers on the Regress watchlist are scanned.",
+    "watchlist: cash-secured puts are scanned only for tickers on the Regress watchlist. "
+    "Covered calls scan every stock you hold 100+ shares of; the watchlist is only for put "
+    "candidates.",
     "itm_put: a put strike above the stock price is rejected.",
     "zero_bid: a contract nobody is bidding on is rejected.",
 ]
@@ -659,8 +661,6 @@ class ScanFilters:
 
 def _clean_tickers(tickers: list[str]) -> list[str]:
     cleaned = list(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
-    if not cleaned:
-        raise InvalidInputError("Give at least one ticker.")
     if len(cleaned) > MAX_SCAN_TICKERS:
         raise InvalidInputError(f"Scan at most {MAX_SCAN_TICKERS} tickers at a time.")
     if not all(_TICKER_RE.fullmatch(ticker) for ticker in cleaned):
@@ -668,11 +668,16 @@ def _clean_tickers(tickers: list[str]) -> list[str]:
     return cleaned
 
 
-def _not_scanned(ticker: str, reason: str, **fields) -> ScanTickerResult:
+def _not_scanned(
+    ticker: str, reason: str, scan_reason: str | None = None, **fields
+) -> ScanTickerResult:
+    """``scan_reason`` is set when the ticker qualified but still could not be scanned."""
     return ScanTickerResult(
         ticker=ticker,
         status="not_scanned",
+        scan_reason=scan_reason,
         null_reasons={
+            **({} if scan_reason else {"scan_reason": reason}),
             **_null_price("current_price", reason),
             "scanned_at": reason,
             "next_earnings_date": reason,
@@ -683,19 +688,47 @@ def _not_scanned(ticker: str, reason: str, **fields) -> ScanTickerResult:
     )
 
 
-def _no_expirations(error: NoExpirationsInWindowError) -> ScanTickerResult:
+def _no_expirations(error: NoExpirationsInWindowError, scan_reason: str) -> ScanTickerResult:
     return _not_scanned(
         error.ticker,
         f"no_expirations_in_window: {error.explanation}",
+        scan_reason,
         nearest_expirations=[vars(expiration) for expiration in error.nearest],
     )
 
 
+def _held_shares(positions: list[dict]) -> dict[str, int]:
+    """Shares held by ticker, added up over every open position that has any."""
+    held: Counter[str] = Counter()
+    for position in positions:
+        if position["shares"] > 0:
+            held[position["ticker"].upper()] += position["shares"]
+    return dict(held)
+
+
 def _basis_per_share(positions: list[dict], ticker: str) -> float | None:
     """Broker basis per share, the same figure the app's own covered-call links use."""
-    held = [p for p in positions if p["ticker"] == ticker and p["shares"] > 0]
+    held = [p for p in positions if p["ticker"].upper() == ticker and p["shares"] > 0]
     shares = sum(p["shares"] for p in held)
     return round(sum(p["broker_cost_basis"] for p in held) / shares, 4) if shares else None
+
+
+def _eligibility(
+    ticker: str, strategy: Strategy, watchlist: list[str], held: dict[str, int]
+) -> tuple[str | None, str | None]:
+    """Return ``(scan_reason, None)`` when a ticker qualifies, else ``(None, why not)``."""
+    if strategy == "cash_secured_put":
+        gate = evaluate_watchlist_gate(ticker, watchlist)
+        return ("watchlist", None) if gate.allowed else (None, f"not_on_watchlist: {gate.reason}")
+    shares = held.get(ticker, 0)
+    if shares >= OPTION_MULTIPLIER:
+        return f"held_shares: {shares} shares held", None
+    if shares:
+        return None, (
+            f"insufficient_shares: you hold {shares} {'share' if shares == 1 else 'shares'}; "
+            f"a covered call needs {OPTION_MULTIPLIER}."
+        )
+    return None, "not_held: the journal shows no open position with shares of this stock."
 
 
 def _candidate(strike) -> ScanCandidate:
@@ -733,7 +766,7 @@ def _candidate(strike) -> ScanCandidate:
 
 
 def _scan_one(
-    client, request: OptionScanRequest, earnings_override: str | None
+    client, request: OptionScanRequest, scan_reason: str, earnings_override: str | None
 ) -> ScanTickerResult:
     earnings = resolve_next_earnings(request.ticker, earnings_override)
     scanner = OptionScanner(client=client, earnings_lookup=lambda _ticker: earnings.date)
@@ -744,7 +777,7 @@ def _scan_one(
                 request.ticker, request.min_dte, request.max_dte, result["nearest_expirations"]
             )
     except NoExpirationsInWindowError as exc:
-        return _no_expirations(exc)
+        return _no_expirations(exc, scan_reason)
     except Exception as exc:  # noqa: BLE001 — one bad ticker must not fail the rest.
         logger.warning(
             "mcp.scan_ticker",
@@ -757,7 +790,9 @@ def _scan_one(
         # The scanner wraps Schwab's error in its own, so name the one underneath.
         cause = type(exc.__cause__ or exc).__name__
         return _not_scanned(
-            request.ticker, f"scan_failed: {cause} while loading the option chain."
+            request.ticker,
+            f"scan_failed: {cause} while loading the option chain.",
+            scan_reason,
         )
     price = _price_fields(
         "current_price",
@@ -773,6 +808,7 @@ def _scan_one(
     return ScanTickerResult(
         ticker=request.ticker,
         status="scanned",
+        scan_reason=scan_reason,
         scanned_at=result["scan_time"],
         next_earnings_date=earnings.date,
         next_earnings_date_status=earnings.status,
@@ -790,14 +826,40 @@ def _scan_one(
 
 
 def scan_option_chain(
-    db: Session, tickers: list[str], strategy: Strategy, filters: ScanFilters
+    db: Session, tickers: list[str] | None, strategy: Strategy, filters: ScanFilters
 ) -> ScanResponse:
-    symbols = _clean_tickers(tickers)
+    symbols = _clean_tickers(tickers or [])
+    if strategy == "cash_secured_put" and not symbols:
+        raise InvalidInputError(
+            "Give at least one ticker. Only covered_call can be scanned without tickers."
+        )
     rules = load_rules_config(db)
     watchlist = list_watchlist(db)
     overrides = list_overrides(db)
     client, feed_reason = get_readonly_client(db)
+    # The same open positions ``get_positions`` reports.
     positions = journal.get_positions(db, status="open") if strategy == "covered_call" else []
+    held = _held_shares(positions)
+    if strategy == "covered_call":
+        notes = [
+            "Covered calls scan every stock you hold 100+ shares of; the watchlist is only for "
+            "put candidates."
+        ]
+        source = "rules, shares held and cost basis: Regress"
+    else:
+        notes = ["Cash-secured puts are scanned only for tickers on your Regress watchlist."]
+        source = "rules and watchlist: Regress"
+    if not symbols:
+        eligible = sorted(t for t, shares in held.items() if shares >= OPTION_MULTIPLIER)
+        symbols = eligible[:MAX_SCAN_TICKERS]
+        if not eligible:
+            notes.append("You hold no stock with 100 or more shares, so nothing was scanned.")
+        elif len(eligible) > len(symbols):
+            notes.append(
+                f"You hold {len(eligible)} stocks with 100+ shares. Only the first "
+                f"{len(symbols)} alphabetically were scanned; give tickers to scan the others: "
+                f"{', '.join(eligible[MAX_SCAN_TICKERS:])}."
+            )
 
     def build_request(ticker: str, cost_basis: float | None) -> OptionScanRequest:
         request = OptionScanRequest(
@@ -812,33 +874,35 @@ def scan_option_chain(
         _resolve_scan_rules(request, rules)
         return request
 
-    template = build_request(symbols[0], None)
+    # Only its filters are read, so the ticker does not matter.
+    template = build_request("", None)
     if template.min_dte > template.max_dte or template.min_delta > template.max_delta:
         raise InvalidInputError(
             "A minimum is above its maximum. Any limit you leave out comes from your saved rules."
         )
 
     results: dict[str, ScanTickerResult] = {}
-    requests: list[OptionScanRequest] = []
+    requests: list[tuple[OptionScanRequest, str]] = []
     for ticker in symbols:
-        gate = evaluate_watchlist_gate(ticker, watchlist)
+        scan_reason, blocked = _eligibility(ticker, strategy, watchlist, held)
         basis = _basis_per_share(positions, ticker)
-        if not gate.allowed:
-            results[ticker] = _not_scanned(ticker, f"not_on_watchlist: {gate.reason}")
+        if scan_reason is None:
+            results[ticker] = _not_scanned(ticker, blocked)
         elif feed_reason:
-            results[ticker] = _not_scanned(ticker, feed_reason)
+            results[ticker] = _not_scanned(ticker, feed_reason, scan_reason)
         elif strategy == "covered_call" and not basis:
             results[ticker] = _not_scanned(
-                ticker, "no_cost_basis: the journal shows no shares with a cost basis."
+                ticker,
+                "no_cost_basis: the journal has no cost basis for these shares.",
+                scan_reason,
             )
         else:
-            requests.append(build_request(ticker, basis))
+            requests.append((build_request(ticker, basis), scan_reason))
 
     if requests:
         with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
             scans = pool.map(
-                lambda request: _scan_one(client, request, overrides.get(request.ticker)),
-                requests,
+                lambda item: _scan_one(client, *item, overrides.get(item[0].ticker)), requests
             )
             for result in scans:
                 results[result.ticker] = result
@@ -848,8 +912,8 @@ def scan_option_chain(
     )
     return ScanResponse(
         as_of=_now(),
-        source=f"{market_source()}; rules, watchlist and cost basis: Regress",
-        notes=["Only tickers on your Regress watchlist are scanned."],
+        source=f"{market_source()}; {source}",
+        notes=notes,
         strategy=strategy,
         filters={rule: getattr(template, name) for rule, name in names.items()},
         rules_not_applied=_NOT_ENFORCED,

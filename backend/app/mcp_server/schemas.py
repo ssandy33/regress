@@ -211,6 +211,13 @@ class ScanExpiration(BaseModel):
 class ScanTickerResult(WithPriceStatus):
     ticker: str
     status: Literal["scanned", "not_scanned"]
+    scan_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why this ticker qualified: 'watchlist' for puts, 'held_shares: N shares held' for "
+            "covered calls. Null when it did not qualify; null_reasons says why."
+        ),
+    )
     current_price: Optional[float] = Field(
         default=None, description="The stock price. price_status describes this price."
     )

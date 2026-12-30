@@ -342,7 +342,90 @@ def test_scan_covered_call_uses_held_basis(mcp):
     )["structuredContent"]
     apple, ford = body["results"]
     assert apple["candidates"][0]["strike"] == 170.0
-    assert ford["null_reasons"]["current_price"].startswith("no_cost_basis")
+    # F is on the watchlist and has an open put, but no shares.
+    assert ford["null_reasons"]["current_price"].startswith("not_held")
+
+
+def _hold(mcp, *holdings):
+    """Add open positions as ``(ticker, shares)``, each share costing $10."""
+    with mcp.sessions() as db:
+        db.add_all(
+            Position(
+                id=f"h{index}", ticker=ticker, shares=shares, broker_cost_basis=shares * 10.0,
+                strategy="wheel", opened_at=h.iso(days=-60),
+            )
+            for index, (ticker, shares) in enumerate(holdings)
+        )
+        db.commit()
+
+
+def _scan_calls(mcp, **arguments):
+    result = mcp("scan_option_chain", strategy="covered_call", **arguments)
+    assert not result.get("isError"), result
+    body = result["structuredContent"]
+    assert _nulls_without_reason(body) == []
+    return body, {item["ticker"]: item for item in body["results"]}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("arguments", [{}, {"tickers": []}, {"tickers": None}])
+def test_covered_calls_scan_everything_held_off_the_watchlist(mcp, arguments):
+    h.seed(mcp.sessions)
+    _hold(mcp, ("BB", 100), ("PLUG", 60), ("PLUG", 60), ("SOFI", 50))
+    body, results = _scan_calls(mcp, **arguments)
+    assert {ticker: item["scan_reason"] for ticker, item in results.items()} == {
+        "AAPL": "held_shares: 100 shares held",
+        "BB": "held_shares: 100 shares held",
+        "PLUG": "held_shares: 120 shares held",
+    }
+    assert {item["status"] for item in results.values()} == {"scanned"}
+    assert results["BB"]["cost_basis_per_share"] == 10.0
+    assert "the watchlist is only for put candidates" in body["notes"][0]
+    assert "watchlist" not in body["source"]
+
+
+@pytest.mark.integration
+def test_covered_calls_for_named_tickers_need_100_shares(mcp):
+    h.seed(mcp.sessions)
+    _hold(mcp, ("BB", 100), ("SOFI", 50))
+    _body, results = _scan_calls(mcp, tickers=["bb", "SOFI", "TSLA"])
+    assert (results["BB"]["status"], results["SOFI"]["status"]) == ("scanned", "not_scanned")
+    assert results["SOFI"]["scan_reason"] is None
+    assert results["SOFI"]["null_reasons"]["scan_reason"] == (
+        "insufficient_shares: you hold 50 shares; a covered call needs 100."
+    )
+    assert results["TSLA"]["null_reasons"]["current_price"].startswith("not_held")
+
+
+@pytest.mark.integration
+def test_covered_calls_stop_at_the_scan_limit_and_say_so(mcp, monkeypatch):
+    monkeypatch.setattr(data, "MAX_SCAN_TICKERS", 2)
+    h.seed(mcp.sessions)
+    _hold(mcp, ("SOFI", 100), ("BB", 100))
+    body, results = _scan_calls(mcp)
+    assert list(results) == ["AAPL", "BB"]
+    assert "Only the first 2 alphabetically were scanned" in body["notes"][1]
+    assert "SOFI" in body["notes"][1]
+
+
+@pytest.mark.integration
+def test_covered_calls_with_nothing_held(mcp):
+    body, results = _scan_calls(mcp)
+    assert results == {}
+    assert "nothing was scanned" in body["notes"][1]
+
+
+@pytest.mark.integration
+def test_puts_still_need_tickers_on_the_watchlist(mcp):
+    h.seed(mcp.sessions)
+    _hold(mcp, ("BB", 100))
+    body = mcp("scan_option_chain", tickers=["F", "BB"])["structuredContent"]
+    ford, blackberry = body["results"]
+    assert (ford["status"], ford["scan_reason"]) == ("scanned", "watchlist")
+    assert blackberry["null_reasons"]["scan_reason"].startswith("not_on_watchlist")
+    missing = mcp("scan_option_chain")
+    assert missing["isError"]
+    assert "Give at least one ticker" in missing["content"][0]["text"]
 
 
 @pytest.mark.integration
