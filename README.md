@@ -464,6 +464,12 @@ only, supports `dry_run` for a validate-only preview), and `add_to_watchlist` /
 `remove_from_watchlist` (edit the watchlist only; `add_to_watchlist` checks the ticker
 with Schwab first).
 
+**What an option scan covers**
+
+- `cash_secured_put` scans the tickers you name, and only those on your Regress watchlist.
+- `covered_call` scans every stock you hold 100 or more shares of (up to 20 at a time).
+  Name tickers to scan only some of them. The watchlist plays no part.
+
 **Earnings dates in option scans**
 
 `scan_option_chain` leaves out expirations within the earnings buffer (a saved trading

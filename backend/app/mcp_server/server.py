@@ -299,16 +299,24 @@ def build_server() -> FastMCP:
     @read_only("Scan option chains", live=True)
     async def scan_option_chain(
         tickers: Annotated[
-            list[str],
+            Optional[list[str]],
             Field(
-                min_length=1,
                 max_length=data.MAX_SCAN_TICKERS,
-                description="Tickers on the Regress watchlist.",
+                description=(
+                    "cash_secured_put: required, and only tickers on the Regress watchlist are "
+                    "scanned. covered_call: leave out to scan every stock held with 100+ shares, "
+                    "or name some of them. The watchlist does not matter for covered calls."
+                ),
             ),
-        ],
+        ] = None,
         strategy: Annotated[
             data.Strategy,
-            Field(description="covered_call uses the broker cost basis of shares already held."),
+            Field(
+                description=(
+                    "cash_secured_put looks for puts on watchlist tickers. covered_call looks for "
+                    "calls on stock already held (100+ shares), measured from its broker cost basis."
+                )
+            ),
         ] = "cash_secured_put",
         min_days_to_expiration: Annotated[Optional[int], Field(ge=0, le=1000)] = None,
         max_days_to_expiration: Annotated[Optional[int], Field(ge=0, le=1000)] = None,
@@ -328,6 +336,8 @@ def build_server() -> FastMCP:
     ) -> ScanResponse:
         """Find put or call strikes that fit the wheel rules. Unset filters use the saved rules.
 
+        - To find covered calls, use strategy covered_call without tickers: it scans every stock
+          held with 100+ shares. scan_reason says why each ticker qualified.
         - Expirations within the earnings buffer of next_earnings_date, before or after it, are
           left out and listed in expirations_near_earnings.
         - Check next_earnings_date_status. confirmed is from the earnings calendar and override
