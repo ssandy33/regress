@@ -1,3 +1,6 @@
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock
@@ -29,9 +32,13 @@ def _clear_cache():
     clear_cache()
 
 
+# The calendar covers every company, so one with only a few rows is rejected.
+_OTHER_COMPANIES = [f"ZZ{n},Other Inc,2099-03-01,2098-12-31,,USD" for n in range(60)]
+
+
 def _make_csv_response(dates: list[str]) -> str:
     """Build a CSV response like Alpha Vantage returns."""
-    lines = ["symbol,name,reportDate,fiscalDateEnding,estimate,currency"]
+    lines = ["symbol,name,reportDate,fiscalDateEnding,estimate,currency", *_OTHER_COMPANIES]
     for d in dates:
         lines.append(f"AAPL,Apple Inc,{d},2026-03-31,1.50,USD")
     return "\n".join(lines)
@@ -126,9 +133,7 @@ class TestGetNextEarningsDate:
     def test_returns_none_on_empty_csv(self, mock_get, mock_settings):
         mock_settings.alpha_vantage_api_key = "test_key"
 
-        mock_get.return_value = _mock_resp(
-            "symbol,name,reportDate,fiscalDateEnding,estimate,currency\n"
-        )
+        mock_get.return_value = _mock_resp(_make_csv_response([]))
 
         result = get_next_earnings_date("AAPL")
         assert result is None
@@ -254,22 +259,16 @@ class TestGetCachedNextEarningsDate:
 
     @pytest.mark.unit
     def test_returns_value_from_hot_cache(self):
-        # Pre-populate the hot cache.
-        from app.services import alpha_vantage_client as av
-
-        av._cache["AAPL"] = ("2026-06-15", datetime.now(timezone.utc))
+        av._calendar = av._Calendar({"AAPL": "2099-06-15"}, datetime.now(timezone.utc))
         with patch("app.services.alpha_vantage_client.requests.get") as mock_get:
             result = get_cached_next_earnings_date("AAPL")
-        assert result == "2026-06-15"
+        assert result == "2099-06-15"
         mock_get.assert_not_called()
 
     @pytest.mark.unit
     def test_returns_none_when_hot_cache_expired(self):
-        from app.services import alpha_vantage_client as av
-
-        # Stamp the entry as more than 24h old so the TTL check fails.
-        old = datetime.now(timezone.utc) - timedelta(days=2)
-        av._cache["AAPL"] = ("2026-06-15", old)
+        old = datetime.now(timezone.utc) - timedelta(hours=13)
+        av._calendar = av._Calendar({"AAPL": "2099-06-15"}, old)
         with patch("app.services.alpha_vantage_client.requests.get") as mock_get:
             result = get_cached_next_earnings_date("AAPL")
         assert result is None
@@ -277,16 +276,14 @@ class TestGetCachedNextEarningsDate:
 
     @pytest.mark.unit
     def test_falls_back_to_db_cache(self):
-        from app.services import alpha_vantage_client as av
-
         fresh = datetime.now(timezone.utc)
         with patch(
             "app.services.alpha_vantage_client._read_db_cache",
-            return_value=("2026-07-01", fresh),
+            return_value=({"AAPL": "2099-07-01"}, fresh),
         ):
             with patch("app.services.alpha_vantage_client.requests.get") as mock_get:
                 result = get_cached_next_earnings_date("AAPL")
-        assert result == "2026-07-01"
+        assert result == "2099-07-01"
         mock_get.assert_not_called()
 
 
@@ -383,6 +380,7 @@ def test_lookup_says_why_there_is_no_date(mock_get, mock_key):
     mock_get.return_value = _mock_resp(_make_csv_response([]))
     assert lookup_next_earnings_date("NONE").status == "none_scheduled"
     mock_get.side_effect = TimeoutError
+    av.clear_cache()
     assert lookup_next_earnings_date("DOWN").status == "lookup_failed"
     mock_key.return_value = ""
     assert lookup_next_earnings_date("NOKEY").status == "no_api_key"
@@ -411,6 +409,10 @@ def av_get():
         yield get
 
 
+def _calendar(*rows: str) -> str:
+    return "\n".join([_CALENDAR_HEADER, *(f"{row}," for row in _OTHER_COMPANIES), *rows])
+
+
 def _future(days: int = 10) -> str:
     return (datetime.now(timezone.utc).date() + timedelta(days=days)).isoformat()
 
@@ -418,7 +420,7 @@ def _future(days: int = 10) -> str:
 @pytest.mark.unit
 def test_calendar_with_a_date_is_found(av_get):
     row = f"AAL,AMERICAN AIRLINES GROUP INCORPORATED,{_future()},2026-12-31,-0.76,USD,"
-    av_get.return_value = _download(f"{_CALENDAR_HEADER}\n{row}\n")
+    av_get.return_value = _download(_calendar(row))
     lookup = lookup_next_earnings_date("AAL")
     assert (lookup.status, lookup.date, lookup.detail) == ("found", _future(), None)
     assert provider_status.get_record(provider_status.ALPHA_VANTAGE).failure is None
@@ -426,7 +428,7 @@ def test_calendar_with_a_date_is_found(av_get):
 
 @pytest.mark.unit
 def test_share_class_separator_does_not_look_like_another_symbol(av_get):
-    av_get.return_value = _download(f"symbol,reportDate\nBRK-B,{_future()}\n")
+    av_get.return_value = _download(_calendar(f"BRK-B,Berkshire,{_future()}"))
     assert lookup_next_earnings_date("BRK.B").status == "found"
 
 
@@ -436,8 +438,13 @@ def test_share_class_separator_does_not_look_like_another_symbol(av_get):
     [
         (f"{_CALENDAR_HEADER}\nI,n,f,o,r,m,a\n", _REFUSED),
         (f"{_CALENDAR_HEADER}\nN,o,t,e\n", _REFUSED),
-        (f"{_CALENDAR_HEADER}\nAAL,American,soon,2026-12-31,,USD,\n", "malformed response"),
-        (f"{_CALENDAR_HEADER}\nAAPL,Apple,2099-01-26,2098-12-31,,USD,\n", "malformed response"),
+        (_calendar("I,n,f,o,r,m,a"), _REFUSED),  # a junk row spoils even a full calendar
+        (_CALENDAR_HEADER, "incomplete calendar (0 usable rows)"),
+        (f"{_CALENDAR_HEADER}\nAAL,American,2099-01-26", "incomplete calendar (1 usable rows)"),
+        (
+            "\n".join([_CALENDAR_HEADER, *["AAL,American,soon"] * 60]),
+            "incomplete calendar (0 usable rows)",
+        ),
         ("<html>busy</html>", "malformed response"),
         ("", "malformed response"),
         (
@@ -456,7 +463,7 @@ def test_refused_calendar_is_a_failure_and_is_not_cached(av_get, caplog, body, d
         assert provider_status.get_record(provider_status.ALPHA_VANTAGE).failure == "refused"
         assert lookup_next_earnings_date("AAL").detail == detail
     # A malformed answer is asked for again; a refusal is left alone for a while.
-    assert av_get.call_count == (2 if detail == "malformed response" else 1)
+    assert av_get.call_count == (1 if "refused" in detail else 2)
     write.assert_not_called()
     assert "SECRET" not in caplog.text
 
@@ -470,19 +477,70 @@ def test_network_error_is_a_failure_and_names_the_error(av_get):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "cached, age_hours, calls",
-    [(None, 5, 0), (None, 7, 1), (_future(), 23, 0), (_future(), 25, 1), ("2020-01-01", 1, 1)],
-    ids=["none_fresh", "none_expired", "date_fresh", "date_expired", "date_has_passed"],
-)
-def test_none_scheduled_is_cached_for_less_time_than_a_date(av_get, cached, age_hours, calls):
-    av_get.return_value = _download(_CALENDAR_HEADER)
-    fetched_at = datetime.now(timezone.utc) - timedelta(hours=age_hours)
-    with patch(
-        "app.services.alpha_vantage_client._read_db_cache", return_value=(cached, fetched_at)
-    ):
-        assert lookup_next_earnings_date("AAL").date == (None if calls else cached)
+@pytest.mark.parametrize("age_hours, calls", [(11, 0), (13, 1)])
+def test_a_saved_calendar_is_used_for_12_hours(av_get, age_hours, calls):
+    av_get.return_value = _download(_calendar(f"AAL,American,{_future(20)}"))
+    saved = ({"AAL": _future(10)}, datetime.now(timezone.utc) - timedelta(hours=age_hours))
+    with patch("app.services.alpha_vantage_client._read_db_cache", return_value=saved):
+        assert lookup_next_earnings_date("AAL").date == _future(20 if calls else 10)
+        assert lookup_next_earnings_date("NONE").status == "none_scheduled"
     assert av_get.call_count == calls
+
+
+@pytest.mark.unit
+def test_a_cached_date_that_has_passed_is_not_the_next_one(av_get):
+    av._calendar = av._Calendar({"AAL": _future(-1)}, datetime.now(timezone.utc))
+    assert lookup_next_earnings_date("AAL").status == "none_scheduled"
+    av_get.assert_not_called()
+
+
+@pytest.mark.unit
+def test_one_request_covers_every_symbol(av_get):
+    av_get.return_value = _download(
+        _calendar(f"F,Ford,{_future(50)}", f"F,Ford,{_future(20)}", f"AAL,American,{_future(-3)}")
+    )
+    assert lookup_next_earnings_date("F").date == _future(20)
+    assert lookup_next_earnings_date("AAL").status == "none_scheduled"
+    av_get.assert_called_once()
+    assert "symbol" not in av_get.call_args.kwargs["params"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fails", [False, True])
+def test_concurrent_lookups_share_one_request(av_get, fails):
+    def slow(*_args, **_kwargs):
+        time.sleep(0.2)
+        if fails:
+            raise requests.ConnectionError
+        return _download(_calendar(f"F,Ford,{_future()}"))
+
+    av_get.side_effect = slow
+    with av.count_calls() as calls, ThreadPoolExecutor(4) as pool:
+        lookups = [
+            pool.submit(copy_context().run, lookup_next_earnings_date, "F") for _ in range(4)
+        ]
+        statuses = {lookup.result().status for lookup in lookups}
+    assert statuses == {"lookup_failed" if fails else "found"}
+    assert (av_get.call_count, calls.value) == (1, 1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "dates, age, calls",
+    [
+        (["2026-10-22"], timedelta(days=6), 0),
+        (["2026-10-22"], timedelta(days=8), 1),
+        ([], timedelta(hours=23), 0),
+        ([], timedelta(hours=25), 1),
+    ],
+)
+def test_report_history_is_cached_for_a_week(av_get, dates, age, calls):
+    av_get.side_effect = requests.ConnectionError
+    av._earnings_history_cache["AAL"] = (dates, datetime.now(timezone.utc) - age)
+    with patch("app.services.alpha_vantage_client._read_earnings_history_db_cache", return_value=None):
+        history = av.lookup_historical_earnings("AAL")
+    assert av_get.call_count == calls
+    assert history.failure == ("lookup_failed: network error ConnectionError" if calls else None)
 
 
 @pytest.mark.unit

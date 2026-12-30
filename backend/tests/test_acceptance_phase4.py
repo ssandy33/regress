@@ -38,7 +38,8 @@ class TestAC1_EarningsDatesResolveViaAlphaVantage:
         future = (datetime.now().date() + timedelta(days=15)).strftime("%Y-%m-%d")
         csv_text = (
             "symbol,name,reportDate,fiscalDateEnding,estimate,currency\n"
-            f"AAPL,Apple Inc,{future},2026-03-31,1.50,USD\n"
+            + "ZZZ,Other Inc,2099-03-01,2098-12-31,,USD\n" * 60
+            + f"AAPL,Apple Inc,{future},2026-03-31,1.50,USD\n"
         )
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -53,7 +54,7 @@ class TestAC1_EarningsDatesResolveViaAlphaVantage:
         mock_get.assert_called_once()
         _, kwargs = mock_get.call_args
         assert kwargs["params"]["function"] == "EARNINGS_CALENDAR"
-        assert kwargs["params"]["symbol"] == "AAPL"
+        assert "symbol" not in kwargs["params"]  # one calendar for every company
 
     @pytest.mark.unit
     @patch("app.services.alpha_vantage_client.settings")
@@ -65,7 +66,8 @@ class TestAC1_EarningsDatesResolveViaAlphaVantage:
         late = (datetime.now().date() + timedelta(days=90)).strftime("%Y-%m-%d")
         csv_text = (
             "symbol,name,reportDate,fiscalDateEnding,estimate,currency\n"
-            f"AAPL,Apple Inc,{late},2026-06-30,1.60,USD\n"
+            + "ZZZ,Other Inc,2099-03-01,2098-12-31,,USD\n" * 60
+            + f"AAPL,Apple Inc,{late},2026-06-30,1.60,USD\n"
             f"AAPL,Apple Inc,{early},2026-03-31,1.50,USD\n"
         )
         mock_resp = MagicMock()

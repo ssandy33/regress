@@ -48,6 +48,12 @@ def day(offset: int) -> str:
     return (datetime.now(timezone.utc) + timedelta(days=offset)).strftime("%Y-%m-%d")
 
 
+def calendar_csv(dates: dict[str, str]) -> str:
+    """An Alpha Vantage earnings calendar listing ``dates`` among 60 other companies."""
+    others = {f"ZZ{n}": day(40) for n in range(60)}
+    return "\n".join(["symbol,reportDate", *(f"{s},{d}" for s, d in (others | dates).items())])
+
+
 @contextmanager
 def mcp_app(tmp_path, monkeypatch):
     """Yield ``(client, Session)`` for the real app on a file-backed database.
