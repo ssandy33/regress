@@ -4536,14 +4536,14 @@ export interface components {
         /** SchwabAuthUrlRequest */
         SchwabAuthUrlRequest: {
             /** App Key */
-            app_key: string;
+            app_key?: string | null;
         };
         /** SchwabCallbackRequest */
         SchwabCallbackRequest: {
             /** App Key */
-            app_key: string;
+            app_key?: string | null;
             /** App Secret */
-            app_secret: string;
+            app_secret?: string | null;
             /** Callback Url */
             callback_url: string;
         };

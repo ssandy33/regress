@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import toast from 'react-hot-toast';
@@ -24,6 +24,11 @@ function statusDot(available) {
     ? 'bg-green-400'
     : 'bg-red-400';
 }
+
+// `useStored` marks the one-click reconnect, which never sends a key or secret.
+const EMPTY_SCHWAB_SETUP = {
+  step: 0, useStored: false, appKey: '', appSecret: '', authUrl: '', callbackUrl: '', saving: false,
+};
 
 export default function SettingsPage() {
   // Pull `clearAllData` out of the journal hook so the Danger Zone wipe goes
@@ -63,7 +68,8 @@ export default function SettingsPage() {
   const [restoring, setRestoring] = useState(null);
   const [schwabStatus, setSchwabStatus] = useState(null);
   const [schwabTesting, setSchwabTesting] = useState(false);
-  const [schwabSetup, setSchwabSetup] = useState({ step: 0, appKey: '', appSecret: '', authUrl: '', callbackUrl: '', saving: false });
+  const [schwabReconnecting, setSchwabReconnecting] = useState(false);
+  const [schwabSetup, setSchwabSetup] = useState(EMPTY_SCHWAB_SETUP);
 
   useEffect(() => {
     Promise.all([
@@ -85,6 +91,37 @@ export default function SettingsPage() {
       .catch(() => toast.error('Failed to load settings'))
       .finally(() => setLoading(false));
   }, []);
+
+  // "Reconnect Schwab" affordances elsewhere land here: the Trading Rules one
+  // sets the ref, the dashboard ones link to /settings#schwab.
+  const schwabSectionRef = useRef(null);
+  const scrollToSchwabRef = useRef(false);
+
+  useEffect(() => {
+    if (window.location.hash === '#schwab') scrollToSchwabRef.current = true;
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'general' || loading || !scrollToSchwabRef.current) return;
+    scrollToSchwabRef.current = false;
+    schwabSectionRef.current?.scrollIntoView({ block: 'center' });
+  }, [activeTab, loading]);
+
+  const handleReconnectSchwab = async () => {
+    setSchwabReconnecting(true);
+    try {
+      const result = await getSchwabAuthUrl();
+      setSchwabSetup({ ...EMPTY_SCHWAB_SETUP, step: 2, useStored: true, authUrl: result.auth_url });
+      // May be popup-blocked; the "Open Schwab login" link is the fallback.
+      window.open(result.auth_url, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Failed to generate authorization URL');
+      // 422 = nothing usable is stored, so ask for the credentials instead.
+      if (err?.response?.status === 422) setSchwabSetup({ ...EMPTY_SCHWAB_SETUP, step: 1 });
+    } finally {
+      setSchwabReconnecting(false);
+    }
+  };
 
   const handleSaveFredKey = async () => {
     if (!fredKey.trim()) return;
@@ -248,7 +285,10 @@ export default function SettingsPage() {
             {/* `onSwitchToTab` lets the sizing-cap "Reconnect Schwab" affordance
                 (#234 §6) jump to the General tab without using a hash anchor —
                 settings nav is query-param based, not hash-based. */}
-            <TradingRulesSection onSwitchToTab={(tab) => setActiveTab(tab)} />
+            <TradingRulesSection onSwitchToTab={(tab) => {
+              scrollToSchwabRef.current = tab === 'general';
+              setActiveTab(tab);
+            }} />
           </div>
         ) : loading ? (
           <div className="flex items-center justify-center py-24">
@@ -328,7 +368,7 @@ export default function SettingsPage() {
           </section>
 
           {/* Schwab API */}
-          <section className="bg-slate-50 dark:bg-slate-800 rounded-xl p-6 border border-slate-200 dark:border-slate-700">
+          <section id="schwab" ref={schwabSectionRef} className="bg-slate-50 dark:bg-slate-800 rounded-xl p-6 border border-slate-200 dark:border-slate-700">
             <h2 className="text-lg font-semibold text-slate-900 dark:text-white mb-1">Schwab API</h2>
             <p className="text-sm text-slate-500 dark:text-slate-400 mb-4">
               OAuth 2.0 connection for Schwab market data and trade import.
@@ -350,7 +390,14 @@ export default function SettingsPage() {
                     Refresh token expires: {new Date(settings.schwab_token_expires).toLocaleString()}
                   </p>
                 )}
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={handleReconnectSchwab}
+                    disabled={schwabReconnecting || schwabSetup.saving}
+                    className="px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:bg-blue-400"
+                  >
+                    Reconnect Schwab
+                  </button>
                   <button
                     onClick={async () => {
                       setSchwabTesting(true);
@@ -373,13 +420,16 @@ export default function SettingsPage() {
                   >
                     {schwabTesting ? 'Testing...' : 'Test Connection'}
                   </button>
-                  <button
-                    onClick={() => setSchwabSetup({ step: 1, appKey: '', appSecret: '', authUrl: '', callbackUrl: '', saving: false })}
-                    className="px-4 py-2 text-sm border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-300 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-600"
-                  >
-                    Re-authorize
-                  </button>
                 </div>
+                <button
+                  type="button"
+                  aria-expanded={schwabSetup.step === 1}
+                  onClick={() => setSchwabSetup({ ...EMPTY_SCHWAB_SETUP, step: schwabSetup.step === 1 ? 0 : 1 })}
+                  disabled={schwabReconnecting || schwabSetup.saving}
+                  className="text-sm text-blue-600 hover:text-blue-700 dark:text-blue-400 disabled:opacity-50"
+                >
+                  Use a different App Key / Secret
+                </button>
                 {schwabStatus && (
                   <div className="flex items-center gap-2 mt-2">
                     <span className={`w-2 h-2 rounded-full ${schwabStatus.valid ? 'bg-green-400' : 'bg-red-400'}`} />
@@ -391,7 +441,7 @@ export default function SettingsPage() {
               </div>
             ) : null}
 
-            {/* Setup flow — shown when not configured or re-authorizing */}
+            {/* Setup flow — shown when not configured or reconnecting */}
             {(schwabSetup.step > 0 || !settings?.schwab_configured) && (
               <div className="mt-4 bg-white dark:bg-slate-700 rounded-lg border border-slate-200 dark:border-slate-600 p-4 space-y-4">
                 {/* Step 1: Enter credentials */}
@@ -433,7 +483,7 @@ export default function SettingsPage() {
                       </button>
                       {settings?.schwab_configured && (
                         <button
-                          onClick={() => setSchwabSetup({ step: 0, appKey: '', appSecret: '', authUrl: '', callbackUrl: '', saving: false })}
+                          onClick={() => setSchwabSetup(EMPTY_SCHWAB_SETUP)}
                           className="px-4 py-2 text-sm text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
                         >
                           Cancel
@@ -453,7 +503,7 @@ export default function SettingsPage() {
                 {/* Step 2: Authorize and paste callback */}
                 {schwabSetup.step === 2 && (
                   <div className="space-y-3">
-                    <p className="text-sm font-medium text-slate-700 dark:text-slate-300">Step 2: Authorize with Schwab</p>
+                    <p className="text-sm font-medium text-slate-700 dark:text-slate-300">{schwabSetup.useStored ? 'Step 1' : 'Step 2'}: Authorize with Schwab</p>
                     <ol className="text-sm text-slate-600 dark:text-slate-400 list-decimal list-inside space-y-1">
                       <li>Click the link below to open Schwab&apos;s login page</li>
                       <li>Log in and authorize the application</li>
@@ -466,10 +516,10 @@ export default function SettingsPage() {
                       rel="noopener noreferrer"
                       className="inline-block px-4 py-2 text-sm bg-blue-600 text-white rounded-lg hover:bg-blue-700"
                     >
-                      Open Schwab Authorization
+                      Open Schwab login
                     </a>
 
-                    <p className="text-sm font-medium text-slate-700 dark:text-slate-300 pt-2">Step 3: Paste the callback URL</p>
+                    <p className="text-sm font-medium text-slate-700 dark:text-slate-300 pt-2">{schwabSetup.useStored ? 'Step 2' : 'Step 3'}: Paste the callback URL</p>
                     <input
                       type="text"
                       placeholder="https://127.0.0.1:8089/callback?code=..."
@@ -487,18 +537,23 @@ export default function SettingsPage() {
                           setSchwabSetup(s => ({ ...s, saving: true }));
                           try {
                             await exchangeSchwabCallback(
-                              schwabSetup.appKey.trim(),
-                              schwabSetup.appSecret.trim(),
                               schwabSetup.callbackUrl.trim(),
+                              schwabSetup.useStored
+                                ? {}
+                                : { appKey: schwabSetup.appKey.trim(), appSecret: schwabSetup.appSecret.trim() },
                             );
                             toast.success('Schwab connected successfully!');
-                            setSchwabSetup({ step: 0, appKey: '', appSecret: '', authUrl: '', callbackUrl: '', saving: false });
+                            setSchwabSetup(EMPTY_SCHWAB_SETUP);
                             const s = await getSettings();
                             setSettings(s);
                           } catch (err) {
                             const detail = err?.response?.data?.detail;
                             toast.error(detail || 'Failed to exchange authorization code');
-                            setSchwabSetup(s => ({ ...s, appSecret: '', saving: false }));
+                            // A typed secret is cleared, so go back and ask for it again:
+                            // retrying blank would pair the typed key with the stored secret.
+                            setSchwabSetup(s => (
+                              s.useStored ? s : { ...s, step: 1, appSecret: '', callbackUrl: '' }
+                            ));
                             return;
                           } finally {
                             setSchwabSetup(s => ({ ...s, saving: false }));
@@ -510,10 +565,10 @@ export default function SettingsPage() {
                         {schwabSetup.saving ? 'Connecting...' : 'Connect'}
                       </button>
                       <button
-                        onClick={() => setSchwabSetup(s => ({ ...s, step: 1 }))}
+                        onClick={() => setSchwabSetup(s => (s.useStored ? EMPTY_SCHWAB_SETUP : { ...s, step: 1 }))}
                         className="px-4 py-2 text-sm text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
                       >
-                        Back
+                        {schwabSetup.useStored ? 'Cancel' : 'Back'}
                       </button>
                     </div>
                   </div>

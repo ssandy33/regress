@@ -63,13 +63,50 @@ test.describe('Schwab OAuth Setup @smoke @e2e', () => {
     await expect(page.getByPlaceholder('App Secret (Client Secret)')).toBeVisible();
   });
 
-  test('re-authorize button appears when configured', async ({ page }) => {
+  test('configured: one-click reconnect sends no key or secret', async ({ page, context }) => {
+    await setupMocks(page, { schwabConfigured: true });
+    await context.route('https://api.schwabapi.com/**', (route) => route.fulfill({ body: 'login' }));
+    await page.goto('/settings');
+
+    await expect(page.getByRole('button', { name: 'Test Connection' })).toBeVisible();
+    await expect(page.getByPlaceholder('App Key (Client ID)')).toBeHidden();
+
+    const authUrlRequest = page.waitForRequest('**/api/settings/schwab/auth-url');
+    const popup = context.waitForEvent('page');
+    await page.getByRole('button', { name: 'Reconnect Schwab', exact: true }).click();
+    expect((await authUrlRequest).postDataJSON()).toEqual({});
+    await popup;
+
+    const link = page.getByRole('link', { name: 'Open Schwab login' });
+    await expect(link).toHaveAttribute('href', /^https:\/\/api\.schwabapi\.com\//);
+    await expect(link).toHaveAttribute('target', '_blank');
+
+    const callbackUrl = 'https://127.0.0.1:8089/callback?code=test-auth-code';
+    await page.getByPlaceholder('https://127.0.0.1:8089/callback?code=...').fill(callbackUrl);
+    const callbackRequest = page.waitForRequest('**/api/settings/schwab/callback');
+    await page.getByRole('button', { name: 'Connect', exact: true }).click();
+    expect((await callbackRequest).postDataJSON()).toEqual({ callback_url: callbackUrl });
+    await expect(page.getByText('Schwab connected successfully!')).toBeVisible();
+  });
+
+  test('configured: manual entry stays available behind the toggle', async ({ page }) => {
     await setupMocks(page, { schwabConfigured: true });
     await page.goto('/settings');
 
-    await expect(page.getByText('Configured')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Re-authorize' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Test Connection' })).toBeVisible();
+    const toggle = page.getByRole('button', { name: 'Use a different App Key / Secret' });
+    await toggle.click();
+    await expect(page.getByPlaceholder('App Key (Client ID)')).toBeVisible();
+    await toggle.click();
+    await expect(page.getByPlaceholder('App Key (Client ID)')).toBeHidden();
+  });
+
+  test('/settings#schwab brings the reconnect button into view', async ({ page }) => {
+    await setupMocks(page, { schwabConfigured: true });
+    await page.setViewportSize({ width: 1000, height: 400 });
+    await page.goto('/settings#schwab');
+    await expect(
+      page.getByRole('button', { name: 'Reconnect Schwab', exact: true })
+    ).toBeInViewport();
   });
 
   test('full setup flow: credentials to authorization link', async ({ page }) => {
@@ -91,7 +128,7 @@ test.describe('Schwab OAuth Setup @smoke @e2e', () => {
     await schwabSection.getByRole('button', { name: 'Next' }).click();
 
     // Step 2: authorization link appears
-    await expect(page.getByRole('link', { name: 'Open Schwab Authorization' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Open Schwab login' })).toBeVisible();
 
     // Step 3: paste callback URL and connect
     await page.getByPlaceholder('https://127.0.0.1:8089/callback?code=...').fill(

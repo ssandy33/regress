@@ -239,16 +239,17 @@ export async function checkSchwabHealth() {
   return data;
 }
 
+// Leave the key (and secret) blank to use the ones already stored on the server.
 export async function getSchwabAuthUrl(appKey) {
-  const { data } = await api.post('/api/settings/schwab/auth-url', { app_key: appKey });
+  const { data } = await api.post('/api/settings/schwab/auth-url', appKey ? { app_key: appKey } : {});
   return data;
 }
 
-export async function exchangeSchwabCallback(appKey, appSecret, callbackUrl) {
+export async function exchangeSchwabCallback(callbackUrl, { appKey, appSecret } = {}) {
   const { data } = await api.post('/api/settings/schwab/callback', {
-    app_key: appKey,
-    app_secret: appSecret,
     callback_url: callbackUrl,
+    ...(appKey && { app_key: appKey }),
+    ...(appSecret && { app_secret: appSecret }),
   });
   return data;
 }

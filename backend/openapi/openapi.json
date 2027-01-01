@@ -6935,25 +6935,43 @@
       "SchwabAuthUrlRequest": {
         "properties": {
           "app_key": {
-            "title": "App Key",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Key"
           }
         },
-        "required": [
-          "app_key"
-        ],
         "title": "SchwabAuthUrlRequest",
         "type": "object"
       },
       "SchwabCallbackRequest": {
         "properties": {
           "app_key": {
-            "title": "App Key",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Key"
           },
           "app_secret": {
-            "title": "App Secret",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Secret"
           },
           "callback_url": {
             "title": "Callback Url",
@@ -6961,8 +6979,6 @@
           }
         },
         "required": [
-          "app_key",
-          "app_secret",
           "callback_url"
         ],
         "title": "SchwabCallbackRequest",
