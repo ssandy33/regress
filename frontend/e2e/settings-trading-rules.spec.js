@@ -803,6 +803,8 @@ test.describe('Sizing cap percent — V1.0.7 (#234) @smoke @e2e', () => {
       'aria-selected',
       'false',
     );
+    // ...and brings the Schwab section into view.
+    await expect(page.locator('#schwab')).toBeInViewport();
   });
 
   test('resolved-context line shows EXPIRED variant', async ({ page }) => {
