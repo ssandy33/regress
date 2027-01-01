@@ -22,6 +22,7 @@ from app.services.schwab_auth import (
     SCHWAB_TOKEN_URL,
     SchwabAuthError,
     SchwabTokenManager,
+    get_stored_schwab_credentials,
     store_schwab_tokens,
 )
 from app.services.schwab_client import SchwabClientError
@@ -515,30 +516,48 @@ def check_schwab_connection():
 # --- Schwab OAuth Setup ---
 
 
+_NO_STORED_APP_KEY_DETAIL = (
+    "No stored Schwab App Key; enter App Key and App Secret to connect."
+)
+_NO_STORED_APP_SECRET_DETAIL = (
+    "No stored Schwab App Secret; enter App Key and App Secret to connect."
+)
+
+
 class SchwabAuthUrlRequest(BaseModel):
-    app_key: str
+    # Blank or omitted means "use the stored App Key".
+    app_key: str | None = None
 
 
 class SchwabCallbackRequest(BaseModel):
-    app_key: str
-    app_secret: str
+    # Each one falls back to its stored value when blank or omitted.
+    app_key: str | None = None
+    app_secret: str | None = None
     callback_url: str
 
 
 @router.post("/schwab/auth-url")
-def get_schwab_auth_url(req: SchwabAuthUrlRequest):
+def get_schwab_auth_url(req: SchwabAuthUrlRequest, db: DBSession = Depends(get_db)):
     """Generate the Schwab OAuth authorization URL."""
-    if not req.app_key.strip():
-        return JSONResponse(status_code=422, content={"detail": "App key is required"})
+    app_key = (req.app_key or "").strip()
+    using_stored_credentials = not app_key
+    if using_stored_credentials:
+        app_key, _ = get_stored_schwab_credentials(db)
+    if not app_key:
+        return JSONResponse(status_code=422, content={"detail": _NO_STORED_APP_KEY_DETAIL})
 
     auth_url = (
         f"{SCHWAB_AUTHORIZE_URL}"
         f"?response_type=code"
-        f"&client_id={quote(req.app_key.strip(), safe='')}"
+        f"&client_id={quote(app_key, safe='')}"
         f"&scope={SCHWAB_OAUTH_SCOPE}"
         f"&redirect_uri={quote(SCHWAB_REDIRECT_URI, safe='')}"
     )
-    return {"auth_url": auth_url, "redirect_uri": SCHWAB_REDIRECT_URI}
+    return {
+        "auth_url": auth_url,
+        "redirect_uri": SCHWAB_REDIRECT_URI,
+        "using_stored_credentials": using_stored_credentials,
+    }
 
 
 @router.post("/schwab/callback")
@@ -553,8 +572,16 @@ def exchange_schwab_callback(req: SchwabCallbackRequest, db: DBSession = Depends
             content={"detail": "Could not extract authorization code from callback URL"},
         )
 
-    app_key = req.app_key.strip()
-    app_secret = req.app_secret.strip()
+    app_key = (req.app_key or "").strip()
+    app_secret = (req.app_secret or "").strip()
+    if not app_key or not app_secret:
+        stored_key, stored_secret = get_stored_schwab_credentials(db)
+        app_key = app_key or stored_key
+        app_secret = app_secret or stored_secret
+    if not app_key:
+        return JSONResponse(status_code=422, content={"detail": _NO_STORED_APP_KEY_DETAIL})
+    if not app_secret:
+        return JSONResponse(status_code=422, content={"detail": _NO_STORED_APP_SECRET_DETAIL})
 
     try:
         resp = httpx.post(

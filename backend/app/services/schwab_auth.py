@@ -12,9 +12,10 @@ from enum import Enum
 
 import httpx
 
-from app.config import get_schwab_credentials
+from app.config import get_schwab_credentials, settings
 from app.services.encryption import (
-    ENCRYPTED_SETTING_KEYS, decrypt_value, encrypt_value, get_encryption_key,
+    ENCRYPTED_PREFIX, ENCRYPTED_SETTING_KEYS, decrypt_value, encrypt_value,
+    get_encryption_key,
 )
 from app.services.schwab_connection import (
     REFRESH_TOKEN_LIFETIME,
@@ -281,6 +282,34 @@ def _read_setting(db, key: str) -> str | None:
                 return entry.value
             raise
     return entry.value
+
+
+def get_stored_schwab_credentials(db) -> tuple[str, str]:
+    """Return the configured (app key, app secret), "" for each one missing.
+
+    Each value comes from the environment when set there, else from app_settings:
+    the same precedence token refresh uses (``get_schwab_credentials``), so a
+    reconnect and later refreshes agree on the credentials.
+
+    A stored value that can't be decrypted counts as missing, so the caller asks
+    for it again instead of sending ciphertext to Schwab.
+    """
+    from cryptography.fernet import InvalidToken
+
+    def _read(key: str) -> str:
+        try:
+            value = (_read_setting(db, key) or "").strip()
+        except InvalidToken:
+            value = ENCRYPTED_PREFIX
+        if value.startswith(ENCRYPTED_PREFIX):
+            logger.warning("Stored %s could not be decrypted", key)
+            return ""
+        return value
+
+    return (
+        settings.schwab_app_key or _read("schwab_app_key"),
+        settings.schwab_app_secret or _read("schwab_app_secret"),
+    )
 
 
 def _upsert_setting(db, key: str, value: str):
